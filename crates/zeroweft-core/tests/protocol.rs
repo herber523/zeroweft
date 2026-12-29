@@ -378,3 +378,87 @@ fn chunk_reassembler_bounds_and_stale_eviction() {
     r.evict_stale(DEFAULT_STALE_MS + 100);
     assert_eq!(r.pending_count(), 0);
 }
+
+#[test]
+fn simultaneous_handshake_glare_converges_deterministically() {
+    let id_1 = Identity::generate(&mut OsRng);
+    let id_2 = Identity::generate(&mut OsRng);
+    let (low_id, high_id) = if id_1.node_id() < id_2.node_id() {
+        (id_1, id_2)
+    } else {
+        (id_2, id_1)
+    };
+    let low_cfg = low_id.public_config();
+    let high_cfg = high_id.public_config();
+
+    let mut low = SessionEngine::new(low_id, high_cfg);
+    let mut high = SessionEngine::new(high_id, low_cfg);
+
+    // Both peers simultaneously initiate handshakes that cross in flight.
+    let low_init = low.initiate_handshake(1_000, &mut OsRng);
+    let high_init = high.initiate_handshake(1_000, &mut OsRng);
+    assert!(low.has_pending_handshake());
+    assert!(high.has_pending_handshake());
+
+    // High NodeId ignores the colliding inbound HS_INIT so its outbound wins.
+    let mut high_outbound = Vec::new();
+    for pkt in low_init {
+        let out = high.receive_packet(&pkt, 1_001, &mut OsRng);
+        assert_eq!(out.event, ReceiveEvent::None);
+        high_outbound.extend(out.outbound);
+    }
+    assert!(high_outbound.is_empty());
+    assert!(high.has_pending_handshake());
+    assert!(!high.is_established());
+
+    // Low NodeId yields cleanly: clears its pending handshake, accepts inbound,
+    // and replies with HS_RESP.
+    let mut low_resp = Vec::new();
+    let mut low_established = false;
+    for pkt in high_init {
+        let out = low.receive_packet(&pkt, 1_002, &mut OsRng);
+        if matches!(
+            out.event,
+            ReceiveEvent::HandshakeComplete {
+                is_rekey: false,
+                ..
+            }
+        ) {
+            low_established = true;
+        }
+        low_resp.extend(out.outbound);
+    }
+    assert!(low_established);
+    assert!(low.is_established());
+    assert!(!low.has_pending_handshake());
+    assert_eq!(low_resp.len(), 2);
+
+    // High NodeId processes HS_RESP and completes the handshake.
+    let mut high_established = false;
+    for pkt in low_resp {
+        let out = high.receive_packet(&pkt, 1_003, &mut OsRng);
+        if matches!(
+            out.event,
+            ReceiveEvent::HandshakeComplete {
+                is_rekey: false,
+                ..
+            }
+        ) {
+            high_established = true;
+        }
+    }
+    assert!(high_established);
+    assert!(high.is_established());
+
+    // Verify bidirectional encrypted traffic works seamlessly.
+    let f_l2h = low.encrypt_data(b"low-to-high").unwrap();
+    assert_eq!(
+        high.receive_packet(&f_l2h, 1_004, &mut OsRng).event,
+        ReceiveEvent::Data(b"low-to-high".to_vec())
+    );
+    let f_h2l = high.encrypt_data(b"high-to-low").unwrap();
+    assert_eq!(
+        low.receive_packet(&f_h2l, 1_005, &mut OsRng).event,
+        ReceiveEvent::Data(b"high-to-low".to_vec())
+    );
+}

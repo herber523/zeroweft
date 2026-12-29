@@ -33,7 +33,7 @@ pub use relay::{
 };
 pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
-    stun_servers_from_env, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
+    parse_stun_tx_id, stun_servers_from_env, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
 };
 pub use telemetry::{query_ipc_snapshot, PathKind, PeerSnapshot, TunnelStatusSnapshot};
 pub use tunnel::{

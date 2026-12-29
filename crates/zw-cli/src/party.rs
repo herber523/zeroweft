@@ -82,4 +82,31 @@ mod tests {
         let (n, _) = peer_rx.recv_from(&mut got).await.unwrap();
         assert_eq!(&got[..n], beacon);
     }
+
+    #[tokio::test]
+    async fn forward_beacon_once_fans_out_to_multiple_peers() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let rx_addr = rx.local_addr().unwrap();
+        let port = peer_a.local_addr().unwrap().port();
+        let beacon = b"[MOTD]Multi[/MOTD][AD]25565[/AD]";
+        let targets = [Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST];
+
+        let fwd =
+            tokio::spawn(
+                async move { forward_beacon_once(&rx, &tx, &targets, port).await.unwrap() },
+            );
+
+        sender.send_to(beacon, rx_addr).await.unwrap();
+        assert_eq!(fwd.await.unwrap(), 2);
+
+        let mut got = [0u8; 256];
+        let (n1, _) = peer_a.recv_from(&mut got).await.unwrap();
+        assert_eq!(&got[..n1], beacon);
+        let (n2, _) = peer_a.recv_from(&mut got).await.unwrap();
+        assert_eq!(&got[..n2], beacon);
+    }
 }

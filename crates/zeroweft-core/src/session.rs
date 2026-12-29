@@ -476,6 +476,15 @@ impl SessionEngine {
         if !self.peer.verify(&sig_input, sig) {
             return ReceiveOutcome::silent();
         }
+        // Simultaneous handshake glare arbitration: when both sides have an
+        // outbound HS_INIT in flight, the lower NodeId yields cleanly while
+        // the higher NodeId ignores the colliding inbound HS_INIT.
+        if self.pending.is_some() {
+            if self.identity.node_id() > self.peer.node_id {
+                return ReceiveOutcome::silent();
+            }
+            self.pending = None;
+        }
         self.last_hs_ts = Some(init.timestamp_ms);
 
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes((&init.mlkem_ek).into());

@@ -51,17 +51,24 @@ pub fn build_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
     pkt
 }
 
-/// Returns `true` if `buf` looks like an RFC 5389 STUN Binding Success Response.
+/// Returns `true` if `buf` has an RFC 5389 STUN header (length >= 20,
+/// first two bits == `0b00`, and magic cookie `0x2112A442` at bytes `4..8`).
 pub fn is_stun_response(buf: &[u8]) -> bool {
-    buf.len() >= 20
-        && buf[0..2] == STUN_BINDING_RESPONSE.to_be_bytes()
-        && buf[4..8] == STUN_MAGIC_COOKIE
+    buf.len() >= 20 && (buf[0] & 0xC0) == 0 && buf[4..8] == STUN_MAGIC_COOKIE
+}
+
+/// Extracts the 12-byte transaction ID from a STUN message if `is_stun_response(buf)` holds.
+pub fn parse_stun_tx_id(buf: &[u8]) -> Option<[u8; 12]> {
+    if !is_stun_response(buf) {
+        return None;
+    }
+    buf[8..20].try_into().ok()
 }
 
 /// Parses an RFC 5389 STUN Binding Success Response, preferring `XOR-MAPPED-ADDRESS`
 /// and falling back to `MAPPED-ADDRESS`. Returns `None` if invalid or tx_id mismatches.
 pub fn parse_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Option<SocketAddr> {
-    if !is_stun_response(buf) {
+    if !is_stun_response(buf) || buf[0..2] != STUN_BINDING_RESPONSE.to_be_bytes() {
         return None;
     }
     if &buf[8..20] != expected_tx_id {

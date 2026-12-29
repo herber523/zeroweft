@@ -193,4 +193,46 @@ mod tests {
 
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn file_share_blocks_encoded_traversal_post_and_sanitizes_filename() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"ok".to_vec();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                serve_file_conn(
+                    stream,
+                    "/safe.txt",
+                    "safe\r\nX-Injected: \"1\"\\x\x07.txt",
+                    &payload,
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let enc_lower = fetch(addr, "/%2e%2e/etc/passwd").await;
+        assert!(enc_lower.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+        let enc_upper = fetch(addr, "/%2E%2E/secret").await;
+        assert!(enc_upper.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+        let mut post = TcpStream::connect(addr).await.unwrap();
+        post.write_all(b"POST /safe.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut post_resp = String::new();
+        post.read_to_string(&mut post_resp).await.unwrap();
+        assert!(post_resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        let ok = fetch(addr, "/safe.txt").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!ok.contains("\r\nX-Injected:"));
+        assert!(ok.contains("filename=\"safeX-Injected: 1x.txt\""));
+
+        server.await.unwrap();
+    }
 }

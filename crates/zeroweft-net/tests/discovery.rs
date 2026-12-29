@@ -125,6 +125,7 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
 
     // Also test dropping an active session immediately when a newer blocklist revokes a peer.
     let sock_a2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a2 = sock_a2.local_addr().unwrap();
     let (tun_a2, _ha2) = MockTun::pair(8);
     let (tun_b2, _hb2) = MockTun::pair(8);
 
@@ -149,7 +150,7 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
             node_id: node_a,
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.1/32".parse::<IpNet>().unwrap()],
-            endpoint: Some(addr_a),
+            endpoint: Some(addr_a2),
             allowed_subnets: Vec::new(),
             acl_rules: Vec::new(),
         }],

@@ -14,7 +14,7 @@ use crate::discovery::Discovery;
 
 use super::{send_udp, Tunnel};
 
-impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
+impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
     pub async fn gossip_blocklist(&mut self) {
         let Some(ref list) = self.latest_blocklist.clone() else {
@@ -101,9 +101,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         self.enroll_claims.insert(id, claimant);
         self.enroll_claim_order.push_back(id);
         if self.endpoint_cache.record_enroll_claim(id, claimant) {
-            if let Some(ref path) = self.endpoint_cache_path {
-                let _ = self.endpoint_cache.save(path);
-            }
+            self.save_endpoint_cache_async();
         }
     }
 
@@ -156,9 +154,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 if accepted {
                     self.endpoint_cache.set_last_roster_version(meta.version);
-                    if let Some(ref path) = self.endpoint_cache_path {
-                        let _ = self.endpoint_cache.save(path);
-                    }
+                    self.save_endpoint_cache_async();
                     self.latest_roster = Some((meta, pages));
                     self.gossip_roster().await;
                 }
