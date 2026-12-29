@@ -25,6 +25,7 @@ pub struct PeerEntry {
     pub engine: SessionEngine,
     pub last_handshake_attempt: Option<Instant>,
     pub last_discovery_lookup: Option<Instant>,
+    pub last_authenticated_rx: Option<Instant>,
     pub last_rx: Option<Instant>,
     pub last_tx: Option<Instant>,
     pub established_at: Option<Instant>,
@@ -57,6 +58,7 @@ impl PeerTable {
                     engine,
                     last_handshake_attempt: None,
                     last_discovery_lookup: None,
+                    last_authenticated_rx: None,
                     last_rx: None,
                     last_tx: None,
                     established_at: None,
@@ -123,6 +125,9 @@ impl PeerTable {
             entry.endpoint = None;
             entry.candidate_endpoints.clear();
             entry.established_at = None;
+            entry.last_authenticated_rx = None;
+            entry.last_handshake_attempt = None;
+            entry.last_discovery_lookup = None;
         }
         self.index_map.retain(|_, id| *id != node_id);
     }
