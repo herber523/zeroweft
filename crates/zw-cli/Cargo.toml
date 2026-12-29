@@ -9,6 +9,7 @@ name = "zw"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 hex.workspace = true
 ipnet.workspace = true

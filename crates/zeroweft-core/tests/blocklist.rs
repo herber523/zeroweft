@@ -115,3 +115,72 @@ fn blocklist_gossip_rejects_oversized_payload() {
         ))
     );
 }
+
+#[test]
+fn paginated_blocklist_gossip_reassembly_and_enforcement() {
+    use zeroweft_core::{
+        BlocklistGossipReassembler, PeerConfig, ReceiveEvent, SessionEngine, MAX_GOSSIP_PAYLOAD,
+    };
+
+    let admin = Identity::generate(&mut OsRng);
+    let a = Identity::generate(&mut OsRng);
+    let b = Identity::generate(&mut OsRng);
+
+    let mut eng_a = SessionEngine::new(
+        a.clone(),
+        PeerConfig {
+            node_id: b.node_id(),
+            x25519_public: b.x25519_public(),
+        },
+    );
+    let mut eng_b = SessionEngine::new(
+        b.clone(),
+        PeerConfig {
+            node_id: a.node_id(),
+            x25519_public: a.x25519_public(),
+        },
+    );
+    let init_chunks = eng_a.initiate_handshake(100, &mut OsRng);
+    let mut resp_chunks = Vec::new();
+    for c in init_chunks {
+        resp_chunks.extend(eng_b.receive_packet(&c, 100, &mut OsRng).outbound);
+    }
+    for c in resp_chunks {
+        eng_a.receive_packet(&c, 100, &mut OsRng);
+    }
+
+    // 80 revoked NodeIDs = ~2644 bytes -> spans 3 gossip pages, each <= 1100 bytes.
+    let many: Vec<_> = (0..80)
+        .map(|_| Identity::generate(&mut OsRng).node_id())
+        .collect();
+    let big = SignedBlocklist::sign(&admin, 7, 1_700_000_700, many.clone());
+    let plain_pages = big.encode_gossip_pages();
+    assert!(plain_pages.len() >= 3);
+    for p in &plain_pages {
+        assert!(p.len() <= MAX_GOSSIP_PAYLOAD);
+    }
+
+    // Send encrypted pages out of order and reassemble on B.
+    let mut frames = eng_a.encrypt_blocklist_gossip_pages(&big).unwrap();
+    frames.reverse();
+
+    let mut reasm = BlocklistGossipReassembler::new();
+    let mut assembled = None;
+    for frame in frames {
+        let outcome = eng_b.receive_packet(&frame, 200, &mut OsRng);
+        if let ReceiveEvent::BlocklistGossip(bytes) = outcome.event {
+            if let Some(list) = reasm.insert(&bytes) {
+                assembled = Some(list);
+            }
+        }
+    }
+
+    let list = assembled.expect("multi-page blocklist should reassemble");
+    assert_eq!(list.version, 7);
+    assert_eq!(list.revoked_nodes.len(), 80);
+
+    let mut state = BlocklistState::new(admin.node_id());
+    state.apply(&list).unwrap();
+    assert!(state.is_revoked(&many[0]));
+    assert!(state.is_revoked(&many[79]));
+}

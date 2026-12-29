@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
 use zeroweft_core::{
-    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeId,
-    SignedBlocklist,
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
+    Identity, NodeCert, NodeId, RosterMeta, RosterPage, SignedBlocklist,
 };
 use zeroweft_net::{PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
@@ -35,6 +35,9 @@ pub struct DiscoveryConfig {
     pub enable_peer_relay: bool,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
+    pub node_cert_path: Option<PathBuf>,
+    pub delegation_path: Option<PathBuf>,
+    pub roster_path: Option<PathBuf>,
 }
 
 fn default_network_epoch() -> u32 {
@@ -244,6 +247,75 @@ pub fn load_blocklist(cfg: &DiscoveryConfig) -> Result<Option<SignedBlocklist>, 
     let list = SignedBlocklist::decode(&bytes)
         .map_err(|e| format!("failed to decode blocklist {}: {e}", path.display()))?;
     Ok(Some(list))
+}
+
+pub fn load_node_cert(cfg: &DiscoveryConfig) -> Result<Option<NodeCert>, String> {
+    let Some(ref path) = cfg.node_cert_path else {
+        return Ok(None);
+    };
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read node_cert {}: {e}", path.display()))?;
+    let cert = NodeCert::decode(&bytes)
+        .map_err(|e| format!("failed to decode node_cert {}: {e}", path.display()))?;
+    Ok(Some(cert))
+}
+
+pub fn load_delegation(cfg: &DiscoveryConfig) -> Result<Option<DelegationCert>, String> {
+    let Some(ref path) = cfg.delegation_path else {
+        return Ok(None);
+    };
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read delegation {}: {e}", path.display()))?;
+    let delegation = DelegationCert::decode(&bytes)
+        .map_err(|e| format!("failed to decode delegation {}: {e}", path.display()))?;
+    Ok(Some(delegation))
+}
+
+/// Loads a signed roster bundle encoded as:
+/// `[meta_len: u16 BE][meta][page_count: u16 BE]([page_len: u16 BE][page])*`.
+pub fn load_roster_bundle(
+    cfg: &DiscoveryConfig,
+) -> Result<Option<(RosterMeta, Vec<RosterPage>)>, String> {
+    let Some(ref path) = cfg.roster_path else {
+        return Ok(None);
+    };
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read roster {}: {e}", path.display()))?;
+    if bytes.len() < 4 {
+        return Err(format!("roster bundle {} is truncated", path.display()));
+    }
+    let meta_len = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    let mut off = 2;
+    if off + meta_len + 2 > bytes.len() {
+        return Err(format!(
+            "roster bundle {} has invalid meta_len",
+            path.display()
+        ));
+    }
+    let meta = RosterMeta::decode(&bytes[off..off + meta_len])
+        .map_err(|e| format!("failed to decode roster meta: {e}"))?;
+    off += meta_len;
+    let page_count = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+    off += 2;
+    let mut pages = Vec::with_capacity(page_count);
+    for _ in 0..page_count {
+        if off + 2 > bytes.len() {
+            return Err(format!("roster bundle {} truncated page", path.display()));
+        }
+        let plen = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+        off += 2;
+        if off + plen > bytes.len() {
+            return Err(format!(
+                "roster bundle {} truncated page body",
+                path.display()
+            ));
+        }
+        let page = RosterPage::decode(&bytes[off..off + plen])
+            .map_err(|e| format!("failed to decode roster page: {e}"))?;
+        off += plen;
+        pages.push(page);
+    }
+    Ok(Some((meta, pages)))
 }
 
 pub fn endpoint_cache_path(config_path: &Path) -> PathBuf {

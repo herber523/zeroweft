@@ -154,3 +154,151 @@ fn signing_payload(unsigned: &[u8]) -> Vec<u8> {
     out.extend_from_slice(unsigned);
     out
 }
+
+/// Admin-signed short-lived delegation authorizing an enrollment key to sign
+/// exactly one named NodeCert (first-claim enforced by gossip; see tunnel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationCert {
+    pub id: [u8; 16],
+    pub enroll_pubkey: NodeId,
+    pub name: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub admin_sig: [u8; 64],
+}
+
+const DELEGATION_DOMAIN: &[u8] = b"zeroweft-v1-enroll-delegation";
+/// Self-signed certs from a delegation may live at most this long.
+pub const MAX_DELEGATED_CERT_LIFETIME_SECS: u64 = 7 * 86_400;
+
+impl DelegationCert {
+    pub fn sign(
+        admin: &Identity,
+        id: [u8; 16],
+        enroll_pubkey: NodeId,
+        name: String,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> Result<Self, CoreError> {
+        if name.len() > MAX_CERT_NAME_LEN || expires_at <= issued_at {
+            return Err(CoreError::InvalidWire("invalid delegation"));
+        }
+        let unsigned =
+            encode_delegation_unsigned(&id, &enroll_pubkey, &name, issued_at, expires_at);
+        let mut payload = DELEGATION_DOMAIN.to_vec();
+        payload.extend_from_slice(&unsigned);
+        Ok(Self {
+            id,
+            enroll_pubkey,
+            name,
+            issued_at,
+            expires_at,
+            admin_sig: admin.sign(&payload),
+        })
+    }
+
+    pub fn verify_signature(&self, admin_pubkey: &NodeId) -> bool {
+        if self.name.len() > MAX_CERT_NAME_LEN || self.expires_at <= self.issued_at {
+            return false;
+        }
+        let unsigned = encode_delegation_unsigned(
+            &self.id,
+            &self.enroll_pubkey,
+            &self.name,
+            self.issued_at,
+            self.expires_at,
+        );
+        let mut payload = DELEGATION_DOMAIN.to_vec();
+        payload.extend_from_slice(&unsigned);
+        verify_bytes(admin_pubkey, &payload, &self.admin_sig)
+    }
+
+    pub fn verify(&self, admin_pubkey: &NodeId, now_secs: u64) -> bool {
+        if self.issued_at > now_secs.saturating_add(MAX_CERT_FUTURE_SKEW_SECS)
+            || now_secs >= self.expires_at
+        {
+            return false;
+        }
+        self.verify_signature(admin_pubkey)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = encode_delegation_unsigned(
+            &self.id,
+            &self.enroll_pubkey,
+            &self.name,
+            self.issued_at,
+            self.expires_at,
+        );
+        out.extend_from_slice(&self.admin_sig);
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, CoreError> {
+        if raw.len() < 16 + 32 + 1 + 8 + 8 + 64 {
+            return Err(CoreError::InvalidWire("delegation too short"));
+        }
+        let id: [u8; 16] = raw[0..16].try_into().unwrap();
+        let enroll_pubkey: NodeId = raw[16..48].try_into().unwrap();
+        let name_len = raw[48] as usize;
+        if name_len > MAX_CERT_NAME_LEN || raw.len() != 49 + name_len + 16 + 64 {
+            return Err(CoreError::InvalidWire("delegation length mismatch"));
+        }
+        let name = core::str::from_utf8(&raw[49..49 + name_len])
+            .map_err(|_| CoreError::InvalidWire("delegation name not UTF-8"))?
+            .to_string();
+        let off = 49 + name_len;
+        Ok(Self {
+            id,
+            enroll_pubkey,
+            name,
+            issued_at: u64::from_be_bytes(raw[off..off + 8].try_into().unwrap()),
+            expires_at: u64::from_be_bytes(raw[off + 8..off + 16].try_into().unwrap()),
+            admin_sig: raw[off + 16..off + 80].try_into().unwrap(),
+        })
+    }
+}
+
+fn encode_delegation_unsigned(
+    id: &[u8; 16],
+    enroll_pubkey: &NodeId,
+    name: &str,
+    issued_at: u64,
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(id);
+    out.extend_from_slice(enroll_pubkey);
+    out.push(name.len() as u8);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    out
+}
+
+impl NodeCert {
+    /// Verify admin -> delegation -> this cert chain (name pre-bound, short-lived).
+    ///
+    /// The delegation window restricts when the NodeCert may be *issued*, while
+    /// the resulting NodeCert remains valid up to `MAX_DELEGATED_CERT_LIFETIME_SECS`
+    /// past `delegation.issued_at`.
+    pub fn verify_delegated(
+        &self,
+        admin_pubkey: &NodeId,
+        delegation: &DelegationCert,
+        now_secs: u64,
+    ) -> bool {
+        delegation.verify_signature(admin_pubkey)
+            && self.name == delegation.name
+            && self.issued_at.saturating_add(MAX_CERT_FUTURE_SKEW_SECS) >= delegation.issued_at
+            && self.issued_at
+                <= delegation
+                    .expires_at
+                    .saturating_add(MAX_CERT_FUTURE_SKEW_SECS)
+            && self.expires_at
+                <= delegation
+                    .issued_at
+                    .saturating_add(MAX_DELEGATED_CERT_LIFETIME_SECS)
+            && self.verify(&delegation.enroll_pubkey, now_secs)
+    }
+}

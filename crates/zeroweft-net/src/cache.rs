@@ -14,6 +14,7 @@ use zeroweft_core::NodeId;
 pub struct EndpointCache {
     entries: BTreeMap<NodeId, SocketAddr>,
     last_hs_ts: BTreeMap<NodeId, u64>,
+    last_roster_version: Option<u64>,
 }
 
 impl EndpointCache {
@@ -31,8 +32,15 @@ impl EndpointCache {
 
         let mut entries = BTreeMap::new();
         let mut last_hs_ts = BTreeMap::new();
+        let mut last_roster_version = None;
         for line in content.lines() {
             let line = line.trim();
+            if let Some(rest) = line.strip_prefix("# roster_version ") {
+                if let Ok(v) = rest.trim().parse::<u64>() {
+                    last_roster_version = Some(v);
+                }
+                continue;
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -58,6 +66,7 @@ impl EndpointCache {
         Ok(Self {
             entries,
             last_hs_ts,
+            last_roster_version,
         })
     }
 
@@ -71,6 +80,9 @@ impl EndpointCache {
 
         let mut buf =
             String::from("# zeroweft endpoint cache (node_id socket_addr [last_hs_ts])\n");
+        if let Some(ver) = self.last_roster_version {
+            buf.push_str(&format!("# roster_version {ver}\n"));
+        }
         for (node_id, addr) in &self.entries {
             buf.push_str(&hex::encode(node_id));
             buf.push(' ');
@@ -103,6 +115,16 @@ impl EndpointCache {
         let entry = self.last_hs_ts.entry(node_id).or_insert(0);
         if ts > *entry {
             *entry = ts;
+        }
+    }
+
+    pub fn get_last_roster_version(&self) -> Option<u64> {
+        self.last_roster_version
+    }
+
+    pub fn set_last_roster_version(&mut self, version: u64) {
+        if self.last_roster_version.is_none_or(|prev| version > prev) {
+            self.last_roster_version = Some(version);
         }
     }
 

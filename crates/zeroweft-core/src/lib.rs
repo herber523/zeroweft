@@ -9,8 +9,14 @@ pub mod roster;
 pub mod session;
 pub mod wire;
 
-pub use blocklist::{BlocklistError, BlocklistState, SignedBlocklist, MAX_REVOKED_NODES};
-pub use cert::{NodeCert, MAX_CERT_FUTURE_SKEW_SECS, MAX_CERT_NAME_LEN, NODE_CERT_VERSION};
+pub use blocklist::{
+    BlocklistError, BlocklistGossipReassembler, BlocklistState, SignedBlocklist,
+    GOSSIP_PAGE_HEADER_LEN, GOSSIP_PAGE_MAGIC, MAX_GOSSIP_CHUNK_DATA, MAX_REVOKED_NODES,
+};
+pub use cert::{
+    DelegationCert, NodeCert, MAX_CERT_FUTURE_SKEW_SECS, MAX_CERT_NAME_LEN,
+    MAX_DELEGATED_CERT_LIFETIME_SECS, NODE_CERT_VERSION,
+};
 pub use crypto::{
     compute_mac2, derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
     derive_x25519_secret_from_ed25519, verify_bytes, verify_mac1, verify_mac2, CookieGuard,

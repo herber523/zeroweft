@@ -1,7 +1,8 @@
 use rand_core::OsRng;
 use zeroweft_core::{
-    Identity, NodeCert, RosterBuilder, RosterEntry, RosterError, RosterMeta, RosterPage,
-    RosterVerifier, MAX_ROSTER_PAGE_BYTES,
+    DelegationCert, Identity, NodeCert, RosterBuilder, RosterEntry, RosterError, RosterMeta,
+    RosterPage, RosterVerifier, MAX_CERT_FUTURE_SKEW_SECS, MAX_DELEGATED_CERT_LIFETIME_SECS,
+    MAX_ROSTER_PAGE_BYTES,
 };
 
 #[test]
@@ -163,4 +164,123 @@ fn roster_verifier_rejects_empty_duplicates_future_ts_and_respects_floor() {
         .verify_and_assemble_at(&v11_meta, &v11_pages, 1_000)
         .is_ok());
     assert_eq!(seeded.current_version(), Some(11));
+}
+
+#[test]
+fn delegated_cert_stays_valid_past_15m_window_and_expires_after_7_days() {
+    let admin = Identity::generate(&mut OsRng);
+    let enroll_key = Identity::generate(&mut OsRng);
+    let node_id = Identity::generate(&mut OsRng).node_id();
+    let issued_at = 1_700_000_000u64;
+    let delegation_expires = issued_at + 900; // 15 minutes
+
+    let delegation = DelegationCert::sign(
+        &admin,
+        [1u8; 16],
+        enroll_key.node_id(),
+        "edge-node".to_string(),
+        issued_at,
+        delegation_expires,
+    )
+    .unwrap();
+
+    // Enrollment-time check enforces the 15-minute window.
+    assert!(delegation.verify(&admin.node_id(), issued_at + 60));
+    assert!(!delegation.verify(&admin.node_id(), delegation_expires));
+    assert!(delegation.verify_signature(&admin.node_id()));
+
+    // NodeCert issued inside the 15-minute window with a 7-day lifetime.
+    let cert_issued = issued_at + 300;
+    let cert = NodeCert::sign(
+        &enroll_key,
+        node_id,
+        "edge-node".to_string(),
+        cert_issued,
+        issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS,
+    )
+    .unwrap();
+
+    // Still valid at issued_at + 3 days (long after the 15-minute delegation window closed).
+    assert!(cert.verify_delegated(&admin.node_id(), &delegation, issued_at + 3 * 86_400));
+    // Expires at 7 days.
+    assert!(!cert.verify_delegated(
+        &admin.node_id(),
+        &delegation,
+        issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS
+    ));
+
+    // Cert issued AFTER the 15-minute delegation window (+ clock skew) is rejected.
+    let late_cert = NodeCert::sign(
+        &enroll_key,
+        node_id,
+        "edge-node".to_string(),
+        delegation_expires + MAX_CERT_FUTURE_SKEW_SECS + 1,
+        issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS,
+    )
+    .unwrap();
+    assert!(!late_cert.verify_delegated(
+        &admin.node_id(),
+        &delegation,
+        delegation_expires + MAX_CERT_FUTURE_SKEW_SECS + 10
+    ));
+
+    // Cert exceeding 7-day lifetime from delegation.issued_at is rejected.
+    let too_long_cert = NodeCert::sign(
+        &enroll_key,
+        node_id,
+        "edge-node".to_string(),
+        cert_issued,
+        issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS + 1,
+    )
+    .unwrap();
+    assert!(!too_long_cert.verify_delegated(&admin.node_id(), &delegation, cert_issued + 10));
+}
+
+#[test]
+fn delegated_cert_issued_30s_after_delegation_verifies_3_days_later() {
+    let admin = Identity::generate(&mut OsRng);
+    let enroll_key = Identity::generate(&mut OsRng);
+    let node_id = Identity::generate(&mut OsRng).node_id();
+    let delegation_issued = 1_700_000_000u64;
+    let delegation = DelegationCert::sign(
+        &admin,
+        [2u8; 16],
+        enroll_key.node_id(),
+        "mac-laptop".to_string(),
+        delegation_issued,
+        delegation_issued + 900,
+    )
+    .unwrap();
+
+    // Simulate human paste delay of 30s; cap expires_at to delegation.issued_at + 7d.
+    let join_now = delegation_issued + 30;
+    let cert = NodeCert::sign(
+        &enroll_key,
+        node_id,
+        delegation.name.clone(),
+        join_now.max(delegation.issued_at),
+        delegation
+            .issued_at
+            .saturating_add(MAX_DELEGATED_CERT_LIFETIME_SECS),
+    )
+    .unwrap();
+    assert!(cert.verify_delegated(&admin.node_id(), &delegation, join_now + 3 * 86_400));
+    assert!(!cert.verify_delegated(
+        &admin.node_id(),
+        &delegation,
+        delegation.issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS
+    ));
+
+    // Also allow small clock skew where joining node clock is slightly behind admin.
+    let skewed_cert = NodeCert::sign(
+        &enroll_key,
+        node_id,
+        delegation.name.clone(),
+        delegation_issued - 5,
+        delegation
+            .issued_at
+            .saturating_add(MAX_DELEGATED_CERT_LIFETIME_SECS),
+    )
+    .unwrap();
+    assert!(skewed_cert.verify_delegated(&admin.node_id(), &delegation, delegation_issued));
 }

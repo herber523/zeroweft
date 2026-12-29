@@ -1,7 +1,7 @@
 //! Async dual-stack UDP tunnel event loop driving `zeroweft-core`,
 //! `zeroweft-tun`, signed revocation lists, and pluggable peer discovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -12,8 +12,9 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType,
-    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
+    BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, DelegationCert,
+    HandshakeChunk, Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterMeta, RosterPage,
+    RosterVerifier, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -84,6 +85,13 @@ pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_REASSEMBLERS: usize = 256;
 const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
+const MAX_ENROLL_CLAIMS: usize = 256;
+/// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
+const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
+const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
+/// A relay sender must have authenticated traffic this recently; endpoint match alone
+/// (spoofable UDP source) is not enough for a peer that went silent long ago.
+const RELAY_SENDER_AUTH_MAX_AGE: Duration = Duration::from_secs(180);
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
 
@@ -107,9 +115,14 @@ pub struct TunnelConfig {
     pub ipc_socket_path: Option<PathBuf>,
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
+    pub node_cert: Option<NodeCert>,
+    pub delegation: Option<DelegationCert>,
+    pub roster: Option<(RosterMeta, Vec<RosterPage>)>,
+    pub peer_certs: HashMap<NodeId, NodeCert>,
     pub relay_url: Option<String>,
     pub enable_peer_relay: bool,
     pub relay_peers: HashMap<NodeId, NodeId>,
+    pub event_log_path: Option<PathBuf>,
 }
 
 impl TunnelConfig {
@@ -132,9 +145,14 @@ impl TunnelConfig {
             ipc_socket_path: None,
             admin_pubkey: None,
             blocklist: None,
+            node_cert: None,
+            delegation: None,
+            roster: None,
+            peer_certs: HashMap::new(),
             relay_url: None,
             enable_peer_relay: false,
             relay_peers: HashMap::new(),
+            event_log_path: None,
         }
     }
 }
@@ -213,12 +231,23 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     max_announcement_age: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
+    gossip_reassemblers: HashMap<NodeId, BlocklistGossipReassembler>,
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
+    relay_rates: HashMap<NodeId, (Instant, u32, u64)>,
+    event_log: Option<crate::event_log::EventLog>,
+    admin_pubkey: Option<NodeId>,
+    node_cert: Option<NodeCert>,
+    pending_certs: HashMap<NodeId, (NodeCert, Option<DelegationCert>, Instant)>,
+    delegation: Option<DelegationCert>,
+    enroll_claims: HashMap<[u8; 16], NodeId>,
+    enroll_claim_order: VecDeque<[u8; 16]>,
+    admitted_delegations: HashMap<NodeId, [u8; 16]>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     ipc_socket_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
     latest_blocklist: Option<SignedBlocklist>,
@@ -244,7 +273,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         mut config: TunnelConfig,
         discovery: D,
     ) -> Self {
-        let cache = config
+        let mut cache = config
             .endpoint_cache_path
             .as_deref()
             .and_then(|p| EndpointCache::load(p).ok())
@@ -270,6 +299,48 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         let mut peers = PeerTable::new(&config.identity, config.peers);
+
+        // If a signed roster and admin_pubkey are provided, verify and sync roster peers
+        // with anti-rollback floor persisted in EndpointCache.
+        if let (Some(admin_pk), Some((ref meta, ref pages))) = (config.admin_pubkey, &config.roster)
+        {
+            let mut verifier = match cache.get_last_roster_version() {
+                Some(v) => RosterVerifier::with_last_version(admin_pk, v),
+                None => RosterVerifier::new(admin_pk),
+            };
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            match peers.sync_from_roster(pages, meta, now_secs, &mut verifier) {
+                Ok(_) => {
+                    cache.set_last_roster_version(meta.version);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "ignoring invalid or stale signed roster");
+                }
+            }
+        }
+
+        // If cert-mode is enabled (peer_certs provided + admin_pubkey), reject any peer
+        // without a valid, unexpired admin-signed NodeCert.
+        if let Some(admin_pk) = config.admin_pubkey {
+            if !config.peer_certs.is_empty() {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                for node_id in peers.peer_ids() {
+                    let ok = config.peer_certs.get(&node_id).is_some_and(|c| {
+                        PeerTable::verify_peer_cert(c, &admin_pk, &node_id, now_secs)
+                    });
+                    if !ok {
+                        tracing::warn!(peer = %hex::encode(&node_id[..4]), "removing uncertified peer");
+                        peers.remove_peer(&node_id);
+                    }
+                }
+            }
+        }
         // Restore persisted monotonic HS_INIT timestamp floor per peer to prevent
         // replaying pre-restart handshakes.
         for node_id in peers.peer_ids() {
@@ -305,7 +376,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             max_announcement_age: config.max_announcement_age,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
+            gossip_reassemblers: HashMap::new(),
             ip_chunk_rates: HashMap::new(),
+            relay_rates: HashMap::new(),
+            event_log: config.event_log_path.clone().and_then(|p| {
+                crate::event_log::EventLog::open(p)
+                    .map_err(|e| tracing::warn!(error = %e, "event log disabled"))
+                    .ok()
+            }),
+            admin_pubkey: config.admin_pubkey,
+            node_cert: config.node_cert.clone(),
+            pending_certs: HashMap::new(),
+            delegation: config.delegation.clone(),
+            enroll_claims: HashMap::new(),
+            enroll_claim_order: VecDeque::new(),
+            admitted_delegations: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
             enable_peer_relay: config.enable_peer_relay,
@@ -444,11 +529,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 continue;
             }
             if let Some(peer) = self.peers.get_mut(&node_id) {
-                if let Ok(frame) = peer.engine.encrypt_blocklist_gossip(list) {
-                    if let Some(ep) = peer.endpoint {
-                        udp_out.push((ep, frame));
-                    } else if self.relay.is_some() {
-                        relay_out.push((node_id, frame));
+                if let Ok(frames) = peer.engine.encrypt_blocklist_gossip_pages(list) {
+                    for frame in frames {
+                        if let Some(ep) = peer.endpoint {
+                            udp_out.push((ep, frame));
+                        } else if self.relay.is_some() {
+                            relay_out.push((node_id, frame));
+                        }
                     }
                 }
             }
@@ -602,6 +689,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     let chunks = peer.engine.initiate_handshake(now_ns, &mut OsRng);
                     if !targets.is_empty() {
                         for addr in targets {
+                            if let Some(frame) = self.cert_frame() {
+                                to_send.push((addr, frame));
+                            }
                             for pkt in &chunks {
                                 to_send.push((addr, pkt.clone()));
                             }
@@ -644,8 +734,81 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             Some(PacketType::PeerRelay) => {
                 self.handle_peer_relay_packet(packet, src).await;
             }
+            Some(PacketType::CertPresent) => {
+                self.handle_cert_present(packet, src, now);
+            }
             Some(PacketType::CookieReply) | None => {}
         }
+    }
+
+    /// Verify an admin-signed NodeCert presentation and remember it briefly so
+    /// the following HS_INIT from an unknown peer can be admitted dynamically.
+    fn handle_cert_present(&mut self, packet: &[u8], src: SocketAddr, now: Instant) {
+        if !self.allow_ip_chunk(src.ip(), now) {
+            return;
+        }
+        let Some(admin_pk) = self.admin_pubkey else {
+            return;
+        };
+        if packet.len() < 3 {
+            return;
+        }
+        let cert_len = u16::from_be_bytes([packet[1], packet[2]]) as usize;
+        if packet.len() < 3 + cert_len {
+            return;
+        }
+        let Ok(cert) = NodeCert::decode(&packet[3..3 + cert_len]) else {
+            return;
+        };
+        let delegation = if packet.len() > 3 + cert_len {
+            match DelegationCert::decode(&packet[3 + cert_len..]) {
+                Ok(d) => Some(d),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        if cert.node_id == self.identity.node_id() || self.is_revoked(&cert.node_id) {
+            return;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let verified = match &delegation {
+            Some(d) => cert.verify_delegated(&admin_pk, d, now_secs),
+            None => PeerTable::verify_peer_cert(&cert, &admin_pk, &cert.node_id, now_secs),
+        };
+        if !verified {
+            return;
+        }
+        if let Some(d) = &delegation {
+            if let Some(claimed) = self.enroll_claims.get(&d.id) {
+                if *claimed != cert.node_id {
+                    return;
+                }
+            }
+        }
+        self.pending_certs
+            .retain(|_, (_, _, t)| now.duration_since(*t) < Duration::from_secs(180));
+        if self.pending_certs.len() >= 64 && !self.pending_certs.contains_key(&cert.node_id) {
+            return;
+        }
+        self.pending_certs
+            .insert(cert.node_id, (cert, delegation, now));
+    }
+
+    fn cert_frame(&self) -> Option<Vec<u8>> {
+        self.node_cert.as_ref().map(|c| {
+            let encoded = c.encode();
+            let mut frame = vec![PacketType::CertPresent as u8];
+            frame.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&encoded);
+            if let Some(d) = &self.delegation {
+                frame.extend_from_slice(&d.encode());
+            }
+            frame
+        })
     }
 
     async fn handle_handshake_chunk(
@@ -660,7 +823,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         };
         // Per-source-IP rate limit on unauthenticated HandshakeChunks so spoofed floods
         // from attacker IPs cannot starve legitimate peers.
-        if !self.allow_handshake_chunk(src.ip(), now) {
+        if !self.allow_ip_chunk(src.ip(), now) {
             return;
         }
         if !self.reassemblers.contains_key(&src) && self.reassemblers.len() >= MAX_REASSEMBLERS {
@@ -676,7 +839,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
 
-        let Some(node_id) = self.resolve_handshake_peer(&raw) else {
+        let Some(node_id) = self.resolve_handshake_peer(&raw, src) else {
             return;
         };
         if self.is_revoked(&node_id) {
@@ -774,17 +937,97 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                if let Ok(list) = SignedBlocklist::decode(&bytes) {
-                    if self.apply_blocklist(&list).is_ok() {
-                        self.gossip_blocklist().await;
-                    }
-                }
+                self.handle_gossip_payload(node_id, &bytes).await;
             }
             _ => {}
         }
 
         if handshake_completed {
+            if let Some(log) = self.event_log.as_mut() {
+                let rtt_ms = self.peers.get(&node_id).and_then(|p| p.rtt_ms);
+                log.log(
+                    "handshake_ok",
+                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "rtt_ms": rtt_ms}),
+                );
+            }
             self.gossip_blocklist().await;
+            self.gossip_enroll_claims().await;
+        }
+    }
+
+    fn record_enroll_claim(&mut self, id: [u8; 16], claimant: NodeId) {
+        if self.enroll_claims.contains_key(&id) {
+            return;
+        }
+        if self.enroll_claims.len() >= MAX_ENROLL_CLAIMS {
+            if let Some(oldest) = self.enroll_claim_order.pop_front() {
+                self.enroll_claims.remove(&oldest);
+            }
+        }
+        self.enroll_claims.insert(id, claimant);
+        self.enroll_claim_order.push_back(id);
+    }
+
+    async fn handle_gossip_payload(&mut self, sender_node_id: NodeId, bytes: &[u8]) {
+        if bytes.starts_with(b"ZWCLAIM1") && bytes.len() == 8 + 16 + 32 {
+            let id: [u8; 16] = bytes[8..24].try_into().unwrap();
+            let claimant: NodeId = bytes[24..56].try_into().unwrap();
+            match self.enroll_claims.get(&id) {
+                None => {
+                    self.record_enroll_claim(id, claimant);
+                }
+                Some(existing) if *existing != claimant => {
+                    // First claim wins; only revoke if the peer was admitted under this delegation.
+                    if self.admitted_delegations.get(&claimant) == Some(&id) {
+                        self.peers.revoke_peer(claimant);
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let reasm = self.gossip_reassemblers.entry(sender_node_id).or_default();
+            if let Some(list) = reasm.insert(bytes) {
+                if self.apply_blocklist(&list).is_ok() {
+                    self.gossip_blocklist().await;
+                }
+            }
+        }
+    }
+
+    async fn gossip_enroll_claims(&mut self) {
+        let claims: Vec<([u8; 16], NodeId)> =
+            self.enroll_claims.iter().map(|(k, v)| (*k, *v)).collect();
+        if claims.is_empty() {
+            return;
+        }
+        let mut udp_out = Vec::new();
+        let mut relay_out = Vec::new();
+        for peer_id in self.peers.peer_ids() {
+            if self.is_revoked(&peer_id) {
+                continue;
+            }
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                for (id, claimant) in &claims {
+                    let mut payload = b"ZWCLAIM1".to_vec();
+                    payload.extend_from_slice(id);
+                    payload.extend_from_slice(claimant);
+                    if let Ok(frame) = peer.engine.encrypt_gossip_payload(&payload) {
+                        if let Some(ep) = peer.endpoint {
+                            udp_out.push((ep, frame));
+                        } else if self.relay.is_some() {
+                            relay_out.push((peer_id, frame));
+                        }
+                    }
+                }
+            }
+        }
+        for (ep, frame) in udp_out {
+            let _ = send_udp(&self.socket, &frame, ep).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for (peer_id, frame) in relay_out {
+                let _ = relay.send(peer_id, &frame).await;
+            }
         }
     }
 
@@ -837,6 +1080,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     "peer {} stale; re-probing STUN and re-running discovery",
                     hex::encode(&node_id[..4])
                 );
+                if let Some(log) = self.event_log.as_mut() {
+                    log.log(
+                        "peer_stale",
+                        serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                    );
+                }
                 self.peers.revoke_peer(node_id);
                 stale_detected = true;
             }
@@ -945,16 +1194,29 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                             peer.last_announcement_ts = Some(ann.timestamp);
                             peer.lookup_failures = 0;
                         }
+                        if let Some(log) = self.event_log.as_mut() {
+                            log.log(
+                                "discovery_ok",
+                                serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": self.peers.get(&node_id).map_or(0, |p| p.candidate_endpoints.len())}),
+                            );
+                        }
                         accepted = true;
                     }
                 }
                 if !accepted {
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "discovery_fail",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
                     if let Some(peer) = self.peers.get_mut(&node_id) {
                         peer.lookup_failures = peer.lookup_failures.saturating_add(1);
                     }
                 }
             }
 
+            let cert_frame = self.cert_frame();
             let Some(peer) = self.peers.get_mut(&node_id) else {
                 continue;
             };
@@ -973,6 +1235,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     if !targets.is_empty() {
                         // Probe all candidate endpoints simultaneously with the same HS_INIT.
                         for addr in targets {
+                            if let Some(frame) = &cert_frame {
+                                outbound.push((addr, frame.clone()));
+                            }
                             for pkt in &chunks {
                                 outbound.push((addr, pkt.clone()));
                             }
@@ -1052,11 +1317,44 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
     }
 
-    fn resolve_handshake_peer(&self, raw: &[u8]) -> Option<NodeId> {
+    fn resolve_handshake_peer(&mut self, raw: &[u8], src: SocketAddr) -> Option<NodeId> {
         match raw.first().copied() {
             Some(HS_MSG_INIT) if raw.len() >= 37 => {
                 let node_id: NodeId = raw[5..37].try_into().ok()?;
-                self.peers.get(&node_id).map(|_| node_id)
+                if self.peers.get(&node_id).is_some() {
+                    return Some(node_id);
+                }
+                // Unknown peer: admit only with a fresh verified NodeCert.
+                let fresh = self.pending_certs.get(&node_id).is_some_and(|(_, _, t)| {
+                    Instant::now().duration_since(*t) < Duration::from_secs(180)
+                });
+                let delegation_id = self
+                    .pending_certs
+                    .get(&node_id)
+                    .and_then(|(_, d, _)| d.as_ref().map(|d| d.id));
+                if let Some(id) = delegation_id {
+                    if let Some(claimed) = self.enroll_claims.get(&id) {
+                        if *claimed != node_id {
+                            return None;
+                        }
+                    }
+                }
+                if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, Some(src))
+                {
+                    if let Some(id) = delegation_id {
+                        self.record_enroll_claim(id, node_id);
+                        self.admitted_delegations.insert(node_id, id);
+                    }
+                    tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "cert_admitted",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
+                    return Some(node_id);
+                }
+                None
             }
             Some(HS_MSG_RESP) if raw.len() >= 9 => {
                 let receiver_index = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]);
@@ -1070,7 +1368,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         now.duration_since(self.started_at).as_millis() as u64
     }
 
-    fn allow_handshake_chunk(&mut self, ip: IpAddr, now: Instant) -> bool {
+    fn allow_ip_chunk(&mut self, ip: IpAddr, now: Instant) -> bool {
         if !self.ip_chunk_rates.contains_key(&ip) && self.ip_chunk_rates.len() >= MAX_RATE_LIMIT_IPS
         {
             self.ip_chunk_rates
@@ -1114,6 +1412,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
     }
 
+    fn allow_relay_forward(&mut self, sender: NodeId, bytes: usize, now: Instant) -> bool {
+        let entry = self.relay_rates.entry(sender).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 0, 0);
+        }
+        if entry.1 >= MAX_RELAY_PACKETS_PER_PEER_PER_SEC
+            || entry.2.saturating_add(bytes as u64) > MAX_RELAY_BYTES_PER_PEER_PER_SEC
+        {
+            return false;
+        }
+        entry.1 += 1;
+        entry.2 += bytes as u64;
+        true
+    }
+
     async fn handle_peer_relay_packet(&mut self, packet: &[u8], src: SocketAddr) {
         if packet.len() <= PEER_RELAY_HEADER_LEN || packet.len() > UDP_BUF_SIZE {
             return;
@@ -1122,6 +1435,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
         let inner = &packet[PEER_RELAY_HEADER_LEN..];
+        // 1-hop iron rule: never relay a PeerRelay frame. Relay-over-relay would
+        // allow forwarding loops and packet storms from a misconfigured mesh.
+        if inner.first() == Some(&(PacketType::PeerRelay as u8)) {
+            return;
+        }
 
         let Some(sender_id) = self.peers.node_id_by_endpoint(src) else {
             return;
@@ -1132,11 +1450,15 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         // Peer-as-Relay blind forwarding: if enabled and sender is an authenticated peer,
         // rewrite the 32-byte header from dst_node_id to sender_id and forward opaque bytes.
-        let sender_authed = self
-            .peers
-            .get(&sender_id)
-            .is_some_and(|p| p.last_authenticated_rx.is_some());
-        if self.enable_peer_relay && sender_authed {
+        let now = Instant::now();
+        let sender_authed = self.peers.get(&sender_id).is_some_and(|p| {
+            p.last_authenticated_rx
+                .is_some_and(|t| now.duration_since(t) <= RELAY_SENDER_AUTH_MAX_AGE)
+        });
+        if self.enable_peer_relay
+            && sender_authed
+            && self.allow_relay_forward(sender_id, packet.len(), now)
+        {
             if let Some(dst_ep) = self.peers.get(&peer_id).and_then(|p| p.endpoint) {
                 let framed = encode_peer_relay(&sender_id, inner);
                 let _ = send_udp(&self.socket, &framed, dst_ep).await;
@@ -1187,7 +1509,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.receive_packet(packet, now_ms, &mut OsRng)
             }
-            Some(PacketType::CookieReply) | Some(PacketType::PeerRelay) | None => return,
+            Some(PacketType::CookieReply)
+            | Some(PacketType::PeerRelay)
+            | Some(PacketType::CertPresent)
+            | None => return,
         };
 
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
@@ -1225,11 +1550,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                if let Ok(list) = SignedBlocklist::decode(&bytes) {
-                    if self.apply_blocklist(&list).is_ok() {
-                        self.gossip_blocklist().await;
-                    }
-                }
+                self.handle_gossip_payload(src_node_id, &bytes).await;
             }
             _ => {}
         }
@@ -1295,4 +1616,95 @@ fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipnet::IpNet;
+    use zeroweft_core::derive_node_ipv4;
+    use zeroweft_tun::MockTun;
+
+    fn make_claim(id: [u8; 16], claimant: NodeId) -> Vec<u8> {
+        let mut p = b"ZWCLAIM1".to_vec();
+        p.extend_from_slice(&id);
+        p.extend_from_slice(&claimant);
+        p
+    }
+
+    #[tokio::test]
+    async fn forged_zwclaim1_does_not_revoke_unrelated_or_admin_peer() {
+        let local = Identity::generate(&mut OsRng);
+        let admin = Identity::generate(&mut OsRng);
+        let legitimate = Identity::generate(&mut OsRng);
+        let other = Identity::generate(&mut OsRng);
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let admin_ep: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let mut cfg = TunnelConfig::new(
+            local,
+            vec![PeerSpec {
+                node_id: admin.node_id(),
+                x25519_public: admin.x25519_public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&admin.node_id())))],
+                endpoint: Some(admin_ep),
+            }],
+        );
+        cfg.admin_pubkey = Some(admin.node_id());
+        let mut tunnel = Tunnel::new(tun, sock, cfg);
+
+        let delegation_id = [0x42u8; 16];
+        // First claim recorded for `legitimate`.
+        tunnel
+            .handle_gossip_payload(
+                admin.node_id(),
+                &make_claim(delegation_id, legitimate.node_id()),
+            )
+            .await;
+        // Forged conflicting claim targeting the static admin peer must NOT revoke admin.
+        tunnel
+            .handle_gossip_payload(other.node_id(), &make_claim(delegation_id, admin.node_id()))
+            .await;
+        assert_eq!(tunnel.peer_endpoint(&admin.node_id()), Some(admin_ep));
+
+        // Now dynamically admit `other` under a DIFFERENT delegation id.
+        let other_ep: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        assert!(tunnel.peers.add_dynamic(other.node_id(), Some(other_ep)));
+        tunnel
+            .admitted_delegations
+            .insert(other.node_id(), [0x99u8; 16]);
+        tunnel
+            .handle_gossip_payload(admin.node_id(), &make_claim(delegation_id, other.node_id()))
+            .await;
+        assert_eq!(tunnel.peer_endpoint(&other.node_id()), Some(other_ep));
+
+        // A conflicting claim matching `other`'s ACTUAL delegation id DOES revoke `other`.
+        tunnel
+            .handle_gossip_payload(
+                admin.node_id(),
+                &make_claim([0x99u8; 16], legitimate.node_id()),
+            )
+            .await;
+        tunnel
+            .handle_gossip_payload(admin.node_id(), &make_claim([0x99u8; 16], other.node_id()))
+            .await;
+        assert_eq!(tunnel.peer_endpoint(&other.node_id()), None);
+    }
+
+    #[tokio::test]
+    async fn enroll_claims_is_bounded_to_max() {
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut tunnel = Tunnel::new(tun, sock, TunnelConfig::new(local, vec![]));
+        let claimant = Identity::generate(&mut OsRng).node_id();
+        for i in 0..(MAX_ENROLL_CLAIMS + 32) {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            tunnel.record_enroll_claim(id, claimant);
+        }
+        assert_eq!(tunnel.enroll_claims.len(), MAX_ENROLL_CLAIMS);
+        assert_eq!(tunnel.enroll_claim_order.len(), MAX_ENROLL_CLAIMS);
+    }
 }

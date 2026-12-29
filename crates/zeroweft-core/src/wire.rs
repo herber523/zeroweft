@@ -132,6 +132,8 @@ pub enum PacketType {
     CookieReply = 0x04,
     BlocklistGossip = 0x05,
     PeerRelay = 0x06,
+    /// Admin-signed NodeCert presentation preceding a handshake (0x07).
+    CertPresent = 0x07,
 }
 
 impl PacketType {
@@ -143,6 +145,7 @@ impl PacketType {
             0x04 => Some(Self::CookieReply),
             0x05 => Some(Self::BlocklistGossip),
             0x06 => Some(Self::PeerRelay),
+            0x07 => Some(Self::CertPresent),
             _ => None,
         }
     }

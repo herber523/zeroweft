@@ -18,18 +18,20 @@ crates/
 │                    # - KDF / MAC1 / MAC2 CookieReply (0x04, 37 B, 0.027x amplification)
 │                    # - Pre-signature monotonic timestamp_ns replay guard (persisted to disk)
 │                    # - 64-bit sliding replay window + zero-drop in-band rekey
-│                    # - SignedBlocklist (versioned, anti-rollback revocation)
+│                    # - SignedBlocklist (versioned, anti-rollback, paginated gossip)
+│                    # - NodeCert + paged SignedRoster (BEP 44 <= 950 B, anti-rollback)
 ├── zeroweft-tun/    # Async L3 TUN abstraction (tun-rs, default MTU 1280)
-│                    # - AsyncTun trait (RealTun + rootless MockTun)
+│                    # - AsyncTun trait (RealTun dual-stack IPv4+IPv6 w/ v4 fallback + MockTun)
 ├── zeroweft-net/    # Dual-stack UDP transport, discovery, NAT traversal & self-healing
-│                    # - PeerTable (longest-prefix allowed_ips routing)
-│                    # - EndpointCache (persistent Tier 0 endpoint + last_hs_ts)
+│                    # - PeerTable (longest-prefix allowed_ips, auto fd7a::/128, cert/roster sync)
+│                    # - EndpointCache (persistent Tier 0 endpoint + last_hs_ts + roster version)
 │                    # - MultiDiscovery: Mainline DHT (BEP 44) + Nostr WSS (kind 30078)
 │                    # - AEAD-encrypted PeerAnnouncement + blinded d/t tags + network_epoch
 │                    # - Candidate priority: host -> explicit -> STUN reflexive -> UPnP IGD
 │                    # - Simultaneous UDP probing, authenticated roaming & Relay -> Direct upgrade
-│                    # - Blind WebSocket RelayServer / RelayClient fallback
-└── zw-cli/          # `zw` binary (init, id, add, invite, join, up, status, keygen, relay, blocklist)
+│                    # - Peer-as-Relay (0x06) zero-knowledge forwarding + WebSocket blind relay
+│                    # - Live telemetry over 0600 Unix domain IPC socket (SUDO_UID/GID aware)
+└── zw-cli/          # `zw` binary (init, id, add, invite, join, up, status, top, keygen, relay, blocklist, cert)
 ```
 
 ## Install
@@ -80,14 +82,36 @@ On node B, pipe the URI via `stdin` using `zw join -` to keep `network_secret` o
 zw join - --name node-a
 ```
 
+### 2b. One-claim enrollment (recommended for new members)
+
+Admin creates a one-claim enrollment blob for a named member and sends it privately (valid 15 minutes, first claim only):
+
+```sh
+zw invite --enroll bob
+```
+
+The new member pastes it once — identity, self-signed certificate (7 days, name pre-bound by admin), trust anchor, and `network_secret` are installed automatically, no config editing and no need to send a NodeID back:
+
+```sh
+zw join <enrollment-blob>
+sudo zw up
+```
+
+Nodes that trust the admin pubkey admit the member dynamically when the certificate chain (admin → delegation → node) is presented during handshake; a gossip first-claim registry ensures only the first identity using a delegation is accepted network-wide.
+
 ### 3. Bring up the tunnel
 
 ```sh
 sudo zw up
-zw status
+zw status     # live telemetry table via local 0600 IPC socket (static fallback when offline)
+zw top        # refreshes live topology/RTT/TX/RX view every 1s until Ctrl-C
+sudo zw up --event-log events.jsonl   # optional dogfooding state-transition log (metadata only)
+zw stats      # summarize events.jsonl: counts, discovery success rate, handshake RTT p95
 ```
 
-Candidate endpoints are prioritized `host` -> `explicit` -> `STUN reflexive` -> `UPnP IGD` (validated against the SSDP responder's private IPv4 and cleaned up on shutdown), with automatic fallback to `RelayClient` and ICE-style promotion back to direct UDP when reachable.
+`RealTun` configures both the derived IPv4 (`100.64.x.y/10`) and IPv6 ULA (`fd7a::.../16`) addresses (gracefully falling back to IPv4-only if IPv6 is disabled on the host), and `PeerTable` automatically routes every peer's derived `fd7a::.../128` alongside IPv4.
+
+Candidate endpoints are prioritized `host` -> `explicit` -> `STUN reflexive` -> `UPnP IGD` (validated against the SSDP responder's private IPv4 and cleaned up on shutdown), with automatic fallback to Peer-as-Relay (`0x06`) or `RelayClient` and ICE-style promotion back to direct UDP when reachable.
 
 ## Optional Explicit Overrides & Tools
 
@@ -99,10 +123,24 @@ dht = true
 nostr_relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
 network_secret = "<64-char-hex>"
 network_epoch = 1
+enable_peer_relay = false
 relay_url = "ws://203.0.113.20:51878"
 admin_pubkey = "<admin-ed25519-pubkey-hex>"
 blocklist_path = "blocklist.bin"
+node_cert_path = "node.cert"
+roster_path = "roster.bin"
 ```
+
+Peers can also specify `relay_peer = "<node-id-hex>"` under `[[peer]]` to traverse dual-symmetric NAT through a public peer in the same mesh running `enable_peer_relay = true` (zero-knowledge `0x06` forwarding).
+
+### Node certificates & paged rosters
+
+```sh
+zw cert issue --admin-key <admin-ed25519-private-hex> --node <peer-node-id-hex> --name laptop --days 30 --out node.cert
+zw cert verify --admin-pubkey <admin-ed25519-pubkey-hex> --in node.cert
+```
+
+When `admin_pubkey` and `node_cert_path` are configured, `zw up` verifies the local `NodeCert` on startup and rejects invalid or expired certificates. When `roster_path` is configured, `PeerTable::sync_from_roster` verifies the signed paged roster, enforces monotonic anti-rollback (persisted in `EndpointCache`), and registers all roster peers automatically.
 
 ### Blind relay (zero-knowledge WebSocket forwarder)
 
@@ -117,6 +155,8 @@ zw blocklist init --key <admin-ed25519-private-hex> --out blocklist.bin
 zw blocklist revoke --key <admin-ed25519-private-hex> --in blocklist.bin --node <peer-node-id-hex>
 zw blocklist verify --pubkey <admin-ed25519-pubkey-hex> --in blocklist.bin
 ```
+
+Revocation lists propagate peer-to-peer via paginated `BlocklistGossip` (`0x05`) frames, each capped at `MAX_GOSSIP_PAYLOAD = 1100` bytes.
 
 ## License
 
