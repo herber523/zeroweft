@@ -13,6 +13,7 @@ base64.workspace = true
 clap.workspace = true
 hex.workspace = true
 ipnet.workspace = true
+qrcode.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 tokio.workspace = true

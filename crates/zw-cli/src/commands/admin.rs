@@ -2,9 +2,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use zeroweft_core::{Identity, NodeCert, NodeId, SignedBlocklist};
+use zeroweft_core::{Identity, NodeCert, NodeId, RosterBuilder, RosterEntry, SignedBlocklist};
 
-use crate::commands::{unix_now, BlocklistAction, CertAction};
+use crate::commands::{unix_now, BlocklistAction, CertAction, RosterAction};
 use crate::config::decode_key32;
 
 fn read_secret_key(
@@ -159,5 +159,110 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
             );
             Ok(())
         }
+    }
+}
+
+/// Parses `<node_id_hex>[:<name>][:routes=c1,c2][:acls=r1,r2]` into a [`RosterEntry`].
+/// Preserves colons inside IPv6 CIDRs (e.g. `fd7a:1::/48`) and ACL rules (e.g. `tcp:22`).
+pub fn parse_roster_peer_spec(spec: &str) -> Result<RosterEntry, String> {
+    let (node_hex, rest) = match spec.split_once(':') {
+        Some((h, r)) => (h, r),
+        None => (spec, ""),
+    };
+    let node_id: NodeId = decode_key32(node_hex, "peer node_id")?;
+
+    // Locate optional `routes=` and `acls=` tags (at start of rest or preceded by `:`).
+    let mut markers: Vec<(usize, usize, &str)> = Vec::new();
+    for key in ["routes=", "acls="] {
+        let needle_colon = format!(":{key}");
+        if rest.starts_with(key) {
+            markers.push((0, key.len(), key));
+        } else if let Some(pos) = rest.find(&needle_colon) {
+            markers.push((pos, pos + needle_colon.len(), key));
+        }
+    }
+    markers.sort_by_key(|m| m.0);
+
+    let name_end = markers.first().map_or(rest.len(), |m| m.0);
+    let name = rest[..name_end].to_string();
+    let mut advertised_routes = Vec::new();
+    let mut acl_rules = Vec::new();
+
+    for (i, &(_, val_start, key)) in markers.iter().enumerate() {
+        let val_end = markers.get(i + 1).map_or(rest.len(), |m| m.0);
+        let items: Vec<String> = rest[val_start..val_end]
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if key == "routes=" {
+            advertised_routes = items;
+        } else {
+            acl_rules = items;
+        }
+    }
+    Ok(RosterEntry {
+        node_id,
+        name,
+        advertised_routes,
+        acl_rules,
+    })
+}
+
+pub fn cmd_roster(action: RosterAction) -> Result<(), String> {
+    match action {
+        RosterAction::Build {
+            key_file,
+            version,
+            peers,
+            out,
+        } => {
+            let secret = read_secret_key(None, Some(key_file), "key")?;
+            let admin = Identity::from_ed25519_bytes(secret);
+            let mut entries = Vec::with_capacity(peers.len());
+            for spec in &peers {
+                entries.push(parse_roster_peer_spec(spec)?);
+            }
+            let (meta, pages) = RosterBuilder::build_pages(version, unix_now(), &entries, &admin)
+                .map_err(|e| format!("failed to build signed roster: {e}"))?;
+            fs::create_dir_all(&out)
+                .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
+            let meta_path = out.join("meta.bin");
+            fs::write(&meta_path, meta.encode())
+                .map_err(|e| format!("failed to write {}: {e}", meta_path.display()))?;
+            for page in &pages {
+                let p = out.join(format!("p{}.bin", page.page_index));
+                fs::write(&p, page.encode())
+                    .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+            }
+            println!(
+                "built signed roster v{} ({} page(s), {} peer(s)) -> {}",
+                meta.version,
+                pages.len(),
+                entries.len(),
+                out.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_roster_peer_spec_with_routes_and_acls() {
+        let id = Identity::generate(&mut rand_core::OsRng);
+        let hex_id = hex::encode(id.node_id());
+        let spec = format!("{hex_id}:office:routes=10.0.0.0/24,192.168.10.0/24:acls=tcp:22,icmp");
+        let entry = parse_roster_peer_spec(&spec).unwrap();
+        assert_eq!(entry.node_id, id.node_id());
+        assert_eq!(entry.name, "office");
+        assert_eq!(
+            entry.advertised_routes,
+            vec!["10.0.0.0/24", "192.168.10.0/24"]
+        );
+        assert_eq!(entry.acl_rules, vec!["tcp:22", "icmp"]);
     }
 }

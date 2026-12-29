@@ -27,8 +27,9 @@ pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use roster::{
     encode_roster_meta_gossip, encode_roster_page_gossip, RosterBuilder, RosterEntry, RosterError,
-    RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, MAX_ROSTER_FUTURE_SKEW_SECS,
-    MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
+    RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, MAX_ROSTER_ACLS_PER_ENTRY,
+    MAX_ROSTER_FUTURE_SKEW_SECS, MAX_ROSTER_ITEM_LEN, MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES,
+    MAX_ROSTER_ROUTES_PER_ENTRY, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine, PREVIOUS_SESSION_LIFETIME_MS};
 pub use wire::{

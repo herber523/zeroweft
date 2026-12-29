@@ -9,12 +9,13 @@ pub mod discovery;
 pub mod event_log;
 pub mod peer;
 pub mod relay;
+pub mod routes;
 pub mod stun;
 pub mod telemetry;
 pub mod tunnel;
 pub mod upnp;
 
-pub use acl::{allow_packet, inspect_l3_packet, AclProto, AclRule};
+pub use acl::{allow_packet, inspect_l3_packet, parse_acl_rule, AclProto, AclRule};
 pub use cache::EndpointCache;
 pub use candidates::{
     collect_host_candidates, is_usable_host_ip, merge_candidates, MAX_HOST_CANDIDATES,
@@ -31,6 +32,7 @@ pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{
     probe_relay_latency, RelayClient, RelayServer, MAX_RELAY_CLIENTS, MAX_RELAY_FRAME_BYTES,
 };
+pub use routes::{is_safe_routable_cidr, route_command_args, RouteManager};
 pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
     parse_stun_tx_id, stun_servers_from_env, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,

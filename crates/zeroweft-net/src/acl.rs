@@ -20,6 +20,42 @@ pub struct AclRule {
     pub allow: bool,
 }
 
+/// Parses a compact roster ACL rule string into an [`AclRule`].
+///
+/// Supported forms: `tcp:22`, `udp:53`, `icmp`, `any`, optionally prefixed with
+/// `allow:` or `deny:` (defaulting to `allow`).
+pub fn parse_acl_rule(s: &str) -> Option<AclRule> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (allow, rest) = if let Some(r) = s.strip_prefix("allow:") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix("deny:") {
+        (false, r)
+    } else {
+        (true, s)
+    };
+    let (proto_str, port) = match rest.split_once(':') {
+        Some((p, port_str)) => {
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (p, Some(port))
+        }
+        None => (rest, None),
+    };
+    let proto = match proto_str.to_ascii_lowercase().as_str() {
+        "tcp" => AclProto::Tcp,
+        "udp" => AclProto::Udp,
+        "icmp" => AclProto::Icmp,
+        "any" => AclProto::Any,
+        _ => return None,
+    };
+    Some(AclRule { proto, port, allow })
+}
+
 /// Extracts `(proto, dst_port)` from a raw IPv4 or IPv6 L3 packet.
 pub fn inspect_l3_packet(pkt: &[u8]) -> Option<(AclProto, Option<u16>)> {
     let first = *pkt.first()?;

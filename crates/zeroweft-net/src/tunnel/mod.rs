@@ -300,6 +300,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) latest_blocklist: Option<SignedBlocklist>,
     pub(super) roster_verifier: Option<RosterVerifier>,
     pub(super) latest_roster: Option<(RosterMeta, Vec<RosterPage>)>,
+    pub(super) route_manager: Option<crate::routes::RouteManager>,
     pub(super) cookie_guard: CookieGuard,
     pub(super) cookie_load_threshold: usize,
     started_at: Instant,
@@ -483,6 +484,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             latest_blocklist,
             roster_verifier,
             latest_roster,
+            route_manager: None,
             cookie_guard: CookieGuard::new(&mut OsRng, 0),
             cookie_load_threshold: config.cookie_load_threshold,
             started_at: Instant::now(),
@@ -504,6 +506,16 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// Attaches a pre-connected [`RelayClient`] for blind relay fallback.
     pub fn attach_relay(&mut self, relay: RelayClient) {
         self.relay = Some(relay);
+    }
+
+    /// Attaches an OS [`RouteManager`](crate::routes::RouteManager) for `accept_routes = true`.
+    /// Never attached by unit tests using `MockTun`.
+    pub fn attach_route_manager(&mut self, mut manager: crate::routes::RouteManager) {
+        let desired = self.peers.all_accepted_routes();
+        if !desired.is_empty() {
+            manager.sync(&desired);
+        }
+        self.route_manager = Some(manager);
     }
 
     pub fn is_peer_established(&self, node_id: &NodeId) -> bool {

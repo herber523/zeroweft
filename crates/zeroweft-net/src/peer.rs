@@ -1,6 +1,6 @@
 //! Peer table and longest-prefix L3 routing (`allowed_ips`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
@@ -10,7 +10,8 @@ use zeroweft_core::{
     NodeId, PeerConfig, RosterError, RosterMeta, RosterPage, RosterVerifier, SessionEngine,
 };
 
-use crate::acl::AclRule;
+use crate::acl::{parse_acl_rule, AclRule};
+use crate::routes::is_safe_routable_cidr;
 
 /// Maximum number of peers allowed in [`PeerTable`] when admitting dynamically via NodeCert.
 pub const MAX_DYNAMIC_PEERS: usize = 256;
@@ -104,6 +105,7 @@ impl PeerEntry {
 /// Stores configured peers, O(1) session-index reverse mapping, and L3 CIDR routes.
 pub struct PeerTable {
     local_identity: Identity,
+    accept_routes: bool,
     peers: HashMap<NodeId, PeerEntry>,
     index_map: HashMap<u32, NodeId>,
 }
@@ -183,6 +185,7 @@ impl PeerTable {
         }
         Self {
             local_identity: identity.clone(),
+            accept_routes,
             peers,
             index_map: HashMap::new(),
         }
@@ -211,7 +214,43 @@ impl PeerTable {
         let self_id = self.local_identity.node_id();
         let mut added = Vec::new();
         for entry in entries {
-            if entry.node_id == self_id || self.peers.contains_key(&entry.node_id) {
+            if entry.node_id == self_id {
+                continue;
+            }
+            let safe_routes: Vec<IpNet> = if self.accept_routes {
+                entry
+                    .advertised_routes
+                    .iter()
+                    .filter_map(|s| s.parse::<IpNet>().ok())
+                    .filter(|&net| is_safe_routable_cidr(net))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let parsed_acls: Vec<AclRule> = entry
+                .acl_rules
+                .iter()
+                .filter_map(|s| parse_acl_rule(s))
+                .collect();
+
+            if let Some(existing) = self.peers.get_mut(&entry.node_id) {
+                let ipv4 = IpNet::from(IpAddr::V4(derive_node_ipv4(&entry.node_id)));
+                let ipv6 = IpNet::from(IpAddr::V6(derive_node_ipv6(&entry.node_id)));
+                if !existing.allowed_ips.contains(&ipv4) {
+                    existing.allowed_ips.push(ipv4);
+                }
+                if !existing.allowed_ips.contains(&ipv6) {
+                    existing.allowed_ips.push(ipv6);
+                }
+                if self.accept_routes {
+                    existing.allowed_subnets = safe_routes.clone();
+                    for subnet in &safe_routes {
+                        if !existing.allowed_ips.contains(subnet) {
+                            existing.allowed_ips.push(*subnet);
+                        }
+                    }
+                }
+                existing.acl_rules = parsed_acls;
                 continue;
             }
             let Some(x25519_public) = derive_x25519_public_from_ed25519(&entry.node_id) else {
@@ -219,7 +258,15 @@ impl PeerTable {
             };
             let ipv4 = derive_node_ipv4(&entry.node_id);
             let ipv6 = derive_node_ipv6(&entry.node_id);
-            let allowed_ips = vec![IpNet::from(IpAddr::V4(ipv4)), IpNet::from(IpAddr::V6(ipv6))];
+            let mut allowed_ips =
+                vec![IpNet::from(IpAddr::V4(ipv4)), IpNet::from(IpAddr::V6(ipv6))];
+            if self.accept_routes {
+                for subnet in &safe_routes {
+                    if !allowed_ips.contains(subnet) {
+                        allowed_ips.push(*subnet);
+                    }
+                }
+            }
             let engine = SessionEngine::new(
                 self.local_identity.clone(),
                 PeerConfig {
@@ -232,8 +279,8 @@ impl PeerTable {
                 PeerEntry {
                     node_id: entry.node_id,
                     allowed_ips,
-                    allowed_subnets: Vec::new(),
-                    acl_rules: Vec::new(),
+                    allowed_subnets: safe_routes,
+                    acl_rules: parsed_acls,
                     endpoint: None,
                     relay_peer: None,
                     learned_relay_peer: None,
@@ -267,6 +314,19 @@ impl PeerTable {
             added.push(entry.node_id);
         }
         Ok(added)
+    }
+
+    /// Returns all currently accepted safe subnet routes across all peers
+    /// (empty when `accept_routes = false`).
+    pub fn all_accepted_routes(&self) -> BTreeSet<IpNet> {
+        if !self.accept_routes {
+            return BTreeSet::new();
+        }
+        self.peers
+            .values()
+            .flat_map(|p| p.allowed_subnets.iter().copied())
+            .filter(|&net| is_safe_routable_cidr(net))
+            .collect()
     }
 
     /// Removes a peer and clears its indices (used when cert-mode rejects an uncertified peer).

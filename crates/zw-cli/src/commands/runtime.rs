@@ -162,13 +162,21 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
 
     if !multi.is_empty() {
         tunnel_cfg.enable_stun = true;
+        let accept_routes = tunnel_cfg.accept_routes;
         let mut tunnel = Tunnel::with_discovery(tun, socket, tunnel_cfg, multi);
+        if accept_routes {
+            tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
+        }
         tunnel
             .run(shutdown_signal())
             .await
             .map_err(|e| format!("tunnel exited with error: {e}"))?;
     } else {
+        let accept_routes = tunnel_cfg.accept_routes;
         let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
+        if accept_routes {
+            tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
+        }
         tunnel
             .run(shutdown_signal())
             .await

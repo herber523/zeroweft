@@ -10,7 +10,9 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 
-use crate::commands::{BlocklistAction, CertAction, HostsAction, PartyAction};
+use crate::commands::{
+    BlocklistAction, CertAction, HostsAction, PartyAction, RosterAction, ServiceAction,
+};
 
 #[derive(Parser)]
 #[command(
@@ -64,6 +66,9 @@ enum Commands {
         /// Create a one-claim enrollment blob for a new named member (admin only)
         #[arg(long)]
         enroll: Option<String>,
+        /// Render a compact UTF-8 QR code for terminal scanning
+        #[arg(long)]
+        qr: bool,
     },
     /// Join a peer using a zw://v1/<node_id>/<network_secret>/<epoch> invite URI (or `-` for stdin)
     Join {
@@ -146,6 +151,16 @@ enum Commands {
         #[command(subcommand)]
         action: CertAction,
     },
+    /// Build signed paged peer rosters with optional subnet routes and ACL rules
+    Roster {
+        #[command(subcommand)]
+        action: RosterAction,
+    },
+    /// Install or uninstall zeroweft as a systemd (Linux) or launchd (macOS) service
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
 }
 
 #[tokio::main]
@@ -167,7 +182,7 @@ async fn main() {
             endpoint,
             config,
         } => commands::node::cmd_add(peer_node_id, name, endpoint, config),
-        Commands::Invite { config, enroll } => commands::node::cmd_invite(config, enroll),
+        Commands::Invite { config, enroll, qr } => commands::node::cmd_invite(config, enroll, qr),
         Commands::Join {
             uri,
             name,
@@ -193,6 +208,8 @@ async fn main() {
         Commands::Relay { listen } => commands::runtime::cmd_relay(listen).await,
         Commands::Blocklist { action } => commands::admin::cmd_blocklist(action),
         Commands::Cert { action } => commands::admin::cmd_cert(action),
+        Commands::Roster { action } => commands::admin::cmd_roster(action),
+        Commands::Service { action } => commands::service::cmd_service(action),
     };
 
     if let Err(err) = result {

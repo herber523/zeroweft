@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod node;
 pub mod runtime;
+pub mod service;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,6 +86,43 @@ pub enum CertAction {
         /// Path to the binary signed NodeCert
         #[arg(short, long = "in")]
         input: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ServiceAction {
+    /// Install a systemd unit (Linux) or launchd plist (macOS) for `zw up`
+    Install {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Install per-user service unit instead of system-wide
+        #[arg(long)]
+        user: bool,
+    },
+    /// Remove the installed systemd unit or launchd plist
+    Uninstall {
+        /// Remove per-user service unit instead of system-wide
+        #[arg(long)]
+        user: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RosterAction {
+    /// Build and sign paged roster files (`meta.bin`, `p0.bin`, ...) with optional routes/ACLs
+    Build {
+        /// Path to file containing admin Ed25519 private key (or `-` for stdin)
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Monotonic roster version
+        #[arg(long)]
+        version: u64,
+        /// Peer spec: `<node_id_hex>[:<name>[:routes=c1,c2][:acls=r1,r2]]` (repeatable)
+        #[arg(long = "peer", required = true)]
+        peers: Vec<String>,
+        /// Output directory for `meta.bin` and `pN.bin`
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 

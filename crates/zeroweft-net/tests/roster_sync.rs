@@ -42,18 +42,9 @@ fn peer_table_sync_from_roster_cert_verify_and_cache_persistence() {
 
     // 2. SignedRoster sync automatically registers derived IPv4 + IPv6 peers.
     let entries = vec![
-        RosterEntry {
-            node_id: local.node_id(),
-            name: "self".into(),
-        },
-        RosterEntry {
-            node_id: peer_a.node_id(),
-            name: "alpha".into(),
-        },
-        RosterEntry {
-            node_id: peer_b.node_id(),
-            name: "beta".into(),
-        },
+        RosterEntry::simple(local.node_id(), "self".into()),
+        RosterEntry::simple(peer_a.node_id(), "alpha".into()),
+        RosterEntry::simple(peer_b.node_id(), "beta".into()),
     ];
     let (meta, pages) = RosterBuilder::build_pages(3, 1_500, &entries, &admin).unwrap();
 
@@ -94,4 +85,57 @@ fn peer_table_sync_from_roster_cert_verify_and_cache_persistence() {
         })
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn roster_sync_enforces_accept_routes_safety_and_applies_acls() {
+    let admin = Identity::generate(&mut OsRng);
+    let local = Identity::generate(&mut OsRng);
+    let peer = Identity::generate(&mut OsRng);
+
+    let entries = vec![RosterEntry {
+        node_id: peer.node_id(),
+        name: "gw".into(),
+        advertised_routes: vec![
+            "192.168.50.0/24".into(),
+            "0.0.0.0/0".into(),
+            "127.0.0.0/8".into(),
+            "169.254.0.0/16".into(),
+            "::/0".into(),
+            "fe80::/10".into(),
+        ],
+        acl_rules: vec!["tcp:22".into(), "deny:any".into()],
+    }];
+    let (meta, pages) = RosterBuilder::build_pages(1, 2_000, &entries, &admin).unwrap();
+
+    // Default accept_routes = false: routes ignored, ACLs still applied.
+    let mut table_closed = PeerTable::new(&local, Vec::new());
+    let mut verifier_closed = RosterVerifier::new(admin.node_id());
+    table_closed
+        .sync_from_roster(&pages, &meta, 2_000, &mut verifier_closed)
+        .unwrap();
+    assert_eq!(
+        table_closed.route_by_dst_ip("192.168.50.10".parse().unwrap()),
+        None
+    );
+    assert!(table_closed.all_accepted_routes().is_empty());
+    assert_eq!(
+        table_closed.get(&peer.node_id()).unwrap().acl_rules.len(),
+        2
+    );
+
+    // Opt-in accept_routes = true: only safe prefix installed; dangerous prefixes dropped.
+    let mut table_open = PeerTable::new_with_options(&local, Vec::new(), true);
+    let mut verifier_open = RosterVerifier::new(admin.node_id());
+    table_open
+        .sync_from_roster(&pages, &meta, 2_000, &mut verifier_open)
+        .unwrap();
+    assert_eq!(
+        table_open.route_by_dst_ip("192.168.50.10".parse().unwrap()),
+        Some(peer.node_id())
+    );
+    assert_eq!(
+        table_open.all_accepted_routes(),
+        ["192.168.50.0/24".parse().unwrap()].into_iter().collect()
+    );
 }
