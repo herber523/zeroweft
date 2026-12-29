@@ -363,8 +363,15 @@ pub struct NostrDiscovery {
     timeout: Duration,
 }
 
+/// Ensures a process-level `rustls` CryptoProvider (`ring`) is installed before WSS connections.
+#[allow(deprecated)]
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 impl NostrDiscovery {
     pub fn new(relays: Vec<String>) -> Self {
+        ensure_crypto_provider();
         Self {
             relays,
             timeout: Duration::from_secs(5),
