@@ -1,0 +1,333 @@
+//! Paged admin-signed peer roster (`RosterMeta` + `RosterPage`) designed for
+//! BEP 44 DHT items (`salt = "meta"`, `"p0"`, `"p1"`, ...) strictly `<= 950 B`.
+
+use std::collections::BTreeMap;
+
+use crate::crypto::{verify_bytes, Identity, NodeId};
+use crate::CoreError;
+
+/// Strict maximum encoded byte size per [`RosterPage`] for BEP 44 compatibility.
+pub const MAX_ROSTER_PAGE_BYTES: usize = 950;
+
+/// Maximum UTF-8 byte length of a [`RosterEntry`] name.
+pub const MAX_ROSTER_NAME_LEN: usize = 32;
+
+const ROSTER_META_TYPE: u8 = 1;
+const ROSTER_PAGE_TYPE: u8 = 2;
+const ROSTER_META_DOMAIN: &[u8] = b"zeroweft-v1-roster-meta";
+const ROSTER_PAGE_DOMAIN: &[u8] = b"zeroweft-v1-roster-page";
+const PAGE_FIXED_OVERHEAD: usize = 1 + 8 + 2 + 2 + 64; // type + ver + idx + count + sig
+
+/// Single peer entry inside a [`RosterPage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub node_id: NodeId,
+    pub name: String,
+}
+
+impl RosterEntry {
+    fn encoded_len(&self) -> usize {
+        32 + 1 + self.name.len()
+    }
+}
+
+/// Signed metadata describing the latest roster version (`salt = "meta"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterMeta {
+    pub version: u64,
+    pub page_count: u16,
+    pub issued_at: u64,
+    pub admin_sig: [u8; 64],
+}
+
+impl RosterMeta {
+    pub fn verify(&self, admin_pubkey: &NodeId) -> bool {
+        let unsigned = encode_meta_unsigned(self.version, self.page_count, self.issued_at);
+        let payload = domain_payload(ROSTER_META_DOMAIN, &unsigned);
+        verify_bytes(admin_pubkey, &payload, &self.admin_sig)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = encode_meta_unsigned(self.version, self.page_count, self.issued_at);
+        out.extend_from_slice(&self.admin_sig);
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, CoreError> {
+        if raw.len() != 1 + 8 + 2 + 8 + 64 {
+            return Err(CoreError::InvalidWire("roster meta length mismatch"));
+        }
+        if raw[0] != ROSTER_META_TYPE {
+            return Err(CoreError::InvalidWire("roster meta type mismatch"));
+        }
+        let version = u64::from_be_bytes(raw[1..9].try_into().unwrap());
+        let page_count = u16::from_be_bytes(raw[9..11].try_into().unwrap());
+        let issued_at = u64::from_be_bytes(raw[11..19].try_into().unwrap());
+        let admin_sig: [u8; 64] = raw[19..83].try_into().unwrap();
+        Ok(Self {
+            version,
+            page_count,
+            issued_at,
+            admin_sig,
+        })
+    }
+}
+
+/// Signed page of roster entries (`salt = "p0"`, `"p1"`, ...), strictly `<= 950 B`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterPage {
+    pub version: u64,
+    pub page_index: u16,
+    pub entries: Vec<RosterEntry>,
+    pub admin_sig: [u8; 64],
+}
+
+impl RosterPage {
+    pub fn verify(&self, admin_pubkey: &NodeId) -> bool {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.name.len() > MAX_ROSTER_NAME_LEN)
+        {
+            return false;
+        }
+        let unsigned = encode_page_unsigned(self.version, self.page_index, &self.entries);
+        if unsigned.len() + 64 > MAX_ROSTER_PAGE_BYTES {
+            return false;
+        }
+        let payload = domain_payload(ROSTER_PAGE_DOMAIN, &unsigned);
+        verify_bytes(admin_pubkey, &payload, &self.admin_sig)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = encode_page_unsigned(self.version, self.page_index, &self.entries);
+        out.extend_from_slice(&self.admin_sig);
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, CoreError> {
+        if raw.len() > MAX_ROSTER_PAGE_BYTES {
+            return Err(CoreError::InvalidWire("roster page exceeds 950 bytes"));
+        }
+        if raw.len() < PAGE_FIXED_OVERHEAD {
+            return Err(CoreError::InvalidWire("roster page too short"));
+        }
+        if raw[0] != ROSTER_PAGE_TYPE {
+            return Err(CoreError::InvalidWire("roster page type mismatch"));
+        }
+        let version = u64::from_be_bytes(raw[1..9].try_into().unwrap());
+        let page_index = u16::from_be_bytes(raw[9..11].try_into().unwrap());
+        let count = u16::from_be_bytes(raw[11..13].try_into().unwrap()) as usize;
+
+        let mut off = 13;
+        let sig_start = raw.len() - 64;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if off + 33 > sig_start {
+                return Err(CoreError::InvalidWire("truncated roster entry"));
+            }
+            let node_id: NodeId = raw[off..off + 32].try_into().unwrap();
+            let name_len = raw[off + 32] as usize;
+            off += 33;
+            if name_len > MAX_ROSTER_NAME_LEN || off + name_len > sig_start {
+                return Err(CoreError::InvalidWire("invalid roster entry name length"));
+            }
+            let name = core::str::from_utf8(&raw[off..off + name_len])
+                .map_err(|_| CoreError::InvalidWire("roster entry name is not valid UTF-8"))?
+                .to_string();
+            off += name_len;
+            entries.push(RosterEntry { node_id, name });
+        }
+        if off != sig_start {
+            return Err(CoreError::InvalidWire("roster page trailing bytes"));
+        }
+        let admin_sig: [u8; 64] = raw[sig_start..].try_into().unwrap();
+        Ok(Self {
+            version,
+            page_index,
+            entries,
+            admin_sig,
+        })
+    }
+}
+
+/// Splits and signs a full roster into BEP 44-sized [`RosterPage`]s plus [`RosterMeta`].
+pub struct RosterBuilder;
+
+impl RosterBuilder {
+    pub fn build_pages(
+        version: u64,
+        issued_at: u64,
+        entries: &[RosterEntry],
+        admin: &Identity,
+    ) -> Result<(RosterMeta, Vec<RosterPage>), CoreError> {
+        let mut pages = Vec::new();
+        let mut current: Vec<RosterEntry> = Vec::new();
+        let mut current_size = PAGE_FIXED_OVERHEAD;
+
+        for entry in entries {
+            if entry.name.len() > MAX_ROSTER_NAME_LEN {
+                return Err(CoreError::InvalidWire("roster entry name exceeds 32 bytes"));
+            }
+            let entry_len = entry.encoded_len();
+            if !current.is_empty() && current_size + entry_len > MAX_ROSTER_PAGE_BYTES {
+                let page_index = pages.len() as u16;
+                pages.push(sign_page(version, page_index, current, admin));
+                current = Vec::new();
+                current_size = PAGE_FIXED_OVERHEAD;
+            }
+            current_size += entry_len;
+            current.push(entry.clone());
+        }
+        if !current.is_empty() {
+            let page_index = pages.len() as u16;
+            pages.push(sign_page(version, page_index, current, admin));
+        }
+
+        let page_count = pages.len() as u16;
+        let unsigned_meta = encode_meta_unsigned(version, page_count, issued_at);
+        let admin_sig = admin.sign(&domain_payload(ROSTER_META_DOMAIN, &unsigned_meta));
+        let meta = RosterMeta {
+            version,
+            page_count,
+            issued_at,
+            admin_sig,
+        };
+        Ok((meta, pages))
+    }
+}
+
+/// Errors returned when verifying a paged [`SignedRoster`](RosterVerifier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterError {
+    InvalidMetaSignature,
+    InvalidPageSignature(u16),
+    StaleVersion { current: u64, incoming: u64 },
+    PageCountMismatch { expected: u16, got: usize },
+    PageVersionMismatch { page_index: u16 },
+    MissingPage(u16),
+    DuplicatePage(u16),
+}
+
+impl core::fmt::Display for RosterError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RosterError {}
+
+/// Stateful verifier enforcing signatures, completeness, and monotonic anti-rollback.
+#[derive(Debug, Clone)]
+pub struct RosterVerifier {
+    admin_pubkey: NodeId,
+    current_version: Option<u64>,
+}
+
+impl RosterVerifier {
+    pub fn new(admin_pubkey: NodeId) -> Self {
+        Self {
+            admin_pubkey,
+            current_version: None,
+        }
+    }
+
+    pub fn current_version(&self) -> Option<u64> {
+        self.current_version
+    }
+
+    /// Verifies `meta` and all `pages`, advances `current_version`, and returns all entries.
+    pub fn verify_and_assemble(
+        &mut self,
+        meta: &RosterMeta,
+        pages: &[RosterPage],
+    ) -> Result<Vec<RosterEntry>, RosterError> {
+        if !meta.verify(&self.admin_pubkey) {
+            return Err(RosterError::InvalidMetaSignature);
+        }
+        if let Some(current) = self.current_version {
+            if meta.version <= current {
+                return Err(RosterError::StaleVersion {
+                    current,
+                    incoming: meta.version,
+                });
+            }
+        }
+        if pages.len() != usize::from(meta.page_count) {
+            return Err(RosterError::PageCountMismatch {
+                expected: meta.page_count,
+                got: pages.len(),
+            });
+        }
+
+        let mut indexed: BTreeMap<u16, &RosterPage> = BTreeMap::new();
+        for page in pages {
+            if page.version != meta.version {
+                return Err(RosterError::PageVersionMismatch {
+                    page_index: page.page_index,
+                });
+            }
+            if !page.verify(&self.admin_pubkey) {
+                return Err(RosterError::InvalidPageSignature(page.page_index));
+            }
+            if indexed.insert(page.page_index, page).is_some() {
+                return Err(RosterError::DuplicatePage(page.page_index));
+            }
+        }
+
+        let mut out = Vec::new();
+        for idx in 0..meta.page_count {
+            let page = indexed.get(&idx).ok_or(RosterError::MissingPage(idx))?;
+            out.extend(page.entries.iter().cloned());
+        }
+        self.current_version = Some(meta.version);
+        Ok(out)
+    }
+}
+
+fn sign_page(
+    version: u64,
+    page_index: u16,
+    entries: Vec<RosterEntry>,
+    admin: &Identity,
+) -> RosterPage {
+    let unsigned = encode_page_unsigned(version, page_index, &entries);
+    let admin_sig = admin.sign(&domain_payload(ROSTER_PAGE_DOMAIN, &unsigned));
+    RosterPage {
+        version,
+        page_index,
+        entries,
+        admin_sig,
+    }
+}
+
+fn encode_meta_unsigned(version: u64, page_count: u16, issued_at: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 8 + 2 + 8 + 64);
+    out.push(ROSTER_META_TYPE);
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&page_count.to_be_bytes());
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out
+}
+
+fn encode_page_unsigned(version: u64, page_index: u16, entries: &[RosterEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAX_ROSTER_PAGE_BYTES);
+    out.push(ROSTER_PAGE_TYPE);
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&page_index.to_be_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    for entry in entries {
+        out.extend_from_slice(&entry.node_id);
+        let nb = entry.name.as_bytes();
+        out.push(nb.len() as u8);
+        out.extend_from_slice(nb);
+    }
+    out
+}
+
+fn domain_payload(domain: &[u8], unsigned: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(domain.len() + unsigned.len());
+    out.extend_from_slice(domain);
+    out.extend_from_slice(unsigned);
+    out
+}

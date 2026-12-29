@@ -208,6 +208,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
+    latest_blocklist: Option<SignedBlocklist>,
     started_at: Instant,
     keepalive_interval: Duration,
     rekey_interval: Duration,
@@ -237,8 +238,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             .unwrap_or_default();
 
         let mut blocklist = config.admin_pubkey.map(BlocklistState::new);
+        let mut latest_blocklist = None;
         if let (Some(ref mut state), Some(ref initial_list)) = (&mut blocklist, &config.blocklist) {
-            let _ = state.apply(initial_list);
+            if state.apply(initial_list).is_ok() {
+                latest_blocklist = Some(initial_list.clone());
+            }
         }
 
         for spec in &mut config.peers {
@@ -288,6 +292,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
             blocklist,
+            latest_blocklist,
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -332,10 +337,47 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             .as_mut()
             .ok_or(BlocklistError::InvalidSignature)?;
         let revoked = state.apply(list)?;
+        self.latest_blocklist = Some(list.clone());
         for node_id in &revoked {
             self.peers.revoke_peer(*node_id);
         }
         Ok(revoked)
+    }
+
+    pub fn blocklist_version(&self) -> Option<u64> {
+        self.blocklist.as_ref().and_then(|b| b.current_version())
+    }
+
+    /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
+    pub async fn gossip_blocklist(&mut self) {
+        let Some(ref list) = self.latest_blocklist.clone() else {
+            return;
+        };
+        let ids = self.peers.peer_ids();
+        let mut udp_out = Vec::new();
+        let mut relay_out = Vec::new();
+        for node_id in ids {
+            if self.is_revoked(&node_id) {
+                continue;
+            }
+            if let Some(peer) = self.peers.get_mut(&node_id) {
+                if let Ok(frame) = peer.engine.encrypt_blocklist_gossip(list) {
+                    if let Some(ep) = peer.endpoint {
+                        udp_out.push((ep, frame));
+                    } else if self.relay.is_some() {
+                        relay_out.push((node_id, frame));
+                    }
+                }
+            }
+        }
+        for (ep, frame) in udp_out {
+            let _ = send_udp(&self.socket, &frame, ep).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for (node_id, frame) in relay_out {
+                let _ = relay.send(node_id, &frame).await;
+            }
+        }
     }
 
     /// Runs the tunnel event loop until `shutdown` resolves.
@@ -493,7 +535,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             Some(PacketType::HandshakeChunk) => {
                 self.handle_handshake_chunk(packet, src, now, now_ms).await;
             }
-            Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
+            Some(PacketType::DataFrame)
+            | Some(PacketType::Keepalive)
+            | Some(PacketType::BlocklistGossip) => {
                 self.handle_indexed_packet(packet, src, now, now_ms).await;
             }
             Some(PacketType::CookieReply) | None => {}
@@ -589,6 +633,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         outcome: zeroweft_core::ReceiveOutcome,
     ) {
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
+        let mut handshake_completed = false;
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 peer.last_rx = Some(now);
@@ -601,6 +646,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     peer.candidate_endpoints.clear();
+                    handshake_completed = true;
                     if let Some(ts) = peer.engine.last_hs_ts() {
                         self.endpoint_cache.set_last_hs_ts(node_id, ts);
                     }
@@ -616,8 +662,22 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             let _ = send_udp(&self.socket, &pkt, src).await;
         }
 
-        if let ReceiveEvent::Data(plaintext) = outcome.event {
-            let _ = self.tun.write_packet(&plaintext).await;
+        match outcome.event {
+            ReceiveEvent::Data(plaintext) => {
+                let _ = self.tun.write_packet(&plaintext).await;
+            }
+            ReceiveEvent::BlocklistGossip(bytes) => {
+                if let Ok(list) = SignedBlocklist::decode(&bytes) {
+                    if self.apply_blocklist(&list).is_ok() {
+                        self.gossip_blocklist().await;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if handshake_completed {
+            self.gossip_blocklist().await;
         }
     }
 
@@ -907,7 +967,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.handle_reassembled_handshake(&raw, &mut OsRng)
             }
-            Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
+            Some(PacketType::DataFrame)
+            | Some(PacketType::Keepalive)
+            | Some(PacketType::BlocklistGossip) => {
                 let Some(peer) = self.peers.get_mut(&src_node_id) else {
                     return;
                 };
@@ -937,8 +999,18 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        if let ReceiveEvent::Data(plaintext) = outcome.event {
-            let _ = self.tun.write_packet(&plaintext).await;
+        match outcome.event {
+            ReceiveEvent::Data(plaintext) => {
+                let _ = self.tun.write_packet(&plaintext).await;
+            }
+            ReceiveEvent::BlocklistGossip(bytes) => {
+                if let Ok(list) = SignedBlocklist::decode(&bytes) {
+                    if self.apply_blocklist(&list).is_ok() {
+                        self.gossip_blocklist().await;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

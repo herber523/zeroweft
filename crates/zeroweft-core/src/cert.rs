@@ -1,0 +1,156 @@
+//! Compact Ed25519 admin-signed node identity certificate (`NodeCert`).
+
+use crate::crypto::{verify_bytes, Identity, NodeId};
+use crate::CoreError;
+
+/// Current binary format version for [`NodeCert`].
+pub const NODE_CERT_VERSION: u8 = 1;
+
+/// Maximum UTF-8 byte length of a node certificate display name.
+pub const MAX_CERT_NAME_LEN: usize = 32;
+
+/// Maximum allowed future clock skew on `issued_at` during verification.
+pub const MAX_CERT_FUTURE_SKEW_SECS: u64 = 120;
+
+const CERT_DOMAIN: &[u8] = b"zeroweft-v1-node-cert";
+
+/// Admin-signed certificate binding a `NodeId` to a short human-readable name and expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCert {
+    pub version: u8,
+    pub node_id: NodeId,
+    pub name: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub admin_sig: [u8; 64],
+}
+
+impl NodeCert {
+    /// Creates and signs a new certificate with the admin's Ed25519 identity.
+    pub fn sign(
+        admin: &Identity,
+        node_id: NodeId,
+        name: String,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> Result<Self, CoreError> {
+        if name.len() > MAX_CERT_NAME_LEN {
+            return Err(CoreError::InvalidWire("cert name exceeds 32 bytes"));
+        }
+        if expires_at <= issued_at {
+            return Err(CoreError::InvalidWire(
+                "cert expires_at must be > issued_at",
+            ));
+        }
+        let unsigned = encode_unsigned(NODE_CERT_VERSION, &node_id, &name, issued_at, expires_at);
+        let payload = signing_payload(&unsigned);
+        let admin_sig = admin.sign(&payload);
+        Ok(Self {
+            version: NODE_CERT_VERSION,
+            node_id,
+            name,
+            issued_at,
+            expires_at,
+            admin_sig,
+        })
+    }
+
+    /// Verifies the admin signature, expiry, and `issued_at` clock skew bound.
+    pub fn verify(&self, admin_pubkey: &NodeId, now_secs: u64) -> bool {
+        if self.version != NODE_CERT_VERSION || self.name.len() > MAX_CERT_NAME_LEN {
+            return false;
+        }
+        if self.expires_at <= self.issued_at {
+            return false;
+        }
+        if self.issued_at > now_secs.saturating_add(MAX_CERT_FUTURE_SKEW_SECS) {
+            return false;
+        }
+        if now_secs >= self.expires_at {
+            return false;
+        }
+        let unsigned = encode_unsigned(
+            self.version,
+            &self.node_id,
+            &self.name,
+            self.issued_at,
+            self.expires_at,
+        );
+        let payload = signing_payload(&unsigned);
+        verify_bytes(admin_pubkey, &payload, &self.admin_sig)
+    }
+
+    /// Encodes the certificate in explicit big-endian binary format.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = encode_unsigned(
+            self.version,
+            &self.node_id,
+            &self.name,
+            self.issued_at,
+            self.expires_at,
+        );
+        out.extend_from_slice(&self.admin_sig);
+        out
+    }
+
+    /// Decodes a certificate from binary format.
+    pub fn decode(raw: &[u8]) -> Result<Self, CoreError> {
+        if raw.len() < 1 + 32 + 1 + 8 + 8 + 64 {
+            return Err(CoreError::InvalidWire("node cert too short"));
+        }
+        let version = raw[0];
+        if version != NODE_CERT_VERSION {
+            return Err(CoreError::InvalidWire("unsupported node cert version"));
+        }
+        let node_id: NodeId = raw[1..33].try_into().unwrap();
+        let name_len = raw[33] as usize;
+        if name_len > MAX_CERT_NAME_LEN {
+            return Err(CoreError::InvalidWire("node cert name exceeds 32 bytes"));
+        }
+        let expected_len = 34 + name_len + 8 + 8 + 64;
+        if raw.len() != expected_len {
+            return Err(CoreError::InvalidWire("node cert length mismatch"));
+        }
+        let name_bytes = &raw[34..34 + name_len];
+        let name = core::str::from_utf8(name_bytes)
+            .map_err(|_| CoreError::InvalidWire("node cert name is not valid UTF-8"))?
+            .to_string();
+        let off = 34 + name_len;
+        let issued_at = u64::from_be_bytes(raw[off..off + 8].try_into().unwrap());
+        let expires_at = u64::from_be_bytes(raw[off + 8..off + 16].try_into().unwrap());
+        let admin_sig: [u8; 64] = raw[off + 16..off + 80].try_into().unwrap();
+        Ok(Self {
+            version,
+            node_id,
+            name,
+            issued_at,
+            expires_at,
+            admin_sig,
+        })
+    }
+}
+
+fn encode_unsigned(
+    version: u8,
+    node_id: &NodeId,
+    name: &str,
+    issued_at: u64,
+    expires_at: u64,
+) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(1 + 32 + 1 + name_bytes.len() + 8 + 8 + 64);
+    out.push(version);
+    out.extend_from_slice(node_id);
+    out.push(name_bytes.len() as u8);
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    out
+}
+
+fn signing_payload(unsigned: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CERT_DOMAIN.len() + unsigned.len());
+    out.extend_from_slice(CERT_DOMAIN);
+    out.extend_from_slice(unsigned);
+    out
+}

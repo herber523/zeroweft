@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use rand_core::{OsRng, RngCore};
 use zeroweft_core::{
-    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeId,
-    SignedBlocklist,
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeCert,
+    NodeId, SignedBlocklist,
 };
 use zeroweft_net::{
     bind_dual_stack, DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, RelayServer,
@@ -104,6 +104,42 @@ enum Commands {
         #[command(subcommand)]
         action: BlocklistAction,
     },
+    /// Issue and verify Ed25519 admin-signed node certificates
+    Cert {
+        #[command(subcommand)]
+        action: CertAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CertAction {
+    /// Issue a signed NodeCert for a peer
+    Issue {
+        /// Admin Ed25519 private key (64 hex chars)
+        #[arg(long)]
+        admin_key: String,
+        /// Target peer NodeID (64 hex chars)
+        #[arg(long)]
+        node: String,
+        /// Short display name (max 32 UTF-8 bytes)
+        #[arg(long)]
+        name: String,
+        /// Certificate validity period in days
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Output path for the binary signed NodeCert
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Verify a signed NodeCert against the admin public key
+    Verify {
+        /// Admin Ed25519 public key (64 hex chars)
+        #[arg(long)]
+        admin_pubkey: String,
+        /// Path to the binary signed NodeCert
+        #[arg(short, long = "in")]
+        input: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -169,6 +205,7 @@ async fn main() {
         Commands::Status { config } => cmd_status(config),
         Commands::Relay { listen } => cmd_relay(listen).await,
         Commands::Blocklist { action } => cmd_blocklist(action),
+        Commands::Cert { action } => cmd_cert(action),
     };
 
     if let Err(err) = result {
@@ -643,6 +680,57 @@ fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
         println!("      cached_ep:     {cached_str}");
     }
     Ok(())
+}
+
+fn cmd_cert(action: CertAction) -> Result<(), String> {
+    match action {
+        CertAction::Issue {
+            admin_key,
+            node,
+            name,
+            days,
+            out,
+        } => {
+            let secret = decode_key32(&admin_key, "admin-key")?;
+            let admin = Identity::from_ed25519_bytes(secret);
+            let node_id: NodeId = decode_key32(&node, "node")?;
+            let now = unix_now();
+            let expires_at = now.saturating_add(days.saturating_mul(86_400));
+            let cert = NodeCert::sign(&admin, node_id, name, now, expires_at)
+                .map_err(|e| format!("failed to issue cert: {e}"))?;
+            fs::write(&out, cert.encode())
+                .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            println!(
+                "issued cert for {} ({}) valid until {} -> {}",
+                cert.name,
+                hex::encode(cert.node_id),
+                cert.expires_at,
+                out.display()
+            );
+            Ok(())
+        }
+        CertAction::Verify {
+            admin_pubkey,
+            input,
+        } => {
+            let pubkey: NodeId = decode_key32(&admin_pubkey, "admin-pubkey")?;
+            let raw =
+                fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+            let cert = NodeCert::decode(&raw)
+                .map_err(|e| format!("failed to decode {}: {e}", input.display()))?;
+            if !cert.verify(&pubkey, unix_now()) {
+                return Err("invalid or expired node certificate".to_string());
+            }
+            println!(
+                "valid: node_id={} name={} issued_at={} expires_at={}",
+                hex::encode(cert.node_id),
+                cert.name,
+                cert.issued_at,
+                cert.expires_at
+            );
+            Ok(())
+        }
+    }
 }
 
 fn unix_now() -> u64 {

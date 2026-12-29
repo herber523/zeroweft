@@ -123,6 +123,7 @@ pub enum PacketType {
     DataFrame = 0x02,
     Keepalive = 0x03,
     CookieReply = 0x04,
+    BlocklistGossip = 0x05,
 }
 
 impl PacketType {
@@ -132,6 +133,7 @@ impl PacketType {
             0x02 => Some(Self::DataFrame),
             0x03 => Some(Self::Keepalive),
             0x04 => Some(Self::CookieReply),
+            0x05 => Some(Self::BlocklistGossip),
             _ => None,
         }
     }
@@ -347,8 +349,16 @@ pub struct DataFrameHeader {
 
 impl DataFrameHeader {
     pub fn encode(receiver_index: u32, counter: u64) -> [u8; DATA_HEADER_LEN] {
+        Self::encode_with_type(PacketType::DataFrame, receiver_index, counter)
+    }
+
+    pub fn encode_with_type(
+        pkt_type: PacketType,
+        receiver_index: u32,
+        counter: u64,
+    ) -> [u8; DATA_HEADER_LEN] {
         let mut buf = [0u8; DATA_HEADER_LEN];
-        buf[0] = PacketType::DataFrame as u8;
+        buf[0] = pkt_type as u8;
         buf[1..5].copy_from_slice(&receiver_index.to_be_bytes());
         buf[5..13].copy_from_slice(&counter.to_be_bytes());
         buf
@@ -358,7 +368,9 @@ impl DataFrameHeader {
         if packet.len() < DATA_HEADER_LEN + DATA_TAG_LEN {
             return Err(CoreError::InvalidWire("data frame too short"));
         }
-        if packet[0] != PacketType::DataFrame as u8 {
+        if packet[0] != PacketType::DataFrame as u8
+            && packet[0] != PacketType::BlocklistGossip as u8
+        {
             return Err(CoreError::InvalidWire(
                 "unexpected packet type for data frame",
             ));
