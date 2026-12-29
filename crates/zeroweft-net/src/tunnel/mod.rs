@@ -1089,9 +1089,6 @@ async fn accept_ipc(_listener: &()) -> Option<()> {
     std::future::pending().await
 }
 
-#[cfg(not(unix))]
-async fn write_ipc_snapshot(_stream: (), _snap: &TunnelStatusSnapshot) {}
-
 pub(super) fn probe_targets(
     endpoint: Option<SocketAddr>,
     candidates: &[SocketAddr],
