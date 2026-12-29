@@ -184,3 +184,17 @@ fn paginated_blocklist_gossip_reassembly_and_enforcement() {
     assert!(state.is_revoked(&many[0]));
     assert!(state.is_revoked(&many[79]));
 }
+
+#[test]
+fn gossip_reassembler_rejects_excessive_page_total() {
+    use zeroweft_core::{
+        BlocklistGossipReassembler, GOSSIP_PAGE_HEADER_LEN, GOSSIP_PAGE_MAGIC, MAX_GOSSIP_PAGES,
+    };
+    let mut r = BlocklistGossipReassembler::new();
+    let mut frame = vec![0u8; GOSSIP_PAGE_HEADER_LEN + 8];
+    frame[0] = GOSSIP_PAGE_MAGIC;
+    frame[1..9].copy_from_slice(&1u64.to_be_bytes());
+    frame[9..11].copy_from_slice(&0u16.to_be_bytes());
+    frame[11..13].copy_from_slice(&(MAX_GOSSIP_PAGES + 1).to_be_bytes());
+    assert!(r.insert(&frame).is_none());
+}

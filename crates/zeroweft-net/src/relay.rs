@@ -15,16 +15,25 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
+use rand_core::{OsRng, RngCore};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_async, connect_async};
-use zeroweft_core::NodeId;
+use zeroweft_core::{verify_bytes, Identity, NodeId};
 
-const REGISTER_TAG: u8 = 0x00;
-const REGISTER_LEN: usize = 33;
+const RELAY_AUTH_DOMAIN: &[u8] = b"zeroweft-relay-auth-v1";
+const CHALLENGE_LEN: usize = 32;
+const AUTH_REPLY_LEN: usize = 32 + 64; // node_id (32B) + ed25519_sig (64B)
 const NODE_ID_LEN: usize = 32;
 const RELAY_QUEUE_CAPACITY: usize = 128;
+
+fn auth_payload(nonce: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RELAY_AUTH_DOMAIN.len() + nonce.len());
+    out.extend_from_slice(RELAY_AUTH_DOMAIN);
+    out.extend_from_slice(nonce);
+    out
+}
 
 type ClientMap = Arc<RwLock<HashMap<NodeId, mpsc::Sender<Vec<u8>>>>>;
 
@@ -71,14 +80,29 @@ async fn handle_client(stream: TcpStream, clients: ClientMap) -> io::Result<()> 
         .map_err(|e| io::Error::other(format!("ws accept failed: {e}")))?;
     let (mut sink, mut source) = ws.split();
 
-    // Expect registration frame: [0x00][src_node_id: 32 B].
+    // Send 32-byte random nonce challenge to prevent unauthenticated relay hijacking.
+    let mut nonce = [0u8; CHALLENGE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    if sink
+        .send(Message::Binary(nonce.to_vec().into()))
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    // Expect authenticated registration: [node_id: 32B][ed25519_sig: 64B].
     let Some(Ok(Message::Binary(reg))) = source.next().await else {
         return Ok(());
     };
-    if reg.len() != REGISTER_LEN || reg[0] != REGISTER_TAG {
+    if reg.len() != AUTH_REPLY_LEN {
         return Ok(());
     }
-    let src_id: NodeId = reg[1..REGISTER_LEN].try_into().unwrap();
+    let src_id: NodeId = reg[..32].try_into().unwrap();
+    let sig: [u8; 64] = reg[32..96].try_into().unwrap();
+    if !verify_bytes(&src_id, &auth_payload(&nonce), &sig) {
+        return Ok(());
+    }
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE_CAPACITY);
     clients.write().await.insert(src_id, tx);
@@ -126,17 +150,30 @@ pub struct RelayClient {
 }
 
 impl RelayClient {
-    /// Connects to a WebSocket relay URL and registers `local_node_id`.
-    pub async fn connect(url: &str, local_node_id: NodeId) -> io::Result<Self> {
+    /// Connects to a WebSocket relay URL and completes challenge-response Ed25519 registration.
+    pub async fn connect(url: &str, identity: &Identity) -> io::Result<Self> {
         crate::discovery::ensure_crypto_provider();
         let (ws, _resp) = connect_async(url)
             .await
             .map_err(|e| io::Error::other(format!("relay connect failed: {e}")))?;
         let (mut sink, mut source) = ws.split();
 
-        let mut reg = Vec::with_capacity(REGISTER_LEN);
-        reg.push(REGISTER_TAG);
-        reg.extend_from_slice(&local_node_id);
+        let Some(Ok(Message::Binary(nonce))) = source.next().await else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "relay did not send challenge nonce",
+            ));
+        };
+        if nonce.len() != CHALLENGE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay challenge nonce length mismatch",
+            ));
+        }
+        let sig = identity.sign_bytes(&auth_payload(&nonce));
+        let mut reg = Vec::with_capacity(AUTH_REPLY_LEN);
+        reg.extend_from_slice(&identity.node_id());
+        reg.extend_from_slice(&sig);
         sink.send(Message::Binary(reg.into()))
             .await
             .map_err(|e| io::Error::other(format!("relay register failed: {e}")))?;
@@ -200,5 +237,69 @@ impl RelayClient {
 impl Drop for RelayClient {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Probes WebSocket/TLS reachability and handshake latency for a relay URL (used by `zw doctor`).
+pub async fn probe_relay_latency(
+    url: &str,
+    timeout: std::time::Duration,
+) -> io::Result<std::time::Duration> {
+    crate::discovery::ensure_crypto_provider();
+    let start = std::time::Instant::now();
+    let (mut ws, _resp) = tokio::time::timeout(timeout, connect_async(url))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay probe timed out"))?
+        .map_err(|e| io::Error::other(format!("relay connect failed: {e}")))?;
+    let elapsed = start.elapsed();
+    let _ = ws.close(None).await;
+    Ok(elapsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn relay_rejects_forged_registration() {
+        let server = RelayServer::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            server
+                .run(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let victim = Identity::generate(&mut OsRng);
+        let attacker = Identity::generate(&mut OsRng);
+
+        let (ws, _) = connect_async(&url).await.unwrap();
+        let (mut sink, mut source) = ws.split();
+        let Some(Ok(Message::Binary(nonce))) = source.next().await else {
+            panic!("expected nonce challenge");
+        };
+        assert_eq!(nonce.len(), CHALLENGE_LEN);
+
+        // Claim victim's NodeId but sign with attacker's key.
+        let forged_sig = attacker.sign_bytes(&auth_payload(&nonce));
+        let mut reg = Vec::with_capacity(AUTH_REPLY_LEN);
+        reg.extend_from_slice(&victim.node_id());
+        reg.extend_from_slice(&forged_sig);
+        sink.send(Message::Binary(reg.into())).await.unwrap();
+
+        // Server must close the connection immediately without registering victim.
+        assert!(matches!(
+            source.next().await,
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ));
+
+        let _ = stop_tx.send(());
+        srv.await.unwrap();
     }
 }

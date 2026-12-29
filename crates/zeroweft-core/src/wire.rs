@@ -26,18 +26,20 @@
 //!
 //! ## Logical Handshake Messages (reassembled)
 //!
-//! ### `HS_INIT` (`msg_type = 0x01`, total = 1373 bytes)
+//! ### `HS_INIT` (`msg_type = 0x01`, Wire v2, total = 1390 bytes)
 //! ```text
 //! Offset  Size   Field
 //! 0       1      msg_type = 0x01
-//! 1       4      sender_index (u32 BE)
-//! 5       32     initiator_node_id (Ed25519 pubkey)
-//! 37      32     initiator_static_x25519 (X25519 pubkey)
-//! 69      32     ephemeral_x25519 (X25519 pubkey)
-//! 101     1184   mlkem_ek (FIPS 203 ML-KEM-768 encapsulation key)
-//! 1285    8      timestamp_ms (u64 BE)
-//! 1293    64     signature (Ed25519 over domain-separated transcript)
-//! 1357    16     mac1 (BLAKE3 keyed MAC using responder static Ed25519 pubkey)
+//! 1       1      suite_id (0x01 = X25519 + ML-KEM-768 + Ed25519; 0x02 reserved for ML-DSA)
+//! 2       4      sender_index (u32 BE)
+//! 6       32     initiator_node_id (Ed25519 pubkey)
+//! 38      32     initiator_static_x25519 (X25519 pubkey)
+//! 70      32     ephemeral_x25519 (X25519 pubkey)
+//! 102     1184   mlkem_ek (FIPS 203 ML-KEM-768 encapsulation key)
+//! 1286    8      timestamp_ns (u64 BE)
+//! 1294    64     signature (Ed25519 over domain-separated transcript)
+//! 1358    16     mac1 (BLAKE3 keyed MAC using responder static Ed25519 pubkey)
+//! 1374    16     mac2 (all-zero or BLAKE3_keyed(cookie, HS_INIT[0..1374])[0..16])
 //! ```
 //!
 //! ### `HS_RESP` (`msg_type = 0x02`, total = 1241 bytes)
@@ -116,8 +118,13 @@ pub const HS_MSG_INIT: u8 = 0x01;
 /// Reassembled `HS_RESP` message type byte.
 pub const HS_MSG_RESP: u8 = 0x02;
 
-/// Exact byte length of a serialized `HS_INIT` message.
-pub const HS_INIT_LEN: usize = 1 + 4 + 32 + 32 + 32 + MLKEM768_EK_LEN + 8 + 64 + MAC1_LEN;
+/// Wire v2 cipher suite: X25519 + ML-KEM-768 + Ed25519 + ChaCha20-Poly1305 + BLAKE3.
+/// Suite ID `0x02` is reserved for future ML-DSA migration.
+pub const SUITE_X25519_MLKEM768_ED25519: u8 = 0x01;
+
+/// Exact byte length of a serialized Wire v2 `HS_INIT` message (fits in 2 UDP chunks <= 1000 B).
+pub const HS_INIT_LEN: usize =
+    1 + 1 + 4 + 32 + 32 + 32 + MLKEM768_EK_LEN + 8 + 64 + MAC1_LEN + MAC1_LEN;
 
 /// Exact byte length of a serialized `HS_RESP` message.
 pub const HS_RESP_LEN: usize = 1 + 4 + 4 + 32 + 32 + MLKEM768_CT_LEN + 64 + MAC1_LEN;
@@ -209,9 +216,10 @@ pub fn chunk_message(msg_id: u16, msg: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Parsed `HS_INIT` handshake message.
+/// Parsed Wire v2 `HS_INIT` handshake message.
 #[derive(Debug, Clone)]
 pub struct HsInit {
+    pub suite_id: u8,
     pub sender_index: u32,
     pub initiator_node_id: NodeId,
     pub initiator_static_x25519: [u8; 32],
@@ -220,11 +228,13 @@ pub struct HsInit {
     pub timestamp_ms: u64,
     pub signature: [u8; 64],
     pub mac1: [u8; MAC1_LEN],
+    pub mac2: [u8; MAC1_LEN],
 }
 
 impl HsInit {
-    /// Serializes the unsigned portion of `HS_INIT` (everything before signature and mac1).
+    /// Serializes the unsigned portion of `HS_INIT` (everything before signature, mac1, mac2).
     pub fn encode_unsigned(
+        suite_id: u8,
         sender_index: u32,
         initiator_node_id: &NodeId,
         initiator_static_x25519: &[u8; 32],
@@ -232,8 +242,9 @@ impl HsInit {
         mlkem_ek: &[u8; MLKEM768_EK_LEN],
         timestamp_ms: u64,
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(HS_INIT_LEN - 64 - MAC1_LEN);
+        let mut buf = Vec::with_capacity(HS_INIT_LEN - 64 - MAC1_LEN - MAC1_LEN);
         buf.push(HS_MSG_INIT);
+        buf.push(suite_id);
         buf.extend_from_slice(&sender_index.to_be_bytes());
         buf.extend_from_slice(initiator_node_id);
         buf.extend_from_slice(initiator_static_x25519);
@@ -251,6 +262,11 @@ impl HsInit {
             return Err(CoreError::InvalidWire("HS_INIT msg_type mismatch"));
         }
         let mut off = 1;
+        let suite_id = raw[off];
+        off += 1;
+        if suite_id != SUITE_X25519_MLKEM768_ED25519 {
+            return Err(CoreError::InvalidWire("unsupported HS_INIT suite_id"));
+        }
         let sender_index = u32::from_be_bytes(read_array::<4>(raw, &mut off));
         let initiator_node_id = read_array::<32>(raw, &mut off);
         let initiator_static_x25519 = read_array::<32>(raw, &mut off);
@@ -259,7 +275,9 @@ impl HsInit {
         let timestamp_ms = u64::from_be_bytes(read_array::<8>(raw, &mut off));
         let signature = read_array::<64>(raw, &mut off);
         let mac1 = read_array::<MAC1_LEN>(raw, &mut off);
+        let mac2 = read_array::<MAC1_LEN>(raw, &mut off);
         Ok(Self {
+            suite_id,
             sender_index,
             initiator_node_id,
             initiator_static_x25519,
@@ -268,18 +286,36 @@ impl HsInit {
             timestamp_ms,
             signature,
             mac1,
+            mac2,
         })
     }
 
-    /// Slices for signature and MAC1 verification inside the raw `HS_INIT` buffer.
-    pub fn split_raw(raw: &[u8]) -> (&[u8], &[u8], &[u8; 64], &[u8; MAC1_LEN]) {
-        let mac_start = HS_INIT_LEN - MAC1_LEN;
-        let sig_start = mac_start - 64;
-        let body = &raw[..mac_start];
+    /// Slices for signature, MAC1, and MAC2 verification inside the raw `HS_INIT` buffer.
+    ///
+    /// Returns `(unsigned, mac1_body, sig, mac1, mac2_body, mac2)`.
+    /// Note that `mac2_body` is `HS_INIT[0..HS_INIT_LEN - 16]` (up to and including `mac1`),
+    /// which is also the `init_body` bound into `HS_RESP` signature and the session KDF.
+    #[allow(clippy::type_complexity)]
+    pub fn split_raw(
+        raw: &[u8],
+    ) -> (
+        &[u8],
+        &[u8],
+        &[u8; 64],
+        &[u8; MAC1_LEN],
+        &[u8],
+        &[u8; MAC1_LEN],
+    ) {
+        let mac2_start = HS_INIT_LEN - MAC1_LEN;
+        let mac1_start = mac2_start - MAC1_LEN;
+        let sig_start = mac1_start - 64;
         let unsigned = &raw[..sig_start];
-        let sig: &[u8; 64] = raw[sig_start..mac_start].try_into().unwrap();
-        let mac1: &[u8; MAC1_LEN] = raw[mac_start..HS_INIT_LEN].try_into().unwrap();
-        (unsigned, body, sig, mac1)
+        let mac1_body = &raw[..mac1_start];
+        let sig: &[u8; 64] = raw[sig_start..mac1_start].try_into().unwrap();
+        let mac1: &[u8; MAC1_LEN] = raw[mac1_start..mac2_start].try_into().unwrap();
+        let mac2_body = &raw[..mac2_start];
+        let mac2: &[u8; MAC1_LEN] = raw[mac2_start..HS_INIT_LEN].try_into().unwrap();
+        (unsigned, mac1_body, sig, mac1, mac2_body, mac2)
     }
 }
 

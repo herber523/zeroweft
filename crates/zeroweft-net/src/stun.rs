@@ -12,6 +12,26 @@ use crate::tunnel::{normalize_addr, send_udp};
 /// Default public STUN servers queried on startup (non-fatal if unreachable).
 pub const DEFAULT_STUN_SERVERS: &[&str] = &["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
+/// Resolves the STUN server list, honoring comma-separated `ZW_STUN_SERVERS`
+/// (used for offline netns/integration tests and self-hosted STUN servers).
+pub fn stun_servers_from_env() -> Vec<String> {
+    if let Ok(val) = std::env::var("ZW_STUN_SERVERS") {
+        let parsed: Vec<String> = val
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    DEFAULT_STUN_SERVERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 /// Default timeout for the initial STUN reflexive-address probe.
 pub const DEFAULT_STUN_TIMEOUT: Duration = Duration::from_secs(2);
 

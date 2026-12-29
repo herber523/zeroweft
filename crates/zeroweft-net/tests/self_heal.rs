@@ -77,6 +77,8 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(proxy_addr),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(40);
@@ -95,6 +97,8 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: Some(proxy_addr),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(40);

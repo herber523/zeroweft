@@ -12,14 +12,15 @@ use x25519_dalek::{
 };
 
 use crate::crypto::{
-    compute_mac1, init_signature_payload, resp_signature_payload, verify_mac1, HybridSecrets,
-    Identity, PeerConfig, SessionKeys,
+    compute_mac1, compute_mac2, init_signature_payload, resp_signature_payload, verify_mac1,
+    HybridSecrets, Identity, PeerConfig, SessionKeys,
 };
 use crate::reassembler::ChunkReassembler;
 use crate::replay::ReplayWindow;
 use crate::wire::{
     chunk_message, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive, PacketType,
-    HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, MLKEM768_EK_LEN,
+    HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, MAC1_LEN, MLKEM768_EK_LEN,
+    SUITE_X25519_MLKEM768_ED25519,
 };
 use crate::CoreError;
 
@@ -39,9 +40,11 @@ impl SessionSlot {
 
 struct PendingHandshake {
     local_index: u32,
+    suite_id: u8,
     ephemeral_x25519: X25519StaticSecret,
     mlkem_dk: DecapsulationKey<MlKem768Params>,
     init_body: Vec<u8>,
+    last_mac1: [u8; MAC1_LEN],
 }
 
 /// High-level event produced when a packet is processed by [`SessionEngine`].
@@ -77,6 +80,9 @@ impl ReceiveOutcome {
     }
 }
 
+/// Maximum allowed future clock skew for `HS_INIT` timestamps (120 seconds in nanoseconds).
+pub const MAX_HS_FUTURE_SKEW_NS: u64 = 120_000_000_000;
+
 /// Pure per-peer session state machine supporting hybrid X25519 + ML-KEM-768
 /// handshakes, chunk reassembly, stateless MAC1 DoS protection, 64-bit replay
 /// protection, and zero-drop in-band rekeying.
@@ -89,8 +95,8 @@ pub struct SessionEngine {
     reassembler: ChunkReassembler,
     last_hs_ts: Option<u64>,
     last_sent_hs_ts: u64,
+    cookie: Option<[u8; 16]>,
     next_msg_id: u16,
-    next_index: u32,
 }
 
 impl SessionEngine {
@@ -104,9 +110,19 @@ impl SessionEngine {
             reassembler: ChunkReassembler::default(),
             last_hs_ts: None,
             last_sent_hs_ts: 0,
+            cookie: None,
             next_msg_id: 1,
-            next_index: 1,
         }
+    }
+
+    /// Sets or clears the stateless DoS-protection cookie used to compute `mac2` in `HS_INIT`.
+    pub fn set_cookie(&mut self, cookie: Option<[u8; 16]>) {
+        self.cookie = cookie;
+    }
+
+    /// Returns the `mac1` sent in the current pending `HS_INIT`, if any.
+    pub fn pending_mac1(&self) -> Option<[u8; MAC1_LEN]> {
+        self.pending.as_ref().map(|p| p.last_mac1)
     }
 
     pub fn is_established(&self) -> bool {
@@ -158,22 +174,57 @@ impl SessionEngine {
         raw: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> ReceiveOutcome {
+        self.handle_reassembled_handshake_at(raw, None, rng)
+    }
+
+    /// Processes a pre-reassembled `HS_INIT` or `HS_RESP` message body, enforcing an
+    /// upper-bound timestamp check (`now_ns + 120s`) when `now_ns` is `Some`.
+    pub fn handle_reassembled_handshake_at(
+        &mut self,
+        raw: &[u8],
+        now_ns: Option<u64>,
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
         match raw.first().copied() {
-            Some(HS_MSG_INIT) => self.handle_hs_init(raw, rng),
+            Some(HS_MSG_INIT) => self.handle_hs_init_at(raw, now_ns, rng),
             Some(HS_MSG_RESP) => self.handle_hs_resp(raw),
             _ => ReceiveOutcome::silent(),
         }
     }
 
-    /// Initiates a fresh hybrid X25519 + ML-KEM-768 handshake and returns the
+    /// Initiates a fresh hybrid X25519 + ML-KEM-768 handshake (Wire v2) and returns the
     /// chunked UDP datagrams for `HS_INIT`.
     pub fn initiate_handshake(
         &mut self,
         now_ms: u64,
         rng: &mut impl CryptoRngCore,
     ) -> Vec<Vec<u8>> {
-        let local_index = self.alloc_index();
+        let local_index = self.alloc_index(rng);
+        self.initiate_handshake_inner(local_index, now_ms, rng)
+    }
+
+    /// Stores `cookie` and immediately re-initiates `HS_INIT` reusing `receiver_index`
+    /// so the responder's stateless `CookieGuard` (bound to `(src_ip, receiver_index)`)
+    /// accepts the computed `mac2`.
+    pub fn retry_handshake_with_cookie(
+        &mut self,
+        cookie: [u8; 16],
+        receiver_index: u32,
+        now_ms: u64,
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<Vec<u8>> {
+        self.cookie = Some(cookie);
+        self.initiate_handshake_inner(receiver_index, now_ms, rng)
+    }
+
+    fn initiate_handshake_inner(
+        &mut self,
+        local_index: u32,
+        now_ms: u64,
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<Vec<u8>> {
         let msg_id = self.alloc_msg_id();
+        let suite_id = SUITE_X25519_MLKEM768_ED25519;
 
         let ephemeral_secret = X25519StaticSecret::random_from_rng(&mut *rng);
         let ephemeral_pub = X25519PublicKey::from(&ephemeral_secret).to_bytes();
@@ -187,6 +238,7 @@ impl SessionEngine {
         self.last_sent_hs_ts = ts;
 
         let unsigned = HsInit::encode_unsigned(
+            suite_id,
             local_index,
             &self.identity.node_id(),
             &self.identity.x25519_public(),
@@ -194,7 +246,7 @@ impl SessionEngine {
             &mlkem_ek_bytes,
             ts,
         );
-        let sig_input = init_signature_payload(&unsigned, &self.peer.node_id);
+        let sig_input = init_signature_payload(suite_id, &unsigned, &self.peer.node_id);
         let signature = self.identity.sign(&sig_input);
 
         let mut init_msg = Vec::with_capacity(HS_INIT_LEN);
@@ -202,15 +254,22 @@ impl SessionEngine {
         init_msg.extend_from_slice(&signature);
 
         let mac1 = compute_mac1(&self.peer.node_id, &init_msg);
-        let init_body = init_msg.clone();
         init_msg.extend_from_slice(&mac1);
+        let init_body = init_msg.clone();
+        let mac2 = match self.cookie {
+            Some(ref cookie) => compute_mac2(cookie, &init_body),
+            None => [0u8; MAC1_LEN],
+        };
+        init_msg.extend_from_slice(&mac2);
         debug_assert_eq!(init_msg.len(), HS_INIT_LEN);
 
         self.pending = Some(PendingHandshake {
             local_index,
+            suite_id,
             ephemeral_x25519: ephemeral_secret,
             mlkem_dk,
             init_body,
+            last_mac1: mac1,
         });
 
         chunk_message(msg_id, &init_msg)
@@ -334,13 +393,22 @@ impl SessionEngine {
     }
 
     fn handle_hs_init(&mut self, raw: &[u8], rng: &mut impl CryptoRngCore) -> ReceiveOutcome {
+        self.handle_hs_init_at(raw, None, rng)
+    }
+
+    fn handle_hs_init_at(
+        &mut self,
+        raw: &[u8],
+        now_ns: Option<u64>,
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
         let Ok(init) = HsInit::decode(raw) else {
             return ReceiveOutcome::silent();
         };
-        let (unsigned, init_body, sig, mac1) = HsInit::split_raw(raw);
+        let (unsigned, mac1_body, sig, mac1, init_body, _mac2) = HsInit::split_raw(raw);
 
         // Stateless DoS protection: drop silently if MAC1 does not match our NodeID.
-        if !verify_mac1(&self.identity.node_id(), init_body, mac1) {
+        if !verify_mac1(&self.identity.node_id(), mac1_body, mac1) {
             return ReceiveOutcome::silent();
         }
         // Only accept handshakes from the configured peer identity.
@@ -348,6 +416,12 @@ impl SessionEngine {
             || init.initiator_static_x25519 != self.peer.x25519_public
         {
             return ReceiveOutcome::silent();
+        }
+        // Reject far-future timestamps to prevent permanent peer lockout via poisoned floor.
+        if let Some(now) = now_ns {
+            if init.timestamp_ms > now.saturating_add(MAX_HS_FUTURE_SKEW_NS) {
+                return ReceiveOutcome::silent();
+            }
         }
         // Reject replayed HS_INIT messages with non-increasing timestamps BEFORE running
         // Ed25519 signature verification (update last_hs_ts only after signature verifies).
@@ -357,7 +431,7 @@ impl SessionEngine {
         {
             return ReceiveOutcome::silent();
         }
-        let sig_input = init_signature_payload(unsigned, &self.identity.node_id());
+        let sig_input = init_signature_payload(init.suite_id, unsigned, &self.identity.node_id());
         if !self.peer.verify(&sig_input, sig) {
             return ReceiveOutcome::silent();
         }
@@ -372,7 +446,7 @@ impl SessionEngine {
         let mut mlkem_shared = [0u8; 32];
         mlkem_shared.copy_from_slice(mlkem_ss.as_slice());
 
-        let resp_index = self.alloc_index();
+        let resp_index = self.alloc_index(rng);
         let msg_id = self.alloc_msg_id();
 
         let resp_eph = EphemeralSecret::random_from_rng(&mut *rng);
@@ -389,7 +463,7 @@ impl SessionEngine {
             &resp_eph_pub,
             &mlkem_ct_bytes,
         );
-        let resp_sig_input = resp_signature_payload(init_body, &resp_unsigned);
+        let resp_sig_input = resp_signature_payload(init.suite_id, init_body, &resp_unsigned);
         let resp_sig = self.identity.sign(&resp_sig_input);
 
         let mut resp_msg = Vec::with_capacity(HS_RESP_LEN);
@@ -401,6 +475,7 @@ impl SessionEngine {
         debug_assert_eq!(resp_msg.len(), HS_RESP_LEN);
 
         let keys = SessionKeys::derive(
+            init.suite_id,
             false,
             resp_index,
             init.sender_index,
@@ -442,7 +517,7 @@ impl SessionEngine {
         if resp.receiver_index != pending.local_index {
             return ReceiveOutcome::silent();
         }
-        let sig_input = resp_signature_payload(&pending.init_body, unsigned);
+        let sig_input = resp_signature_payload(pending.suite_id, &pending.init_body, unsigned);
         if !self.peer.verify(&sig_input, sig) {
             return ReceiveOutcome::silent();
         }
@@ -463,6 +538,7 @@ impl SessionEngine {
 
         let local_index = pending.local_index;
         let keys = SessionKeys::derive(
+            pending.suite_id,
             true,
             local_index,
             resp.sender_index,
@@ -556,10 +632,23 @@ impl SessionEngine {
         is_rekey
     }
 
-    fn alloc_index(&mut self) -> u32 {
-        let idx = self.next_index;
-        self.next_index = self.next_index.wrapping_add(1).max(1);
-        idx
+    fn alloc_index(&mut self, rng: &mut impl CryptoRngCore) -> u32 {
+        loop {
+            let idx = rng.next_u32();
+            if idx != 0
+                && self
+                    .current
+                    .as_ref()
+                    .is_none_or(|s| s.keys.local_index != idx)
+                && self
+                    .previous
+                    .as_ref()
+                    .is_none_or(|s| s.keys.local_index != idx)
+                && self.pending.as_ref().is_none_or(|p| p.local_index != idx)
+            {
+                return idx;
+            }
+        }
     }
 
     fn alloc_msg_id(&mut self) -> u16 {

@@ -90,6 +90,8 @@ async fn ice_style_direct_udp_upgrade_from_relay() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(40);
@@ -104,6 +106,8 @@ async fn ice_style_direct_udp_upgrade_from_relay() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(40);
@@ -111,8 +115,8 @@ async fn ice_style_direct_udp_upgrade_from_relay() {
     cfg_b.discovery_interval = Duration::from_millis(80);
     cfg_b.announce_addrs = vec![addr_b];
 
-    let relay_a = RelayClient::connect(&relay_url, node_a).await.unwrap();
-    let relay_b = RelayClient::connect(&relay_url, node_b).await.unwrap();
+    let relay_a = RelayClient::connect(&relay_url, &id_a).await.unwrap();
+    let relay_b = RelayClient::connect(&relay_url, &id_b).await.unwrap();
     let mut tunnel_a = Tunnel::with_discovery(tun_a, sock_a, cfg_a, discovery.clone());
     tunnel_a.attach_relay(relay_a);
     let mut tunnel_b = Tunnel::with_discovery(tun_b, sock_b, cfg_b, discovery.clone());

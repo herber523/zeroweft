@@ -16,6 +16,18 @@ pub const MAX_ROSTER_NAME_LEN: usize = 32;
 /// Maximum allowed future clock skew for [`RosterMeta::issued_at`].
 pub const MAX_ROSTER_FUTURE_SKEW_SECS: u64 = 120;
 
+/// Gossip frame prefix for [`RosterMeta`] inside encrypted `BlocklistGossip` frames.
+pub const ROSTER_META_GOSSIP_MAGIC: &[u8; 8] = b"ZWROSTM1";
+
+/// Gossip frame prefix for [`RosterPage`] inside encrypted `BlocklistGossip` frames.
+pub const ROSTER_PAGE_GOSSIP_MAGIC: &[u8; 8] = b"ZWROSTP1";
+
+/// Maximum concurrent roster versions buffered by [`RosterGossipReassembler`].
+const MAX_PENDING_ROSTER_VERSIONS: usize = 4;
+
+/// Maximum pages buffered per version by [`RosterGossipReassembler`].
+const MAX_PENDING_ROSTER_PAGES: usize = 64;
+
 const ROSTER_META_TYPE: u8 = 1;
 const ROSTER_PAGE_TYPE: u8 = 2;
 const ROSTER_META_DOMAIN: &[u8] = b"zeroweft-v1-roster-meta";
@@ -375,4 +387,105 @@ fn domain_payload(domain: &[u8], unsigned: &[u8]) -> Vec<u8> {
     out.extend_from_slice(domain);
     out.extend_from_slice(unsigned);
     out
+}
+
+/// Encodes a [`RosterMeta`] for transport inside an encrypted `BlocklistGossip` frame.
+pub fn encode_roster_meta_gossip(meta: &RosterMeta) -> Vec<u8> {
+    let encoded = meta.encode();
+    let mut out = Vec::with_capacity(ROSTER_META_GOSSIP_MAGIC.len() + encoded.len());
+    out.extend_from_slice(ROSTER_META_GOSSIP_MAGIC);
+    out.extend_from_slice(&encoded);
+    debug_assert!(out.len() <= crate::wire::MAX_GOSSIP_PAYLOAD);
+    out
+}
+
+/// Encodes a [`RosterPage`] for transport inside an encrypted `BlocklistGossip` frame.
+pub fn encode_roster_page_gossip(page: &RosterPage) -> Vec<u8> {
+    let encoded = page.encode();
+    let mut out = Vec::with_capacity(ROSTER_PAGE_GOSSIP_MAGIC.len() + encoded.len());
+    out.extend_from_slice(ROSTER_PAGE_GOSSIP_MAGIC);
+    out.extend_from_slice(&encoded);
+    debug_assert!(out.len() <= crate::wire::MAX_GOSSIP_PAYLOAD);
+    out
+}
+
+#[derive(Debug, Default)]
+struct PendingRoster {
+    meta: Option<RosterMeta>,
+    pages: BTreeMap<u16, RosterPage>,
+}
+
+/// Bounded reassembler collecting gossiped `ZWROSTM1` + `ZWROSTP1` payloads
+/// into a complete `(RosterMeta, Vec<RosterPage>)` pair ready for verification.
+#[derive(Debug, Default)]
+pub struct RosterGossipReassembler {
+    pending: BTreeMap<u64, PendingRoster>,
+}
+
+impl RosterGossipReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a gossip plaintext payload (`<= MAX_GOSSIP_PAYLOAD`).
+    /// Returns `Some((meta, pages))` once all pages for a version have arrived.
+    pub fn insert(&mut self, payload: &[u8]) -> Option<(RosterMeta, Vec<RosterPage>)> {
+        if payload.len() > crate::wire::MAX_GOSSIP_PAYLOAD {
+            return None;
+        }
+        let version = if let Some(rest) = payload.strip_prefix(ROSTER_META_GOSSIP_MAGIC) {
+            let meta = RosterMeta::decode(rest).ok()?;
+            if meta.page_count == 0 || usize::from(meta.page_count) > MAX_PENDING_ROSTER_PAGES {
+                return None;
+            }
+            let version = meta.version;
+            self.ensure_capacity(version);
+            self.pending.entry(version).or_default().meta = Some(meta);
+            version
+        } else {
+            let rest = payload.strip_prefix(ROSTER_PAGE_GOSSIP_MAGIC)?;
+            let page = RosterPage::decode(rest).ok()?;
+            let version = page.version;
+            self.ensure_capacity(version);
+            let entry = self.pending.entry(version).or_default();
+            if entry.pages.len() >= MAX_PENDING_ROSTER_PAGES
+                && !entry.pages.contains_key(&page.page_index)
+            {
+                return None;
+            }
+            entry.pages.insert(page.page_index, page);
+            version
+        };
+
+        let ready = self
+            .pending
+            .get(&version)
+            .and_then(|entry| {
+                entry
+                    .meta
+                    .as_ref()
+                    .map(|m| (m.page_count, entry.pages.len()))
+            })
+            .is_some_and(|(expected, got)| got == usize::from(expected));
+        if !ready {
+            return None;
+        }
+        let entry = self.pending.remove(&version)?;
+        let meta = entry.meta?;
+        self.pending.retain(|&v, _| v > version);
+        Some((meta, entry.pages.into_values().collect()))
+    }
+
+    fn ensure_capacity(&mut self, incoming_version: u64) {
+        if self.pending.contains_key(&incoming_version) {
+            return;
+        }
+        while self.pending.len() >= MAX_PENDING_ROSTER_VERSIONS {
+            if let Some(&oldest) = self.pending.keys().next() {
+                self.pending.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
 }

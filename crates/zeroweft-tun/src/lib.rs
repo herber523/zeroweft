@@ -173,6 +173,22 @@ impl AsyncTun for MockTun {
     }
 }
 
+/// Extracts the source IP address from a raw IPv4 or IPv6 packet header.
+pub fn extract_src_ip(packet: &[u8]) -> Option<IpAddr> {
+    let version = packet.first()? >> 4;
+    match version {
+        4 if packet.len() >= 20 => {
+            let octets: [u8; 4] = packet[12..16].try_into().ok()?;
+            Some(IpAddr::V4(Ipv4Addr::from(octets)))
+        }
+        6 if packet.len() >= 40 => {
+            let octets: [u8; 16] = packet[8..24].try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
 /// Extracts the destination IP address from a raw IPv4 or IPv6 packet header.
 pub fn extract_dst_ip(packet: &[u8]) -> Option<IpAddr> {
     let version = packet.first()? >> 4;

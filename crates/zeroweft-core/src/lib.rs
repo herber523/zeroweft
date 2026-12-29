@@ -11,22 +11,24 @@ pub mod wire;
 
 pub use blocklist::{
     BlocklistError, BlocklistGossipReassembler, BlocklistState, SignedBlocklist,
-    GOSSIP_PAGE_HEADER_LEN, GOSSIP_PAGE_MAGIC, MAX_GOSSIP_CHUNK_DATA, MAX_REVOKED_NODES,
+    GOSSIP_PAGE_HEADER_LEN, GOSSIP_PAGE_MAGIC, MAX_GOSSIP_CHUNK_DATA, MAX_GOSSIP_PAGES,
+    MAX_REVOKED_NODES,
 };
 pub use cert::{
     DelegationCert, NodeCert, MAX_CERT_FUTURE_SKEW_SECS, MAX_CERT_NAME_LEN,
     MAX_DELEGATED_CERT_LIFETIME_SECS, NODE_CERT_VERSION,
 };
 pub use crypto::{
-    compute_mac2, derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
-    derive_x25519_secret_from_ed25519, verify_bytes, verify_mac1, verify_mac2, CookieGuard,
-    Identity, NodeId, PeerConfig, SessionKeys,
+    compute_mac1, compute_mac2, derive_node_ipv4, derive_node_ipv6,
+    derive_x25519_public_from_ed25519, derive_x25519_secret_from_ed25519, verify_bytes,
+    verify_mac1, verify_mac2, CookieGuard, Identity, NodeId, PeerConfig, SessionKeys,
 };
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use roster::{
-    RosterBuilder, RosterEntry, RosterError, RosterMeta, RosterPage, RosterVerifier,
-    MAX_ROSTER_FUTURE_SKEW_SECS, MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES,
+    encode_roster_meta_gossip, encode_roster_page_gossip, RosterBuilder, RosterEntry, RosterError,
+    RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, MAX_ROSTER_FUTURE_SKEW_SECS,
+    MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};
 pub use wire::{
@@ -34,6 +36,7 @@ pub use wire::{
     PacketType, CHUNK_HEADER_LEN, COOKIE_LEN, COOKIE_REPLY_LEN, DATA_HEADER_LEN, DATA_TAG_LEN,
     HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, KEEPALIVE_LEN, MAC1_LEN, MAX_CHUNK_PAYLOAD,
     MAX_GOSSIP_PAYLOAD, MLKEM768_CT_LEN, MLKEM768_EK_LEN, PEER_RELAY_HEADER_LEN,
+    SUITE_X25519_MLKEM768_ED25519,
 };
 
 /// Errors returned by explicit outbound operations in `zeroweft-core`.

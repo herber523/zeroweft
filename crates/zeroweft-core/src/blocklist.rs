@@ -159,6 +159,9 @@ impl SignedBlocklist {
     }
 }
 
+/// Maximum number of pages accepted by [`BlocklistGossipReassembler`] for a single version.
+pub const MAX_GOSSIP_PAGES: u16 = 64;
+
 /// Bounded reassembler for paginated `BlocklistGossip` frames.
 #[derive(Debug, Default, Clone)]
 pub struct BlocklistGossipReassembler {
@@ -184,7 +187,7 @@ impl BlocklistGossipReassembler {
         let version = u64::from_be_bytes(payload[1..9].try_into().ok()?);
         let page_idx = u16::from_be_bytes(payload[9..11].try_into().ok()?);
         let page_total = u16::from_be_bytes(payload[11..13].try_into().ok()?);
-        if page_total == 0 || page_idx >= page_total {
+        if page_total == 0 || page_total > MAX_GOSSIP_PAGES || page_idx >= page_total {
             return None;
         }
         let data = &payload[GOSSIP_PAGE_HEADER_LEN..];

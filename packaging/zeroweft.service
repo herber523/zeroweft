@@ -1,0 +1,20 @@
+[Unit]
+Description=ZeroWeft Post-Quantum Zero-Server L3 VPN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zw up --config /etc/zeroweft/node.toml
+Restart=on-failure
+RestartSec=3s
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/etc/zeroweft /run
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -95,6 +95,8 @@ async fn dual_stack_tunnels_handshake_over_ipv4_endpoint() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(endpoint_b_v4),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(50);
@@ -107,6 +109,8 @@ async fn dual_stack_tunnels_handshake_over_ipv4_endpoint() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(50);

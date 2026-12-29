@@ -57,6 +57,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_b),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.ipc_socket_path = Some(sock_path_a.clone());
@@ -70,6 +72,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.ipc_socket_path = Some(sock_path_b.clone());
@@ -165,6 +169,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_d.x25519_public(),
             allowed_ips: vec!["100.64.0.4/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_c.relay_url = Some(relay_url.clone());
@@ -180,17 +186,15 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_c.x25519_public(),
             allowed_ips: vec!["100.64.0.3/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_d.tick_interval = Duration::from_millis(50);
     cfg_d.handshake_retry_interval = Duration::from_millis(100);
 
-    let rc = RelayClient::connect(&relay_url, id_c.node_id())
-        .await
-        .unwrap();
-    let rd = RelayClient::connect(&relay_url, id_d.node_id())
-        .await
-        .unwrap();
+    let rc = RelayClient::connect(&relay_url, &id_c).await.unwrap();
+    let rd = RelayClient::connect(&relay_url, &id_d).await.unwrap();
     let mut tc = Tunnel::new(tun_c, sc, cfg_c);
     tc.attach_relay(rc);
     let mut td = Tunnel::new(tun_d, sd, cfg_d);

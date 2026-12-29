@@ -65,6 +65,8 @@ async fn blind_relay_fallback_e2e_pq_handshake_and_l3_exchange() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.20/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(50);
@@ -77,13 +79,15 @@ async fn blind_relay_fallback_e2e_pq_handshake_and_l3_exchange() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.10/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(50);
     cfg_b.handshake_retry_interval = Duration::from_millis(120);
 
-    let relay_a = RelayClient::connect(&relay_url, node_a).await.unwrap();
-    let relay_b = RelayClient::connect(&relay_url, node_b).await.unwrap();
+    let relay_a = RelayClient::connect(&relay_url, &id_a).await.unwrap();
+    let relay_b = RelayClient::connect(&relay_url, &id_b).await.unwrap();
 
     let mut tunnel_a = Tunnel::new(tun_a, sock_a, cfg_a);
     tunnel_a.attach_relay(relay_a);
