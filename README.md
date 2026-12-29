@@ -6,6 +6,7 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 
 - Protocol & wire format: [SPEC.md](SPEC.md)
 - Threat model & security policy: [SECURITY.md](SECURITY.md)
+- Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
 ## Architecture
 
@@ -29,11 +30,12 @@ crates/
 │                    # - AEAD-encrypted PeerAnnouncement + blinded d/t tags + network_epoch
 │                    # - Candidate priority: host -> explicit -> STUN reflexive -> UPnP IGD
 │                    # - Simultaneous UDP probing, authenticated roaming & Relay -> Direct upgrade
-│                    # - Peer-as-Relay (0x06, 1-hop + quota) + Ed25519-authed WebSocket blind relay
+│                    # - Peer-as-Relay (0x06, session-authenticated 1-hop + auto lowest-RTT via can_relay)
+│                    # - SignedRoster v2 (type 3) subnet routes + ACLs + safe OS route sync
 │                    # - Dynamic Roster/Blocklist/Claim gossip + stateless IPv4/IPv6 Port ACL
 │                    # - Live telemetry over 0600 Unix domain IPC socket + JSONL event log
-└── zw-cli/          # `zw` binary (init, id, add, invite, join, up, status, top, stats, doctor,
-                     #  hosts, share, party, keygen, relay, blocklist, cert)
+└── zw-cli/          # `zw` binary (init, id, add, invite [--qr], join, up, status, top, stats, doctor,
+                     #  hosts, share, party, keygen, relay, blocklist, cert, roster, service)
 ```
 
 ## Install
@@ -50,7 +52,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p zw-cli
 ```
 
-CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, macOS, and Windows, plus `cargo audit`, a 5-netns Linux NAT Matrix (`Cone↔Cone`, `Cone↔Symmetric`, `Symmetric↔Symmetric`, and `UDP Blocked → Unblocked` ICE upgrade), and 10s-per-target libFuzzer smoke tests (`fuzz_wire_parse`, `fuzz_discovery_parse`, `fuzz_blocklist_parse`, `fuzz_cert_parse`, `fuzz_roster_parse`).
+CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, Windows (and macOS on `main` pushes), plus `cargo audit`, a 15-case 5-netns Linux NAT Matrix (including `UDP Blocked → Unblocked` ICE upgrade, mapping loss, relay death, and zero-server auto Peer-Relay), and 10s-per-target libFuzzer smoke tests (`fuzz_wire_parse`, `fuzz_discovery_parse`, `fuzz_blocklist_parse`, `fuzz_cert_parse`, `fuzz_roster_parse`).
 
 ## Quickstart (Zero-Config)
 
