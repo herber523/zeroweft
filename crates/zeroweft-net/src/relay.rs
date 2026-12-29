@@ -128,6 +128,7 @@ pub struct RelayClient {
 impl RelayClient {
     /// Connects to a WebSocket relay URL and registers `local_node_id`.
     pub async fn connect(url: &str, local_node_id: NodeId) -> io::Result<Self> {
+        crate::discovery::ensure_crypto_provider();
         let (ws, _resp) = connect_async(url)
             .await
             .map_err(|e| io::Error::other(format!("relay connect failed: {e}")))?;
