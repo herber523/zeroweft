@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
 use serde::Deserialize;
-use zeroweft_core::Identity;
+use zeroweft_core::{Identity, NodeId, SignedBlocklist};
 use zeroweft_net::PeerSpec;
 use zeroweft_tun::DEFAULT_MTU;
 
@@ -13,6 +13,16 @@ pub struct FileConfig {
     pub interface: InterfaceConfig,
     #[serde(default)]
     pub peer: Vec<PeerFileConfig>,
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DiscoveryConfig {
+    #[serde(default)]
+    pub dht: bool,
+    pub admin_pubkey: Option<String>,
+    pub blocklist_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +100,32 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
             })
         })
         .collect()
+}
+
+pub fn parse_admin_pubkey(cfg: &DiscoveryConfig) -> Result<Option<NodeId>, String> {
+    match cfg.admin_pubkey {
+        Some(ref hex_key) => Ok(Some(decode_key32(hex_key, "discovery.admin_pubkey")?)),
+        None => Ok(None),
+    }
+}
+
+pub fn load_blocklist(cfg: &DiscoveryConfig) -> Result<Option<SignedBlocklist>, String> {
+    let Some(ref path) = cfg.blocklist_path else {
+        return Ok(None);
+    };
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to read blocklist {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let list = SignedBlocklist::decode(&bytes)
+        .map_err(|e| format!("failed to decode blocklist {}: {e}", path.display()))?;
+    Ok(Some(list))
 }
 
 pub fn endpoint_cache_path(config_path: &Path) -> PathBuf {

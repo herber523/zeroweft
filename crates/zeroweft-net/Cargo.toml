@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 hex.workspace = true
 ipnet.workspace = true
+mainline.workspace = true
 rand_core.workspace = true
 socket2.workspace = true
 tokio.workspace = true

@@ -121,6 +121,13 @@ impl SessionEngine {
         self.pending.is_some()
     }
 
+    /// Drops active, previous, and pending session state immediately (zeroizing keys).
+    pub fn reset_session(&mut self) {
+        self.current = None;
+        self.previous = None;
+        self.pending = None;
+    }
+
     pub fn evict_stale_chunks(&mut self, now_ms: u64) {
         self.reassembler.evict_stale(now_ms);
     }

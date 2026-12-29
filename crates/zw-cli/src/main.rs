@@ -6,10 +6,13 @@ use std::process;
 use clap::{Parser, Subcommand};
 use rand_core::OsRng;
 use zeroweft_core::Identity;
-use zeroweft_net::{bind_dual_stack, EndpointCache, Tunnel, TunnelConfig};
+use zeroweft_net::{bind_dual_stack, DhtDiscovery, EndpointCache, Tunnel, TunnelConfig};
 use zeroweft_tun::{RealTun, TunConfig};
 
-use crate::config::{endpoint_cache_path, load_config, parse_identity, parse_peers};
+use crate::config::{
+    endpoint_cache_path, load_blocklist, load_config, parse_admin_pubkey, parse_identity,
+    parse_peers,
+};
 
 #[derive(Parser)]
 #[command(name = "zw", version, about = "zeroweft post-quantum zero-server L3 VPN")]
@@ -115,14 +118,41 @@ async fn cmd_up(config_path: PathBuf) -> Result<(), String> {
 
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
+    tunnel_cfg.admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
+    tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
 
-    let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
-    tunnel
-        .run(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| format!("tunnel exited with error: {e}"))?;
+    if cfg.discovery.dht {
+        match DhtDiscovery::new() {
+            Ok(dht) => {
+                println!("discovery: Mainline DHT (BEP 44) enabled");
+                let mut tunnel = Tunnel::with_discovery(tun, socket, tunnel_cfg, dht);
+                tunnel
+                    .run(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    })
+                    .await
+                    .map_err(|e| format!("tunnel exited with error: {e}"))?;
+            }
+            Err(e) => {
+                eprintln!("warning: DHT discovery unavailable ({e}), continuing without DHT");
+                let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
+                tunnel
+                    .run(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    })
+                    .await
+                    .map_err(|e| format!("tunnel exited with error: {e}"))?;
+            }
+        }
+    } else {
+        let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
+        tunnel
+            .run(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| format!("tunnel exited with error: {e}"))?;
+    }
 
     println!("zeroweft shut down cleanly.");
     Ok(())

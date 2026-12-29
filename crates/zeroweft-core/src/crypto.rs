@@ -74,8 +74,13 @@ impl Identity {
         }
     }
 
-    pub(crate) fn sign(&self, msg: &[u8]) -> [u8; 64] {
+    /// Signs an arbitrary domain-separated payload with this node's Ed25519 identity key.
+    pub fn sign_bytes(&self, msg: &[u8]) -> [u8; 64] {
         self.signing_key.sign(msg).to_bytes()
+    }
+
+    pub(crate) fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        self.sign_bytes(msg)
     }
 
     pub(crate) fn x25519_dh(&self, peer_public: &[u8; 32]) -> [u8; 32] {
@@ -91,13 +96,18 @@ pub struct PeerConfig {
     pub x25519_public: [u8; 32],
 }
 
+/// Verifies an Ed25519 signature against a 32-byte NodeID.
+pub fn verify_bytes(pubkey: &NodeId, msg: &[u8], sig_bytes: &[u8; 64]) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(sig_bytes);
+    vk.verify(msg, &sig).is_ok()
+}
+
 impl PeerConfig {
     pub(crate) fn verify(&self, msg: &[u8], sig_bytes: &[u8; 64]) -> bool {
-        let Ok(vk) = VerifyingKey::from_bytes(&self.node_id) else {
-            return false;
-        };
-        let sig = Signature::from_bytes(sig_bytes);
-        vk.verify(msg, &sig).is_ok()
+        verify_bytes(&self.node_id, msg, sig_bytes)
     }
 }
 

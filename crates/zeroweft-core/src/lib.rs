@@ -1,12 +1,14 @@
 //! Pure, zero-I/O cryptographic state machine for zeroweft.
 
+pub mod blocklist;
 pub mod crypto;
 pub mod reassembler;
 pub mod replay;
 pub mod session;
 pub mod wire;
 
-pub use crypto::{Identity, NodeId, PeerConfig, SessionKeys};
+pub use blocklist::{BlocklistError, BlocklistState, SignedBlocklist, MAX_REVOKED_NODES};
+pub use crypto::{verify_bytes, Identity, NodeId, PeerConfig, SessionKeys};
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};

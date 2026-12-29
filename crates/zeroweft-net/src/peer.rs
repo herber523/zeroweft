@@ -16,13 +16,15 @@ pub struct PeerSpec {
     pub endpoint: Option<SocketAddr>,
 }
 
-/// Runtime state for a single configured peer.
+    /// Runtime state for a single configured peer.
 pub struct PeerEntry {
     pub node_id: NodeId,
     pub allowed_ips: Vec<IpNet>,
     pub endpoint: Option<SocketAddr>,
+    pub candidate_endpoints: Vec<SocketAddr>,
     pub engine: SessionEngine,
     pub last_handshake_attempt: Option<Instant>,
+    pub last_discovery_lookup: Option<Instant>,
     pub last_rx: Option<Instant>,
     pub last_tx: Option<Instant>,
     pub established_at: Option<Instant>,
@@ -51,8 +53,10 @@ impl PeerTable {
                     node_id: spec.node_id,
                     allowed_ips: spec.allowed_ips,
                     endpoint: spec.endpoint,
+                    candidate_endpoints: Vec::new(),
                     engine,
                     last_handshake_attempt: None,
+                    last_discovery_lookup: None,
                     last_rx: None,
                     last_tx: None,
                     established_at: None,
@@ -110,6 +114,17 @@ impl PeerTable {
             }
         }
         best.map(|(_, id)| id)
+    }
+
+    /// Drops active/previous/pending session state for a peer and clears its indices.
+    pub fn revoke_peer(&mut self, node_id: NodeId) {
+        if let Some(entry) = self.peers.get_mut(&node_id) {
+            entry.engine.reset_session();
+            entry.endpoint = None;
+            entry.candidate_endpoints.clear();
+            entry.established_at = None;
+        }
+        self.index_map.retain(|_, id| *id != node_id);
     }
 
     /// Syncs `index_map` entries for a peer after a handshake initiation or completion.

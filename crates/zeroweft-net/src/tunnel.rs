@@ -1,22 +1,24 @@
-//! Async dual-stack UDP tunnel event loop driving `zeroweft-core` and `zeroweft-tun`.
+//! Async dual-stack UDP tunnel event loop driving `zeroweft-core`,
+//! `zeroweft-tun`, signed revocation lists, and pluggable peer discovery.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType, ReceiveEvent, HS_MSG_INIT,
-    HS_MSG_RESP,
+    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId,
+    PacketType, ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
 use crate::cache::EndpointCache;
+use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 
 /// Default keepalive interval for idle established sessions.
@@ -31,6 +33,9 @@ pub const DEFAULT_HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Default periodic maintenance tick interval.
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Default discovery publish/lookup interval.
+pub const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
 const MAX_REASSEMBLERS: usize = 256;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
@@ -44,7 +49,11 @@ pub struct TunnelConfig {
     pub rekey_interval: Duration,
     pub handshake_retry_interval: Duration,
     pub tick_interval: Duration,
+    pub discovery_interval: Duration,
+    pub announce_addrs: Vec<SocketAddr>,
     pub endpoint_cache_path: Option<PathBuf>,
+    pub admin_pubkey: Option<NodeId>,
+    pub blocklist: Option<SignedBlocklist>,
 }
 
 impl TunnelConfig {
@@ -56,7 +65,11 @@ impl TunnelConfig {
             rekey_interval: DEFAULT_REKEY_INTERVAL,
             handshake_retry_interval: DEFAULT_HANDSHAKE_RETRY_INTERVAL,
             tick_interval: DEFAULT_TICK_INTERVAL,
+            discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
+            announce_addrs: Vec::new(),
             endpoint_cache_path: None,
+            admin_pubkey: None,
+            blocklist: None,
         }
     }
 }
@@ -81,14 +94,21 @@ pub fn bind_dual_stack(port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-/// Async VPN tunnel tying an [`AsyncTun`] device to a [`UdpSocket`] and [`PeerTable`].
-pub struct Tunnel<T: AsyncTun> {
+/// Async VPN tunnel tying an [`AsyncTun`] device to a [`UdpSocket`], [`PeerTable`],
+/// optional [`BlocklistState`], and pluggable [`Discovery`] backend.
+pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
+    identity: Identity,
     tun: T,
     socket: UdpSocket,
     peers: PeerTable,
+    discovery: D,
+    announce_addrs: Vec<SocketAddr>,
+    last_publish: Option<Instant>,
+    discovery_interval: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
+    blocklist: Option<BlocklistState>,
     started_at: Instant,
     keepalive_interval: Duration,
     rekey_interval: Duration,
@@ -96,29 +116,52 @@ pub struct Tunnel<T: AsyncTun> {
     tick_interval: Duration,
 }
 
-impl<T: AsyncTun> Tunnel<T> {
-    /// Creates a new tunnel and seeds missing peer endpoints from `endpoint_cache_path`.
-    pub fn new(tun: T, socket: UdpSocket, mut config: TunnelConfig) -> Self {
+impl<T: AsyncTun> Tunnel<T, NoDiscovery> {
+    /// Creates a tunnel without peer discovery (backwards-compatible with Milestone 2).
+    pub fn new(tun: T, socket: UdpSocket, config: TunnelConfig) -> Self {
+        Self::with_discovery(tun, socket, config, NoDiscovery)
+    }
+}
+
+impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
+    /// Creates a tunnel with a pluggable [`Discovery`] backend and optional admin-signed blocklist.
+    pub fn with_discovery(tun: T, socket: UdpSocket, mut config: TunnelConfig, discovery: D) -> Self {
         let cache = config
             .endpoint_cache_path
             .as_deref()
             .and_then(|p| EndpointCache::load(p).ok())
             .unwrap_or_default();
 
+        let mut blocklist = config.admin_pubkey.map(BlocklistState::new);
+        if let (Some(ref mut state), Some(ref initial_list)) = (&mut blocklist, &config.blocklist) {
+            let _ = state.apply(initial_list);
+        }
+
         for spec in &mut config.peers {
-            if spec.endpoint.is_none() {
+            let revoked = blocklist
+                .as_ref()
+                .is_some_and(|b| b.is_revoked(&spec.node_id));
+            if revoked {
+                spec.endpoint = None;
+            } else if spec.endpoint.is_none() {
                 spec.endpoint = cache.get(&spec.node_id);
             }
         }
 
         let peers = PeerTable::new(&config.identity, config.peers);
         Self {
+            identity: config.identity,
             tun,
             socket,
             peers,
+            discovery,
+            announce_addrs: config.announce_addrs,
+            last_publish: None,
+            discovery_interval: config.discovery_interval,
             reassemblers: HashMap::new(),
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
+            blocklist,
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -135,6 +178,32 @@ impl<T: AsyncTun> Tunnel<T> {
         self.peers.get(node_id).and_then(|p| p.endpoint)
     }
 
+    pub fn is_peer_established(&self, node_id: &NodeId) -> bool {
+        self.peers
+            .get(node_id)
+            .is_some_and(|p| p.engine.is_established())
+    }
+
+    pub fn is_revoked(&self, node_id: &NodeId) -> bool {
+        self.blocklist
+            .as_ref()
+            .is_some_and(|b| b.is_revoked(node_id))
+    }
+
+    /// Applies a newer admin-signed [`SignedBlocklist`] and immediately drops any
+    /// active/pending sessions belonging to revoked peers.
+    pub fn apply_blocklist(&mut self, list: &SignedBlocklist) -> Result<Vec<NodeId>, BlocklistError> {
+        let state = self
+            .blocklist
+            .as_mut()
+            .ok_or(BlocklistError::InvalidSignature)?;
+        let revoked = state.apply(list)?;
+        for node_id in &revoked {
+            self.peers.revoke_peer(*node_id);
+        }
+        Ok(revoked)
+    }
+
     /// Runs the tunnel event loop until `shutdown` resolves.
     pub async fn run(&mut self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         tokio::pin!(shutdown);
@@ -143,7 +212,7 @@ impl<T: AsyncTun> Tunnel<T> {
         let mut tick = tokio::time::interval(self.tick_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Kick off initial handshakes for peers that already have an endpoint.
+        // Kick off initial publish/lookup/handshakes.
         self.run_maintenance().await;
 
         loop {
@@ -176,33 +245,42 @@ impl<T: AsyncTun> Tunnel<T> {
         let Some(node_id) = self.peers.route_by_dst_ip(dst_ip) else {
             return;
         };
+        if self.is_revoked(&node_id) {
+            return;
+        }
 
         let now = Instant::now();
         let now_ms = self.now_ms(now);
-        let mut to_send: Vec<Vec<u8>> = Vec::new();
-        let mut dst_addr: Option<SocketAddr> = None;
+        let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
 
         if let Some(peer) = self.peers.get_mut(&node_id) {
-            dst_addr = peer.endpoint;
             if let Ok(frame) = peer.engine.encrypt_data(packet) {
-                peer.last_tx = Some(now);
-                to_send.push(frame);
-            } else if dst_addr.is_some()
-                && peer
-                    .last_handshake_attempt
-                    .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
-            {
-                peer.last_handshake_attempt = Some(now);
-                peer.last_tx = Some(now);
-                to_send = peer.engine.initiate_handshake(now_ms, &mut OsRng);
+                if let Some(addr) = peer.endpoint {
+                    peer.last_tx = Some(now);
+                    to_send.push((addr, frame));
+                }
+            } else {
+                let targets = probe_targets(peer.endpoint, &peer.candidate_endpoints);
+                if !targets.is_empty()
+                    && peer
+                        .last_handshake_attempt
+                        .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
+                {
+                    peer.last_handshake_attempt = Some(now);
+                    peer.last_tx = Some(now);
+                    let chunks = peer.engine.initiate_handshake(now_ms, &mut OsRng);
+                    for addr in targets {
+                        for pkt in &chunks {
+                            to_send.push((addr, pkt.clone()));
+                        }
+                    }
+                }
             }
         }
         self.peers.sync_peer_indices(node_id);
 
-        if let Some(addr) = dst_addr {
-            for pkt in to_send {
-                let _ = self.socket.send_to(&pkt, addr).await;
-            }
+        for (addr, pkt) in to_send {
+            let _ = self.socket.send_to(&pkt, addr).await;
         }
     }
 
@@ -214,7 +292,9 @@ impl<T: AsyncTun> Tunnel<T> {
         let now_ms = self.now_ms(now);
 
         match PacketType::from_byte(first) {
-            Some(PacketType::HandshakeChunk) => self.handle_handshake_chunk(packet, src, now, now_ms).await,
+            Some(PacketType::HandshakeChunk) => {
+                self.handle_handshake_chunk(packet, src, now, now_ms).await;
+            }
             Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
                 self.handle_indexed_packet(packet, src, now, now_ms).await;
             }
@@ -248,6 +328,9 @@ impl<T: AsyncTun> Tunnel<T> {
         let Some(node_id) = self.resolve_handshake_peer(&raw) else {
             return;
         };
+        if self.is_revoked(&node_id) {
+            return;
+        }
 
         let Some(peer) = self.peers.get_mut(&node_id) else {
             return;
@@ -270,6 +353,9 @@ impl<T: AsyncTun> Tunnel<T> {
         let Some(node_id) = self.peers.node_id_by_index(receiver_index) else {
             return;
         };
+        if self.is_revoked(&node_id) {
+            return;
+        }
         let Some(peer) = self.peers.get_mut(&node_id) else {
             return;
         };
@@ -288,13 +374,14 @@ impl<T: AsyncTun> Tunnel<T> {
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 peer.last_rx = Some(now);
-                // Authenticated roaming: update endpoint only after crypto verification.
+                // First authenticated packet locks in the active path and updates EndpointCache.
                 if peer.endpoint != Some(src) {
                     peer.endpoint = Some(src);
                 }
                 self.endpoint_cache.set(node_id, src);
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
+                    peer.candidate_endpoints.clear();
                 }
                 if !outcome.outbound.is_empty() {
                     peer.last_tx = Some(now);
@@ -321,31 +408,77 @@ impl<T: AsyncTun> Tunnel<T> {
             r.pending_count() > 0
         });
 
+        // Publish our own candidate endpoints periodically.
+        if self
+            .last_publish
+            .is_none_or(|t| now.duration_since(t) >= self.discovery_interval)
+        {
+            let addrs = if !self.announce_addrs.is_empty() {
+                self.announce_addrs.clone()
+            } else {
+                self.socket.local_addr().into_iter().collect()
+            };
+            if !addrs.is_empty() {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let ann = PeerAnnouncement::sign(&self.identity, ts, addrs);
+                let _ = self.discovery.publish(&self.identity, &ann).await;
+            }
+            self.last_publish = Some(now);
+        }
+
         let ids = self.peers.peer_ids();
         let mut outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
 
         for node_id in ids {
+            if self.is_revoked(&node_id) {
+                continue;
+            }
+
+            let needs_lookup = self.peers.get(&node_id).is_some_and(|p| {
+                !p.engine.is_established()
+                    && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
+                    && p.last_discovery_lookup
+                        .is_none_or(|t| now.duration_since(t) >= self.discovery_interval)
+            });
+            if needs_lookup {
+                if let Some(peer) = self.peers.get_mut(&node_id) {
+                    peer.last_discovery_lookup = Some(now);
+                }
+                if let Ok(Some(ann)) = self.discovery.lookup(&node_id).await {
+                    if ann.verify(&node_id) {
+                        if let Some(peer) = self.peers.get_mut(&node_id) {
+                            peer.candidate_endpoints = ann.addrs;
+                        }
+                    }
+                }
+            }
+
             let Some(peer) = self.peers.get_mut(&node_id) else {
                 continue;
             };
             peer.engine.evict_stale_chunks(now_ms);
 
-            let Some(endpoint) = peer.endpoint else {
-                continue;
-            };
-
             if !peer.engine.is_established() {
-                if peer
-                    .last_handshake_attempt
-                    .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
+                let targets = probe_targets(peer.endpoint, &peer.candidate_endpoints);
+                if !targets.is_empty()
+                    && peer
+                        .last_handshake_attempt
+                        .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    for pkt in peer.engine.initiate_handshake(now_ms, &mut OsRng) {
-                        outbound.push((endpoint, pkt));
+                    let chunks = peer.engine.initiate_handshake(now_ms, &mut OsRng);
+                    // Probe all candidate endpoints simultaneously with the same HS_INIT.
+                    for addr in targets {
+                        for pkt in &chunks {
+                            outbound.push((addr, pkt.clone()));
+                        }
                     }
                 }
-            } else {
+            } else if let Some(endpoint) = peer.endpoint {
                 if !peer.engine.has_pending_handshake()
                     && peer
                         .established_at
@@ -392,4 +525,17 @@ impl<T: AsyncTun> Tunnel<T> {
     fn now_ms(&self, now: Instant) -> u64 {
         now.duration_since(self.started_at).as_millis() as u64
     }
+}
+
+fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(candidates.len() + usize::from(endpoint.is_some()));
+    if let Some(ep) = endpoint {
+        out.push(ep);
+    }
+    for &c in candidates {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
 }
