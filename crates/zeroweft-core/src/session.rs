@@ -270,7 +270,9 @@ impl SessionEngine {
                 self.handle_data(packet)
             }
             Some(PacketType::Keepalive) => self.handle_keepalive(packet),
-            Some(PacketType::CookieReply) | None => ReceiveOutcome::silent(),
+            Some(PacketType::CookieReply) | Some(PacketType::PeerRelay) | None => {
+                ReceiveOutcome::silent()
+            }
         }
     }
 

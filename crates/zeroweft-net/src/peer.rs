@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use ipnet::IpNet;
-use zeroweft_core::{Identity, NodeId, PeerConfig, SessionEngine};
+use zeroweft_core::{derive_node_ipv6, Identity, NodeId, PeerConfig, SessionEngine};
 
 /// Static peer configuration passed into [`Tunnel`](crate::Tunnel).
 #[derive(Debug, Clone)]
@@ -21,6 +21,8 @@ pub struct PeerEntry {
     pub node_id: NodeId,
     pub allowed_ips: Vec<IpNet>,
     pub endpoint: Option<SocketAddr>,
+    pub relay_peer: Option<NodeId>,
+    pub learned_relay_peer: Option<NodeId>,
     pub candidate_endpoints: Vec<SocketAddr>,
     pub engine: SessionEngine,
     pub last_handshake_attempt: Option<Instant>,
@@ -85,6 +87,12 @@ impl PeerTable {
     pub fn new(identity: &Identity, specs: Vec<PeerSpec>) -> Self {
         let mut peers = HashMap::with_capacity(specs.len());
         for spec in specs {
+            let mut allowed_ips = spec.allowed_ips;
+            // Always register the peer's deterministic IPv6 ULA /128 for collision-free routing.
+            let derived_v6 = IpNet::from(IpAddr::V6(derive_node_ipv6(&spec.node_id)));
+            if !allowed_ips.contains(&derived_v6) {
+                allowed_ips.push(derived_v6);
+            }
             let engine = SessionEngine::new(
                 identity.clone(),
                 PeerConfig {
@@ -96,8 +104,10 @@ impl PeerTable {
                 spec.node_id,
                 PeerEntry {
                     node_id: spec.node_id,
-                    allowed_ips: spec.allowed_ips,
+                    allowed_ips,
                     endpoint: spec.endpoint,
+                    relay_peer: None,
+                    learned_relay_peer: None,
                     candidate_endpoints: Vec::new(),
                     engine,
                     last_handshake_attempt: None,
@@ -134,6 +144,13 @@ impl PeerTable {
 
     pub fn get_mut(&mut self, node_id: &NodeId) -> Option<&mut PeerEntry> {
         self.peers.get_mut(node_id)
+    }
+
+    pub fn node_id_by_endpoint(&self, endpoint: SocketAddr) -> Option<NodeId> {
+        self.peers
+            .values()
+            .find(|p| p.endpoint == Some(endpoint))
+            .map(|p| p.node_id)
     }
 
     pub fn peer_ids(&self) -> Vec<NodeId> {

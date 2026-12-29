@@ -3,10 +3,11 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
 use zeroweft_core::{
-    derive_node_ipv4, derive_x25519_public_from_ed25519, Identity, NodeId, SignedBlocklist,
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeId,
+    SignedBlocklist,
 };
 use zeroweft_net::{PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
@@ -30,6 +31,8 @@ pub struct DiscoveryConfig {
     #[serde(default = "default_network_epoch")]
     pub network_epoch: u32,
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub enable_peer_relay: bool,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
 }
@@ -57,6 +60,7 @@ pub struct PeerFileConfig {
     pub x25519_public_key: Option<String>,
     pub allowed_ips: Option<Vec<IpNet>>,
     pub endpoint: Option<SocketAddr>,
+    pub relay_peer: Option<String>,
 }
 
 fn default_mtu() -> u16 {
@@ -158,8 +162,13 @@ pub fn resolve_addresses(iface: &InterfaceConfig, identity: &Identity) -> Vec<Ip
     if let Some(ref addrs) = iface.address {
         return addrs.clone();
     }
-    let ipv4 = derive_node_ipv4(&identity.node_id());
-    vec![IpNet::V4(Ipv4Net::new(ipv4, 10).expect("valid /10"))]
+    let node_id = identity.node_id();
+    let ipv4 = derive_node_ipv4(&node_id);
+    let ipv6 = derive_node_ipv6(&node_id);
+    vec![
+        IpNet::V4(Ipv4Net::new(ipv4, 10).expect("valid /10")),
+        IpNet::V6(Ipv6Net::new(ipv6, 16).expect("valid /16")),
+    ]
 }
 
 pub fn resolve_listen_port(iface: &InterfaceConfig) -> u16 {
@@ -180,7 +189,8 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
             };
             let allowed_ips = p.allowed_ips.clone().unwrap_or_else(|| {
                 let ipv4 = derive_node_ipv4(&node_id);
-                vec![IpNet::from(IpAddr::V4(ipv4))]
+                let ipv6 = derive_node_ipv6(&node_id);
+                vec![IpNet::from(IpAddr::V4(ipv4)), IpNet::from(IpAddr::V6(ipv6))]
             });
             Ok(PeerSpec {
                 node_id,
@@ -190,6 +200,20 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
             })
         })
         .collect()
+}
+
+pub fn parse_relay_peers(
+    peers: &[PeerFileConfig],
+) -> Result<std::collections::HashMap<NodeId, NodeId>, String> {
+    let mut map = std::collections::HashMap::new();
+    for (i, p) in peers.iter().enumerate() {
+        if let Some(ref relay_hex) = p.relay_peer {
+            let peer_id = decode_key32(&p.public_key, &format!("peer[{i}].public_key"))?;
+            let relay_id = decode_key32(relay_hex, &format!("peer[{i}].relay_peer"))?;
+            map.insert(peer_id, relay_id);
+        }
+    }
+    Ok(map)
 }
 
 pub fn parse_admin_pubkey(cfg: &DiscoveryConfig) -> Result<Option<NodeId>, String> {

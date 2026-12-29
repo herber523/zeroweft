@@ -97,6 +97,9 @@ pub const COOKIE_LEN: usize = 16;
 /// Total wire length of a `CookieReply` packet: `type (1) + receiver_index (4) + cookie (16) + mac2 (16)`.
 pub const COOKIE_REPLY_LEN: usize = 1 + 4 + COOKIE_LEN + MAC1_LEN;
 
+/// Header length of a `PeerRelay` packet: `packet_type (1) + node_id (32)`.
+pub const PEER_RELAY_HEADER_LEN: usize = 1 + 32;
+
 /// FIPS 203 ML-KEM-768 encapsulation key length in bytes.
 pub const MLKEM768_EK_LEN: usize = 1184;
 
@@ -124,6 +127,7 @@ pub enum PacketType {
     Keepalive = 0x03,
     CookieReply = 0x04,
     BlocklistGossip = 0x05,
+    PeerRelay = 0x06,
 }
 
 impl PacketType {
@@ -134,6 +138,7 @@ impl PacketType {
             0x03 => Some(Self::Keepalive),
             0x04 => Some(Self::CookieReply),
             0x05 => Some(Self::BlocklistGossip),
+            0x06 => Some(Self::PeerRelay),
             _ => None,
         }
     }
