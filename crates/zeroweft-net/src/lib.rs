@@ -16,7 +16,7 @@ pub use discovery::{
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{RelayClient, RelayServer};
 pub use tunnel::{
-    bind_dual_stack, Tunnel, TunnelConfig, DEFAULT_DISCOVERY_INTERVAL,
-    DEFAULT_HANDSHAKE_RETRY_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_REKEY_INTERVAL,
-    DEFAULT_TICK_INTERVAL,
+    bind_dual_stack, map_target_for_socket, normalize_addr, send_udp, Tunnel, TunnelConfig,
+    DEFAULT_DISCOVERY_INTERVAL, DEFAULT_HANDSHAKE_RETRY_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL,
+    DEFAULT_REKEY_INTERVAL, DEFAULT_TICK_INTERVAL,
 };

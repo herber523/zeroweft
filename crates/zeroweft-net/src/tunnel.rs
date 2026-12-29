@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -95,6 +95,37 @@ pub fn bind_dual_stack(port: u16) -> io::Result<UdpSocket> {
     socket.bind(&v4_addr.into())?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back to `SocketAddr::V4`.
+pub fn normalize_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// Converts `target` to match the address family of `socket` for dual-stack `send_to`.
+pub fn map_target_for_socket(socket: &UdpSocket, target: SocketAddr) -> SocketAddr {
+    match (socket.local_addr(), target) {
+        (Ok(SocketAddr::V6(_)), SocketAddr::V4(v4)) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => target,
+    }
+}
+
+/// Sends a UDP datagram with dual-stack IPv4-mapped IPv6 conversion and error logging.
+pub async fn send_udp(socket: &UdpSocket, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
+    let mapped = map_target_for_socket(socket, target);
+    let res = socket.send_to(buf, mapped).await;
+    if let Err(ref e) = res {
+        tracing::warn!(%target, %mapped, error = %e, "udp send_to failed");
+    }
+    res
 }
 
 /// Async VPN tunnel tying an [`AsyncTun`] device to a [`UdpSocket`], [`PeerTable`],
@@ -252,6 +283,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
                 res = self.socket.recv_from(&mut udp_buf) => {
                     let (n, src) = res?;
+                    let src = normalize_addr(src);
                     self.handle_udp_packet(&udp_buf[..n], src).await;
                 }
                 maybe_relay = recv_relay(&mut self.relay) => {
@@ -317,7 +349,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         self.peers.sync_peer_indices(node_id);
 
         for (addr, pkt) in to_send {
-            let _ = self.socket.send_to(&pkt, addr).await;
+            let _ = send_udp(&self.socket, &pkt, addr).await;
         }
         if let Some(ref relay) = self.relay {
             for pkt in to_relay {
@@ -433,7 +465,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         for pkt in outcome.outbound {
-            let _ = self.socket.send_to(&pkt, src).await;
+            let _ = send_udp(&self.socket, &pkt, src).await;
         }
 
         if let ReceiveEvent::Data(plaintext) = outcome.event {
@@ -576,7 +608,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         for (addr, pkt) in outbound {
-            let _ = self.socket.send_to(&pkt, addr).await;
+            let _ = send_udp(&self.socket, &pkt, addr).await;
         }
         if let Some(ref relay) = self.relay {
             for (node_id, pkt) in relay_outbound {

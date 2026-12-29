@@ -2089,6 +2089,7 @@ dependencies = [
  "socket2 0.5.10",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "zeroweft-core",
  "zeroweft-tun",
 ]

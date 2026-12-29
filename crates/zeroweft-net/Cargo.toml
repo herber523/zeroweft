@@ -16,5 +16,6 @@ sha2.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tracing.workspace = true
 zeroweft-core.workspace = true
 zeroweft-tun.workspace = true
