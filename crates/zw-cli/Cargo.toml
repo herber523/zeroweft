@@ -1,0 +1,15 @@
+[package]
+name = "zw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zw"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+zeroweft-core.workspace = true

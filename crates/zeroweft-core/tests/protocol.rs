@@ -1,0 +1,284 @@
+use rand_core::OsRng;
+use zeroweft_core::reassembler::{ChunkReassembler, DEFAULT_STALE_MS, MAX_PENDING_MESSAGES};
+use zeroweft_core::replay::ReplayWindow;
+use zeroweft_core::wire::{
+    chunk_message, HandshakeChunk, PacketType, CHUNK_HEADER_LEN, HS_INIT_LEN, HS_RESP_LEN,
+    KEEPALIVE_LEN, MAX_CHUNK_PAYLOAD,
+};
+use zeroweft_core::{Identity, ReceiveEvent, SessionEngine};
+
+fn new_pair() -> (SessionEngine, SessionEngine) {
+    let init_id = Identity::generate(&mut OsRng);
+    let resp_id = Identity::generate(&mut OsRng);
+    let init_cfg = init_id.public_config();
+    let resp_cfg = resp_id.public_config();
+    (
+        SessionEngine::new(init_id, resp_cfg),
+        SessionEngine::new(resp_id, init_cfg),
+    )
+}
+
+fn establish(initiator: &mut SessionEngine, responder: &mut SessionEngine, now_ms: u64) {
+    let mut init_chunks = initiator.initiate_handshake(now_ms, &mut OsRng);
+    assert_eq!(init_chunks.len(), 2);
+    // Deliver chunks out of order (chunk 1 before chunk 0).
+    init_chunks.reverse();
+
+    let mut resp_chunks = Vec::new();
+    for pkt in init_chunks {
+        let out = responder.receive_packet(&pkt, now_ms, &mut OsRng);
+        if !out.outbound.is_empty() {
+            resp_chunks = out.outbound;
+        }
+    }
+    assert_eq!(resp_chunks.len(), 2);
+    // Deliver HS_RESP chunks out of order too.
+    resp_chunks.reverse();
+
+    for pkt in resp_chunks {
+        let _ = initiator.receive_packet(&pkt, now_ms, &mut OsRng);
+    }
+    assert!(initiator.is_established());
+    assert!(responder.is_established());
+}
+
+#[test]
+fn wire_format_sizes_and_chunking() {
+    let (mut init, _resp) = new_pair();
+    let init_chunks = init.initiate_handshake(1_000, &mut OsRng);
+    assert_eq!(HS_INIT_LEN, 1373);
+    assert_eq!(HS_RESP_LEN, 1241);
+    assert_eq!(KEEPALIVE_LEN, 13);
+    assert_eq!(init_chunks.len(), 2);
+    assert_eq!(init_chunks[0].len(), CHUNK_HEADER_LEN + MAX_CHUNK_PAYLOAD);
+    assert_eq!(
+        init_chunks[1].len(),
+        CHUNK_HEADER_LEN + (HS_INIT_LEN - MAX_CHUNK_PAYLOAD)
+    );
+    assert_eq!(init_chunks[0][0], PacketType::HandshakeChunk as u8);
+    assert_eq!(init_chunks[1][0], PacketType::HandshakeChunk as u8);
+}
+
+#[test]
+fn full_handshake_out_of_order_chunks() {
+    let (mut init, mut resp) = new_pair();
+    let mut init_chunks = init.initiate_handshake(100, &mut OsRng);
+    init_chunks.reverse();
+
+    let first = resp.receive_packet(&init_chunks[0], 100, &mut OsRng);
+    assert_eq!(first.event, ReceiveEvent::None);
+    assert!(first.outbound.is_empty());
+
+    let second = resp.receive_packet(&init_chunks[1], 101, &mut OsRng);
+    assert!(matches!(
+        second.event,
+        ReceiveEvent::HandshakeComplete {
+            is_rekey: false,
+            ..
+        }
+    ));
+    assert_eq!(second.outbound.len(), 2);
+    assert_eq!(second.outbound[0].len(), CHUNK_HEADER_LEN + MAX_CHUNK_PAYLOAD);
+    assert_eq!(
+        second.outbound[1].len(),
+        CHUNK_HEADER_LEN + (HS_RESP_LEN - MAX_CHUNK_PAYLOAD)
+    );
+
+    let mut resp_chunks = second.outbound;
+    resp_chunks.reverse();
+
+    let r1 = init.receive_packet(&resp_chunks[0], 102, &mut OsRng);
+    assert_eq!(r1.event, ReceiveEvent::None);
+
+    let r2 = init.receive_packet(&resp_chunks[1], 103, &mut OsRng);
+    assert!(matches!(
+        r2.event,
+        ReceiveEvent::HandshakeComplete {
+            is_rekey: false,
+            ..
+        }
+    ));
+    assert!(init.is_established());
+    assert!(resp.is_established());
+}
+
+#[test]
+fn data_frame_roundtrip_and_keepalive() {
+    let (mut init, mut resp) = new_pair();
+    establish(&mut init, &mut resp, 500);
+
+    let payload_i2r = b"IPv4-packet-initiator-to-responder";
+    let frame_i2r = init.encrypt_data(payload_i2r).unwrap();
+    assert_eq!(frame_i2r[0], PacketType::DataFrame as u8);
+    let out = resp.receive_packet(&frame_i2r, 501, &mut OsRng);
+    assert_eq!(out.event, ReceiveEvent::Data(payload_i2r.to_vec()));
+
+    let payload_r2i = b"IPv6-packet-responder-to-initiator";
+    let frame_r2i = resp.encrypt_data(payload_r2i).unwrap();
+    let out = init.receive_packet(&frame_r2i, 502, &mut OsRng);
+    assert_eq!(out.event, ReceiveEvent::Data(payload_r2i.to_vec()));
+
+    // Tampered ciphertext is silently dropped.
+    let mut tampered = init.encrypt_data(b"secret").unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let out = resp.receive_packet(&tampered, 503, &mut OsRng);
+    assert_eq!(out.event, ReceiveEvent::None);
+
+    // Keepalive roundtrip.
+    let ka = init.make_keepalive().unwrap();
+    assert_eq!(ka.len(), KEEPALIVE_LEN);
+    let out = resp.receive_packet(&ka, 504, &mut OsRng);
+    assert_eq!(out.event, ReceiveEvent::Keepalive);
+}
+
+#[test]
+fn replay_window_and_data_replay_rejection() {
+    // Direct unit check on the 64-bit sliding window.
+    let mut w = ReplayWindow::new();
+    assert!(w.accept(10));
+    assert!(!w.accept(10)); // duplicate
+    assert!(w.accept(5)); // out-of-order within window
+    assert!(!w.accept(5)); // duplicate out-of-order
+    assert!(w.accept(73)); // advances window (73 - 63 = 10 still in window)
+    assert!(w.accept(11)); // diff = 62 -> accepted
+    assert!(!w.accept(9)); // diff = 64 -> too old
+
+    // End-to-end replay & out-of-order acceptance in SessionEngine.
+    let (mut init, mut resp) = new_pair();
+    establish(&mut init, &mut resp, 100);
+
+    let f0 = init.encrypt_data(b"pkt0").unwrap();
+    let f1 = init.encrypt_data(b"pkt1").unwrap();
+    let f2 = init.encrypt_data(b"pkt2").unwrap();
+
+    // Deliver f2, f0, f1 (out of order within window).
+    assert_eq!(
+        resp.receive_packet(&f2, 101, &mut OsRng).event,
+        ReceiveEvent::Data(b"pkt2".to_vec())
+    );
+    assert_eq!(
+        resp.receive_packet(&f0, 102, &mut OsRng).event,
+        ReceiveEvent::Data(b"pkt0".to_vec())
+    );
+    assert_eq!(
+        resp.receive_packet(&f1, 103, &mut OsRng).event,
+        ReceiveEvent::Data(b"pkt1".to_vec())
+    );
+
+    // Replaying any of them is silently rejected.
+    assert_eq!(resp.receive_packet(&f2, 104, &mut OsRng).event, ReceiveEvent::None);
+    assert_eq!(resp.receive_packet(&f0, 105, &mut OsRng).event, ReceiveEvent::None);
+    assert_eq!(resp.receive_packet(&f1, 106, &mut OsRng).event, ReceiveEvent::None);
+}
+
+#[test]
+fn invalid_mac1_silently_dropped() {
+    let (mut init, mut resp) = new_pair();
+
+    // Corrupt last byte of HS_INIT (inside MAC1).
+    let mut init_chunks = init.initiate_handshake(100, &mut OsRng);
+    let last_idx = init_chunks[1].len() - 1;
+    init_chunks[1][last_idx] ^= 0xFF;
+
+    for pkt in init_chunks {
+        let out = resp.receive_packet(&pkt, 100, &mut OsRng);
+        assert_eq!(out.event, ReceiveEvent::None);
+        assert!(out.outbound.is_empty());
+    }
+    assert!(!resp.is_established());
+
+    // Valid HS_INIT -> corrupt MAC1 on HS_RESP.
+    let (mut init2, mut resp2) = new_pair();
+    let init_chunks2 = init2.initiate_handshake(200, &mut OsRng);
+    let mut resp_chunks = Vec::new();
+    for pkt in init_chunks2 {
+        let out = resp2.receive_packet(&pkt, 200, &mut OsRng);
+        if !out.outbound.is_empty() {
+            resp_chunks = out.outbound;
+        }
+    }
+    let last_r = resp_chunks[1].len() - 1;
+    resp_chunks[1][last_r] ^= 0xAA;
+    for pkt in resp_chunks {
+        let out = init2.receive_packet(&pkt, 201, &mut OsRng);
+        assert_eq!(out.event, ReceiveEvent::None);
+        assert!(out.outbound.is_empty());
+    }
+    assert!(!init2.is_established());
+}
+
+#[test]
+fn in_band_rekey_preserves_in_flight_packets() {
+    let (mut init, mut resp) = new_pair();
+    establish(&mut init, &mut resp, 1000);
+
+    let old_idx_init = init.active_session_index().unwrap();
+    let old_idx_resp = resp.active_session_index().unwrap();
+
+    // Encrypt a packet under the old session before rekey completes (simulates in-flight packet).
+    let in_flight_old = init.encrypt_data(b"in-flight-before-rekey").unwrap();
+
+    // Perform in-band rekey initiated by initiator.
+    let rekey_init = init.initiate_rekey(2000, &mut OsRng);
+    let mut rekey_resp = Vec::new();
+    for pkt in rekey_init {
+        let out = resp.receive_packet(&pkt, 2001, &mut OsRng);
+        if !out.outbound.is_empty() {
+            assert!(matches!(
+                out.event,
+                ReceiveEvent::HandshakeComplete { is_rekey: true, .. }
+            ));
+            rekey_resp = out.outbound;
+        }
+    }
+    assert_eq!(resp.previous_session_index(), Some(old_idx_resp));
+
+    // In-flight packet from the old session still decrypts cleanly after responder rekeyed!
+    let out = resp.receive_packet(&in_flight_old, 2002, &mut OsRng);
+    assert_eq!(out.event, ReceiveEvent::Data(b"in-flight-before-rekey".to_vec()));
+
+    // Complete rekey on initiator.
+    for pkt in rekey_resp {
+        let out = init.receive_packet(&pkt, 2003, &mut OsRng);
+        if matches!(out.event, ReceiveEvent::HandshakeComplete { .. }) {
+            assert!(matches!(
+                out.event,
+                ReceiveEvent::HandshakeComplete { is_rekey: true, .. }
+            ));
+        }
+    }
+    assert_eq!(init.previous_session_index(), Some(old_idx_init));
+    assert_ne!(init.active_session_index().unwrap(), old_idx_init);
+    assert_ne!(resp.active_session_index().unwrap(), old_idx_resp);
+
+    // New traffic flows seamlessly over the rotated keys.
+    let after_i2r = init.encrypt_data(b"after-rekey-i2r").unwrap();
+    assert_eq!(
+        resp.receive_packet(&after_i2r, 2004, &mut OsRng).event,
+        ReceiveEvent::Data(b"after-rekey-i2r".to_vec())
+    );
+    let after_r2i = resp.encrypt_data(b"after-rekey-r2i").unwrap();
+    assert_eq!(
+        init.receive_packet(&after_r2i, 2005, &mut OsRng).event,
+        ReceiveEvent::Data(b"after-rekey-r2i".to_vec())
+    );
+}
+
+#[test]
+fn chunk_reassembler_bounds_and_stale_eviction() {
+    let mut r = ChunkReassembler::new(DEFAULT_STALE_MS);
+
+    // Flood more than MAX_PENDING_MESSAGES incomplete messages.
+    let payload = vec![0x42u8; MAX_CHUNK_PAYLOAD + 10];
+    for id in 1..=(MAX_PENDING_MESSAGES as u16 + 5) {
+        let chunks = chunk_message(id, &payload);
+        let c0 = HandshakeChunk::decode(&chunks[0]).unwrap();
+        assert!(r.insert(c0, id as u64).is_none());
+    }
+    assert_eq!(r.pending_count(), MAX_PENDING_MESSAGES);
+
+    // Advance past stale threshold and evict everything.
+    r.evict_stale(DEFAULT_STALE_MS + 100);
+    assert_eq!(r.pending_count(), 0);
+}

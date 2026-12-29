@@ -1,0 +1,447 @@
+//! Pure handshake and data-plane state machine (`SessionEngine`).
+//!
+//! Zero async, zero OS clock reads, and zero network I/O. Every method takes
+//! caller-provided bytes and monotonic timestamps (`now_ms`) and returns packets
+//! or events directly.
+
+use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
+use rand_core::CryptoRngCore;
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+
+use crate::crypto::{
+    compute_mac1, init_signature_payload, resp_signature_payload, verify_mac1, HybridSecrets,
+    Identity, PeerConfig, SessionKeys,
+};
+use crate::reassembler::ChunkReassembler;
+use crate::replay::ReplayWindow;
+use crate::wire::{
+    chunk_message, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive, PacketType,
+    HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, MLKEM768_EK_LEN,
+};
+use crate::CoreError;
+
+struct SessionSlot {
+    keys: SessionKeys,
+    replay: ReplayWindow,
+}
+
+impl SessionSlot {
+    fn new(keys: SessionKeys) -> Self {
+        Self {
+            keys,
+            replay: ReplayWindow::new(),
+        }
+    }
+}
+
+struct PendingHandshake {
+    local_index: u32,
+    ephemeral_x25519: X25519StaticSecret,
+    mlkem_dk: DecapsulationKey<MlKem768Params>,
+    init_body: Vec<u8>,
+}
+
+/// High-level event produced when a packet is processed by [`SessionEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiveEvent {
+    /// Packet was ignored (incomplete chunk, invalid MAC1, bad auth, replay, etc.).
+    None,
+    /// A handshake or in-band rekey completed and installed fresh session keys.
+    HandshakeComplete { session_index: u32, is_rekey: bool },
+    /// Authenticated, non-replayed L3 payload decrypted from a `DataFrame`.
+    Data(Vec<u8>),
+    /// Valid `Keepalive` frame received for an active or previous session.
+    Keepalive,
+}
+
+/// Output of [`SessionEngine::receive_packet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiveOutcome {
+    /// Outbound UDP datagrams to transmit (e.g., chunked `HS_RESP`).
+    pub outbound: Vec<Vec<u8>>,
+    /// Decoded event for the caller.
+    pub event: ReceiveEvent,
+}
+
+impl ReceiveOutcome {
+    fn silent() -> Self {
+        Self {
+            outbound: Vec::new(),
+            event: ReceiveEvent::None,
+        }
+    }
+}
+
+/// Pure per-peer session state machine supporting hybrid X25519 + ML-KEM-768
+/// handshakes, chunk reassembly, stateless MAC1 DoS protection, 64-bit replay
+/// protection, and zero-drop in-band rekeying.
+pub struct SessionEngine {
+    identity: Identity,
+    peer: PeerConfig,
+    current: Option<SessionSlot>,
+    previous: Option<SessionSlot>,
+    pending: Option<PendingHandshake>,
+    reassembler: ChunkReassembler,
+    next_msg_id: u16,
+    next_index: u32,
+}
+
+impl SessionEngine {
+    pub fn new(identity: Identity, peer: PeerConfig) -> Self {
+        Self {
+            identity,
+            peer,
+            current: None,
+            previous: None,
+            pending: None,
+            reassembler: ChunkReassembler::default(),
+            next_msg_id: 1,
+            next_index: 1,
+        }
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub fn active_session_index(&self) -> Option<u32> {
+        self.current.as_ref().map(|s| s.keys.local_index)
+    }
+
+    pub fn previous_session_index(&self) -> Option<u32> {
+        self.previous.as_ref().map(|s| s.keys.local_index)
+    }
+
+    pub fn evict_stale_chunks(&mut self, now_ms: u64) {
+        self.reassembler.evict_stale(now_ms);
+    }
+
+    /// Initiates a fresh hybrid X25519 + ML-KEM-768 handshake and returns the
+    /// chunked UDP datagrams for `HS_INIT`.
+    pub fn initiate_handshake(
+        &mut self,
+        now_ms: u64,
+        rng: &mut impl CryptoRngCore,
+    ) -> Vec<Vec<u8>> {
+        let local_index = self.alloc_index();
+        let msg_id = self.alloc_msg_id();
+
+        let ephemeral_secret = X25519StaticSecret::random_from_rng(&mut *rng);
+        let ephemeral_pub = X25519PublicKey::from(&ephemeral_secret).to_bytes();
+
+        let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut *rng);
+        let mlkem_ek_encoded = mlkem_ek.as_bytes();
+        let mut mlkem_ek_bytes = [0u8; MLKEM768_EK_LEN];
+        mlkem_ek_bytes.copy_from_slice(mlkem_ek_encoded.as_slice());
+
+        let unsigned = HsInit::encode_unsigned(
+            local_index,
+            &self.identity.node_id(),
+            &self.identity.x25519_public(),
+            &ephemeral_pub,
+            &mlkem_ek_bytes,
+            now_ms,
+        );
+        let sig_input = init_signature_payload(&unsigned, &self.peer.node_id);
+        let signature = self.identity.sign(&sig_input);
+
+        let mut init_msg = Vec::with_capacity(HS_INIT_LEN);
+        init_msg.extend_from_slice(&unsigned);
+        init_msg.extend_from_slice(&signature);
+
+        let mac1 = compute_mac1(&self.peer.node_id, &init_msg);
+        let init_body = init_msg.clone();
+        init_msg.extend_from_slice(&mac1);
+        debug_assert_eq!(init_msg.len(), HS_INIT_LEN);
+
+        self.pending = Some(PendingHandshake {
+            local_index,
+            ephemeral_x25519: ephemeral_secret,
+            mlkem_dk,
+            init_body,
+        });
+
+        chunk_message(msg_id, &init_msg)
+    }
+
+    /// Initiates an in-band rekey over an existing session without tearing down
+    /// the current keys until the new handshake completes.
+    pub fn initiate_rekey(&mut self, now_ms: u64, rng: &mut impl CryptoRngCore) -> Vec<Vec<u8>> {
+        self.initiate_handshake(now_ms, rng)
+    }
+
+    /// Encrypts an L3 plaintext payload into a single `DataFrame` datagram.
+    pub fn encrypt_data(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
+        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
+        slot.keys
+            .encrypt_with_header(DataFrameHeader::encode, plaintext)
+    }
+
+    /// Produces a `Keepalive` packet for the active session.
+    pub fn make_keepalive(&mut self) -> Result<Vec<u8>, CoreError> {
+        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
+        let counter = slot.keys.next_send_counter();
+        let pkt = Keepalive {
+            receiver_index: slot.keys.remote_index,
+            counter,
+        };
+        Ok(pkt.encode().to_vec())
+    }
+
+    /// Processes a single incoming UDP datagram and returns any outbound datagrams
+    /// plus the decoded event.
+    pub fn receive_packet(
+        &mut self,
+        packet: &[u8],
+        now_ms: u64,
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
+        let Some(&first) = packet.first() else {
+            return ReceiveOutcome::silent();
+        };
+        match PacketType::from_byte(first) {
+            Some(PacketType::HandshakeChunk) => self.handle_chunk(packet, now_ms, rng),
+            Some(PacketType::DataFrame) => self.handle_data(packet),
+            Some(PacketType::Keepalive) => self.handle_keepalive(packet),
+            None => ReceiveOutcome::silent(),
+        }
+    }
+
+    fn handle_chunk(
+        &mut self,
+        packet: &[u8],
+        now_ms: u64,
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
+        let Ok(chunk) = HandshakeChunk::decode(packet) else {
+            return ReceiveOutcome::silent();
+        };
+        let Some(raw) = self.reassembler.insert(chunk, now_ms) else {
+            return ReceiveOutcome::silent();
+        };
+        match raw.first().copied() {
+            Some(HS_MSG_INIT) => self.handle_hs_init(&raw, rng),
+            Some(HS_MSG_RESP) => self.handle_hs_resp(&raw),
+            _ => ReceiveOutcome::silent(),
+        }
+    }
+
+    fn handle_hs_init(&mut self, raw: &[u8], rng: &mut impl CryptoRngCore) -> ReceiveOutcome {
+        let Ok(init) = HsInit::decode(raw) else {
+            return ReceiveOutcome::silent();
+        };
+        let (unsigned, init_body, sig, mac1) = HsInit::split_raw(raw);
+
+        // Stateless DoS protection: drop silently if MAC1 does not match our NodeID.
+        if !verify_mac1(&self.identity.node_id(), init_body, mac1) {
+            return ReceiveOutcome::silent();
+        }
+        // Only accept handshakes from the configured peer identity.
+        if init.initiator_node_id != self.peer.node_id
+            || init.initiator_static_x25519 != self.peer.x25519_public
+        {
+            return ReceiveOutcome::silent();
+        }
+        let sig_input = init_signature_payload(unsigned, &self.identity.node_id());
+        if !self.peer.verify(&sig_input, sig) {
+            return ReceiveOutcome::silent();
+        }
+
+        let ek = EncapsulationKey::<MlKem768Params>::from_bytes((&init.mlkem_ek).into());
+        let Ok((mlkem_ct, mlkem_ss)) = ek.encapsulate(&mut *rng) else {
+            return ReceiveOutcome::silent();
+        };
+        let mut mlkem_ct_bytes = [0u8; 1088];
+        mlkem_ct_bytes.copy_from_slice(mlkem_ct.as_slice());
+        let mut mlkem_shared = [0u8; 32];
+        mlkem_shared.copy_from_slice(mlkem_ss.as_slice());
+
+        let resp_index = self.alloc_index();
+        let msg_id = self.alloc_msg_id();
+
+        let resp_eph = EphemeralSecret::random_from_rng(&mut *rng);
+        let resp_eph_pub = X25519PublicKey::from(&resp_eph).to_bytes();
+        let x25519_ephemeral = resp_eph
+            .diffie_hellman(&X25519PublicKey::from(init.ephemeral_x25519))
+            .to_bytes();
+        let x25519_static = self.identity.x25519_dh(&self.peer.x25519_public);
+
+        let resp_unsigned = HsResp::encode_unsigned(
+            resp_index,
+            init.sender_index,
+            &self.identity.node_id(),
+            &resp_eph_pub,
+            &mlkem_ct_bytes,
+        );
+        let resp_sig_input = resp_signature_payload(init_body, &resp_unsigned);
+        let resp_sig = self.identity.sign(&resp_sig_input);
+
+        let mut resp_msg = Vec::with_capacity(HS_RESP_LEN);
+        resp_msg.extend_from_slice(&resp_unsigned);
+        resp_msg.extend_from_slice(&resp_sig);
+        let mac1 = compute_mac1(&self.peer.node_id, &resp_msg);
+        let resp_body = resp_msg.clone();
+        resp_msg.extend_from_slice(&mac1);
+        debug_assert_eq!(resp_msg.len(), HS_RESP_LEN);
+
+        let keys = SessionKeys::derive(
+            false,
+            resp_index,
+            init.sender_index,
+            HybridSecrets {
+                x25519_ephemeral,
+                x25519_static,
+                mlkem_shared,
+            },
+            init_body,
+            &resp_body,
+        );
+
+        let is_rekey = self.install_session(keys);
+        ReceiveOutcome {
+            outbound: chunk_message(msg_id, &resp_msg),
+            event: ReceiveEvent::HandshakeComplete {
+                session_index: resp_index,
+                is_rekey,
+            },
+        }
+    }
+
+    fn handle_hs_resp(&mut self, raw: &[u8]) -> ReceiveOutcome {
+        let Ok(resp) = HsResp::decode(raw) else {
+            return ReceiveOutcome::silent();
+        };
+        let (unsigned, resp_body, sig, mac1) = HsResp::split_raw(raw);
+
+        // Stateless DoS protection: drop silently if MAC1 does not match our NodeID.
+        if !verify_mac1(&self.identity.node_id(), resp_body, mac1) {
+            return ReceiveOutcome::silent();
+        }
+        if resp.responder_node_id != self.peer.node_id {
+            return ReceiveOutcome::silent();
+        }
+        let Some(ref pending) = self.pending else {
+            return ReceiveOutcome::silent();
+        };
+        if resp.receiver_index != pending.local_index {
+            return ReceiveOutcome::silent();
+        }
+        let sig_input = resp_signature_payload(&pending.init_body, unsigned);
+        if !self.peer.verify(&sig_input, sig) {
+            return ReceiveOutcome::silent();
+        }
+
+        let pending = self.pending.take().unwrap();
+        let ct = ml_kem::Ciphertext::<MlKem768>::from(resp.mlkem_ct);
+        let Ok(mlkem_ss) = pending.mlkem_dk.decapsulate(&ct) else {
+            return ReceiveOutcome::silent();
+        };
+        let mut mlkem_shared = [0u8; 32];
+        mlkem_shared.copy_from_slice(mlkem_ss.as_slice());
+
+        let x25519_ephemeral = pending
+            .ephemeral_x25519
+            .diffie_hellman(&X25519PublicKey::from(resp.ephemeral_x25519))
+            .to_bytes();
+        let x25519_static = self.identity.x25519_dh(&self.peer.x25519_public);
+
+        let local_index = pending.local_index;
+        let keys = SessionKeys::derive(
+            true,
+            local_index,
+            resp.sender_index,
+            HybridSecrets {
+                x25519_ephemeral,
+                x25519_static,
+                mlkem_shared,
+            },
+            &pending.init_body,
+            resp_body,
+        );
+
+        let is_rekey = self.install_session(keys);
+        ReceiveOutcome {
+            outbound: Vec::new(),
+            event: ReceiveEvent::HandshakeComplete {
+                session_index: local_index,
+                is_rekey,
+            },
+        }
+    }
+
+    fn handle_data(&mut self, packet: &[u8]) -> ReceiveOutcome {
+        let Ok((hdr, aad, ct)) = DataFrameHeader::decode(packet) else {
+            return ReceiveOutcome::silent();
+        };
+        let slot = if self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.keys.local_index == hdr.receiver_index)
+        {
+            self.current.as_mut().unwrap()
+        } else if self
+            .previous
+            .as_ref()
+            .is_some_and(|s| s.keys.local_index == hdr.receiver_index)
+        {
+            self.previous.as_mut().unwrap()
+        } else {
+            return ReceiveOutcome::silent();
+        };
+
+        if !slot.replay.check(hdr.counter) {
+            return ReceiveOutcome::silent();
+        }
+        let Some(plaintext) = slot.keys.decrypt(hdr.counter, aad, ct) else {
+            return ReceiveOutcome::silent();
+        };
+        slot.replay.accept(hdr.counter);
+        ReceiveOutcome {
+            outbound: Vec::new(),
+            event: ReceiveEvent::Data(plaintext),
+        }
+    }
+
+    fn handle_keepalive(&mut self, packet: &[u8]) -> ReceiveOutcome {
+        let Ok(ka) = Keepalive::decode(packet) else {
+            return ReceiveOutcome::silent();
+        };
+        let known = self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.keys.local_index == ka.receiver_index)
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|s| s.keys.local_index == ka.receiver_index);
+        if known {
+            ReceiveOutcome {
+                outbound: Vec::new(),
+                event: ReceiveEvent::Keepalive,
+            }
+        } else {
+            ReceiveOutcome::silent()
+        }
+    }
+
+    fn install_session(&mut self, keys: SessionKeys) -> bool {
+        let prev = self.current.take();
+        let is_rekey = prev.is_some();
+        self.previous = prev;
+        self.current = Some(SessionSlot::new(keys));
+        is_rekey
+    }
+
+    fn alloc_index(&mut self) -> u32 {
+        let idx = self.next_index;
+        self.next_index = self.next_index.wrapping_add(1).max(1);
+        idx
+    }
+
+    fn alloc_msg_id(&mut self) -> u16 {
+        let id = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.wrapping_add(1).max(1);
+        id
+    }
+}

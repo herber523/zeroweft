@@ -1,0 +1,40 @@
+//! Pure, zero-I/O cryptographic state machine for zeroweft.
+
+pub mod crypto;
+pub mod reassembler;
+pub mod replay;
+pub mod session;
+pub mod wire;
+
+pub use crypto::{Identity, NodeId, PeerConfig, SessionKeys};
+pub use reassembler::ChunkReassembler;
+pub use replay::ReplayWindow;
+pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};
+pub use wire::{
+    chunk_message, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive, PacketType,
+    CHUNK_HEADER_LEN, DATA_HEADER_LEN, DATA_TAG_LEN, HS_INIT_LEN, HS_RESP_LEN, KEEPALIVE_LEN,
+    MAC1_LEN, MAX_CHUNK_PAYLOAD, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+};
+
+/// Errors returned by explicit outbound operations in `zeroweft-core`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    /// Attempted to send data or keepalive before a session was established.
+    NotEstablished,
+    /// AEAD encryption failed.
+    EncryptFailed,
+    /// Wire buffer is malformed or truncated.
+    InvalidWire(&'static str),
+}
+
+impl core::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CoreError::NotEstablished => write!(f, "session is not established"),
+            CoreError::EncryptFailed => write!(f, "AEAD encryption failed"),
+            CoreError::InvalidWire(msg) => write!(f, "invalid wire format: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
