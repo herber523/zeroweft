@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # Transitive via k256 0.13.4 (used only for ephemeral NIP-01 Nostr event signing,
+    # never for long-term tunnel keys); no patched 0.5.x release available yet.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.4 is the latest 4.x release (no upstream 4.x patch yet).
+    "RUSTSEC-2026-0620",
+]

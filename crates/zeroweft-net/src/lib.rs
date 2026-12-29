@@ -11,9 +11,11 @@ pub mod tunnel;
 
 pub use cache::EndpointCache;
 pub use discovery::{
-    blinded_d_tag, ensure_crypto_provider, open_announcement, seal_announcement, DhtDiscovery,
-    Discovery, MockDiscovery, MultiDiscovery, NoDiscovery, NostrDiscovery, PeerAnnouncement,
-    ANNOUNCEMENT_VERSION, MAX_ANNOUNCEMENT_ADDRS, MAX_ANNOUNCEMENT_BYTES,
+    blinded_d_tag, blinded_d_tag_with_epoch, derive_epoch_secret, ensure_crypto_provider,
+    open_announcement, open_announcement_with_epoch, seal_announcement,
+    seal_announcement_with_epoch, DhtDiscovery, Discovery, MockDiscovery, MultiDiscovery,
+    NoDiscovery, NostrDiscovery, PeerAnnouncement, ANNOUNCEMENT_VERSION, DEFAULT_NETWORK_EPOCH,
+    MAX_ANNOUNCEMENT_ADDRS, MAX_ANNOUNCEMENT_BYTES,
 };
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{RelayClient, RelayServer};

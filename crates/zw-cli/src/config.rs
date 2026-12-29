@@ -8,7 +8,7 @@ use serde::Deserialize;
 use zeroweft_core::{
     derive_node_ipv4, derive_x25519_public_from_ed25519, Identity, NodeId, SignedBlocklist,
 };
-use zeroweft_net::PeerSpec;
+use zeroweft_net::{PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
 
 #[derive(Debug, Deserialize)]
@@ -27,9 +27,15 @@ pub struct DiscoveryConfig {
     #[serde(default)]
     pub nostr_relays: Vec<String>,
     pub network_secret: Option<String>,
+    #[serde(default = "default_network_epoch")]
+    pub network_epoch: u32,
     pub relay_url: Option<String>,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
+}
+
+fn default_network_epoch() -> u32 {
+    DEFAULT_NETWORK_EPOCH
 }
 
 #[derive(Debug, Deserialize)]

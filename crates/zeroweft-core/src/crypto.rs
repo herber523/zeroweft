@@ -190,6 +190,80 @@ pub fn verify_mac1(recipient_node_id: &NodeId, body: &[u8], mac1: &[u8; MAC1_LEN
     constant_time_eq(&expected, mac1)
 }
 
+/// Computes a 16-byte MAC2 tag keyed by a stateless DoS-protection cookie.
+pub fn compute_mac2(cookie: &[u8; 16], body: &[u8]) -> [u8; MAC1_LEN] {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(cookie);
+    let mac = blake3::Hasher::new_keyed(&key).update(body).finalize();
+    let mut out = [0u8; MAC1_LEN];
+    out.copy_from_slice(&mac.as_bytes()[..MAC1_LEN]);
+    out
+}
+
+/// Constant-time verification of a 16-byte MAC2 tag.
+pub fn verify_mac2(cookie: &[u8; 16], body: &[u8], mac2: &[u8; MAC1_LEN]) -> bool {
+    let expected = compute_mac2(cookie, body);
+    constant_time_eq(&expected, mac2)
+}
+
+const COOKIE_ROTATION_MS: u64 = 120_000;
+
+/// Rotating-secret stateless cookie generator/verifier for DoS protection under load.
+pub struct CookieGuard {
+    secret: [u8; 32],
+    last_rotated_ms: u64,
+}
+
+impl CookieGuard {
+    pub fn new(rng: &mut impl CryptoRngCore, now_ms: u64) -> Self {
+        let mut secret = [0u8; 32];
+        rng.fill_bytes(&mut secret);
+        Self {
+            secret,
+            last_rotated_ms: now_ms,
+        }
+    }
+
+    pub fn maybe_rotate(&mut self, rng: &mut impl CryptoRngCore, now_ms: u64) {
+        if now_ms.saturating_sub(self.last_rotated_ms) >= COOKIE_ROTATION_MS {
+            rng.fill_bytes(&mut self.secret);
+            self.last_rotated_ms = now_ms;
+        }
+    }
+
+    /// Issues a 16-byte stateless cookie bound to `(src_ip, receiver_index)`.
+    pub fn issue_cookie(&self, src_ip: &[u8], receiver_index: u32) -> [u8; 16] {
+        let mut h = blake3::Hasher::new_keyed(&self.secret);
+        h.update(src_ip);
+        h.update(&receiver_index.to_be_bytes());
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        out
+    }
+
+    /// Constant-time check that `cookie` matches the current rotating secret.
+    pub fn verify_cookie(&self, src_ip: &[u8], receiver_index: u32, cookie: &[u8; 16]) -> bool {
+        let expected = self.issue_cookie(src_ip, receiver_index);
+        constant_time_eq(&expected, cookie)
+    }
+
+    /// Builds a compact 37-byte `CookieReply` packet for the given sender.
+    pub fn build_reply(
+        &self,
+        src_ip: &[u8],
+        receiver_index: u32,
+        mac1: &[u8; MAC1_LEN],
+    ) -> crate::wire::CookieReply {
+        let cookie = self.issue_cookie(src_ip, receiver_index);
+        let mac2 = compute_mac2(&cookie, mac1);
+        crate::wire::CookieReply {
+            receiver_index,
+            cookie,
+            mac2,
+        }
+    }
+}
+
 /// Builds the domain-separated message signed by the initiator in `HS_INIT`.
 pub(crate) fn init_signature_payload(init_unsigned: &[u8], responder_node_id: &NodeId) -> [u8; 32] {
     let mut h = blake3::Hasher::new();

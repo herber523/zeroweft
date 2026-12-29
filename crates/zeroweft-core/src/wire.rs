@@ -91,6 +91,12 @@ pub const DATA_TAG_LEN: usize = 16;
 /// Total wire length of a `Keepalive` packet.
 pub const KEEPALIVE_LEN: usize = 13;
 
+/// Length of a stateless DoS-protection cookie in bytes.
+pub const COOKIE_LEN: usize = 16;
+
+/// Total wire length of a `CookieReply` packet: `type (1) + receiver_index (4) + cookie (16) + mac2 (16)`.
+pub const COOKIE_REPLY_LEN: usize = 1 + 4 + COOKIE_LEN + MAC1_LEN;
+
 /// FIPS 203 ML-KEM-768 encapsulation key length in bytes.
 pub const MLKEM768_EK_LEN: usize = 1184;
 
@@ -116,6 +122,7 @@ pub enum PacketType {
     HandshakeChunk = 0x01,
     DataFrame = 0x02,
     Keepalive = 0x03,
+    CookieReply = 0x04,
 }
 
 impl PacketType {
@@ -124,6 +131,7 @@ impl PacketType {
             0x01 => Some(Self::HandshakeChunk),
             0x02 => Some(Self::DataFrame),
             0x03 => Some(Self::Keepalive),
+            0x04 => Some(Self::CookieReply),
             _ => None,
         }
     }
@@ -400,6 +408,44 @@ impl Keepalive {
         Ok(Self {
             receiver_index,
             counter,
+        })
+    }
+}
+
+/// Stateless WireGuard-style cookie challenge sent under load (`0x04`, 37 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookieReply {
+    pub receiver_index: u32,
+    pub cookie: [u8; COOKIE_LEN],
+    pub mac2: [u8; MAC1_LEN],
+}
+
+impl CookieReply {
+    pub fn encode(&self) -> [u8; COOKIE_REPLY_LEN] {
+        let mut buf = [0u8; COOKIE_REPLY_LEN];
+        buf[0] = PacketType::CookieReply as u8;
+        buf[1..5].copy_from_slice(&self.receiver_index.to_be_bytes());
+        buf[5..21].copy_from_slice(&self.cookie);
+        buf[21..37].copy_from_slice(&self.mac2);
+        buf
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, CoreError> {
+        if packet.len() != COOKIE_REPLY_LEN {
+            return Err(CoreError::InvalidWire("cookie reply length mismatch"));
+        }
+        if packet[0] != PacketType::CookieReply as u8 {
+            return Err(CoreError::InvalidWire(
+                "unexpected packet type for cookie reply",
+            ));
+        }
+        let receiver_index = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+        let cookie: [u8; COOKIE_LEN] = packet[5..21].try_into().unwrap();
+        let mac2: [u8; MAC1_LEN] = packet[21..37].try_into().unwrap();
+        Ok(Self {
+            receiver_index,
+            cookie,
+            mac2,
         })
     }
 }

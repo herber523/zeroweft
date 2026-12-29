@@ -12,8 +12,8 @@ use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 use zeroweft_core::Identity;
 use zeroweft_net::{
-    blinded_d_tag, open_announcement, seal_announcement, Discovery, NostrDiscovery,
-    PeerAnnouncement, MAX_ANNOUNCEMENT_BYTES,
+    blinded_d_tag_with_epoch, open_announcement, seal_announcement, Discovery, NostrDiscovery,
+    PeerAnnouncement, DEFAULT_NETWORK_EPOCH, MAX_ANNOUNCEMENT_BYTES,
 };
 
 #[test]
@@ -122,7 +122,7 @@ async fn nostr_discovery_blinds_d_tag_and_signs_nip01_bip340() {
         !ev_str.contains("zeroweft-endpoint"),
         "event JSON leaked plaintext d tag: {ev_str}"
     );
-    let expected_d = blinded_d_tag(&secret, &id.node_id());
+    let expected_d = blinded_d_tag_with_epoch(&secret, DEFAULT_NETWORK_EPOCH, &id.node_id());
     assert_eq!(expected_d.len(), 32);
     assert_eq!(ev["tags"][0][1].as_str(), Some(expected_d.as_str()));
 

@@ -23,6 +23,9 @@ pub const MAX_ANNOUNCEMENT_ADDRS: usize = 8;
 /// Maximum encoded size in bytes (BEP 44 mutable item payload cap).
 pub const MAX_ANNOUNCEMENT_BYTES: usize = 1000;
 
+/// Default epoch for `network_secret` rotation.
+pub const DEFAULT_NETWORK_EPOCH: u32 = 1;
+
 const ANNOUNCE_DOMAIN: &[u8] = b"zeroweft-v1-announce";
 const DHT_SALT: &[u8] = b"zeroweft-v1";
 const ADDR_FAMILY_V4: u8 = 4;
@@ -30,6 +33,46 @@ const ADDR_FAMILY_V6: u8 = 6;
 const ENVELOPE_MAGIC: [u8; 2] = [0x5A, 0x57];
 const ENVELOPE_NONCE_LEN: usize = 12;
 const ENVELOPE_KEY_CONTEXT: &str = "zeroweft-announce-aead-v1";
+const EPOCH_KEY_CONTEXT: &str = "zeroweft-network-epoch-v1";
+
+/// Derives an epoch-scoped secret from `(network_secret, network_epoch)`.
+pub fn derive_epoch_secret(network_secret: &[u8; 32], network_epoch: u32) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(EPOCH_KEY_CONTEXT);
+    h.update(network_secret);
+    h.update(&network_epoch.to_be_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// Encrypts a signed [`PeerAnnouncement`] with `ChaCha20Poly1305` under a key
+/// derived from `(network_secret, network_epoch)`.
+pub fn seal_announcement_with_epoch(
+    ann: &PeerAnnouncement,
+    network_secret: &[u8; 32],
+    network_epoch: u32,
+) -> io::Result<Vec<u8>> {
+    let epoch_secret = derive_epoch_secret(network_secret, network_epoch);
+    seal_announcement(ann, &epoch_secret)
+}
+
+/// Decrypts an encrypted [`PeerAnnouncement`] envelope scoped to `network_epoch`.
+pub fn open_announcement_with_epoch(
+    raw: &[u8],
+    network_secret: &[u8; 32],
+    network_epoch: u32,
+) -> io::Result<PeerAnnouncement> {
+    let epoch_secret = derive_epoch_secret(network_secret, network_epoch);
+    open_announcement(raw, &epoch_secret)
+}
+
+/// Computes the 32-hex blinded Nostr `d` tag scoped to `(network_secret, network_epoch)`.
+pub fn blinded_d_tag_with_epoch(
+    network_secret: &[u8; 32],
+    network_epoch: u32,
+    node_id: &NodeId,
+) -> String {
+    let epoch_secret = derive_epoch_secret(network_secret, network_epoch);
+    blinded_d_tag(&epoch_secret, node_id)
+}
 
 /// Encrypts a signed [`PeerAnnouncement`] with `ChaCha20Poly1305` under a key
 /// derived from `network_secret`: `[0x5A, 0x57][nonce: 12 B][ciphertext + 16 B tag]`.
@@ -104,9 +147,10 @@ pub fn blinded_d_tag(network_secret: &[u8; 32], node_id: &NodeId) -> String {
 fn encode_for_network(
     ann: &PeerAnnouncement,
     network_secret: Option<&[u8; 32]>,
+    network_epoch: u32,
 ) -> io::Result<Vec<u8>> {
     match network_secret {
-        Some(secret) => seal_announcement(ann, secret),
+        Some(secret) => seal_announcement_with_epoch(ann, secret, network_epoch),
         None => Ok(ann.encode()),
     }
 }
@@ -115,9 +159,10 @@ fn decode_for_network(
     raw: &[u8],
     node_id: &NodeId,
     network_secret: Option<&[u8; 32]>,
+    network_epoch: u32,
 ) -> Option<PeerAnnouncement> {
     let ann = match network_secret {
-        Some(secret) => open_announcement(raw, secret).ok()?,
+        Some(secret) => open_announcement_with_epoch(raw, secret, network_epoch).ok()?,
         None => PeerAnnouncement::decode(raw).ok()?,
     };
     ann.verify(node_id).then_some(ann)
@@ -372,6 +417,7 @@ pub struct DhtDiscovery {
     dht: Arc<Dht>,
     timeout: Duration,
     network_secret: Option<[u8; 32]>,
+    network_epoch: u32,
 }
 
 impl DhtDiscovery {
@@ -382,6 +428,7 @@ impl DhtDiscovery {
             dht: Arc::new(dht),
             timeout: Duration::from_secs(5),
             network_secret: None,
+            network_epoch: DEFAULT_NETWORK_EPOCH,
         })
     }
 
@@ -394,6 +441,11 @@ impl DhtDiscovery {
         self.network_secret = Some(secret);
         self
     }
+
+    pub fn with_network_epoch(mut self, epoch: u32) -> Self {
+        self.network_epoch = epoch;
+        self
+    }
 }
 
 impl Discovery for DhtDiscovery {
@@ -402,7 +454,11 @@ impl Discovery for DhtDiscovery {
         identity: &Identity,
         announcement: &PeerAnnouncement,
     ) -> io::Result<()> {
-        let encoded = encode_for_network(announcement, self.network_secret.as_ref())?;
+        let encoded = encode_for_network(
+            announcement,
+            self.network_secret.as_ref(),
+            self.network_epoch,
+        )?;
         if encoded.len() > MAX_ANNOUNCEMENT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -428,11 +484,17 @@ impl Discovery for DhtDiscovery {
         let target_key = *node_id;
         let dht = self.dht.clone();
         let network_secret = self.network_secret;
+        let network_epoch = self.network_epoch;
 
         let job = tokio::task::spawn_blocking(move || {
             dht.get_mutable(&target_key, Some(DHT_SALT), None)
                 .filter_map(|item| {
-                    decode_for_network(item.value(), &target_key, network_secret.as_ref())
+                    decode_for_network(
+                        item.value(),
+                        &target_key,
+                        network_secret.as_ref(),
+                        network_epoch,
+                    )
                 })
                 .max_by_key(|ann| ann.timestamp)
         });
@@ -465,6 +527,7 @@ pub struct NostrDiscovery {
     relays: Vec<String>,
     timeout: Duration,
     network_secret: Option<[u8; 32]>,
+    network_epoch: u32,
 }
 
 /// Ensures a process-level `rustls` CryptoProvider (`ring`) is installed before WSS connections.
@@ -480,6 +543,7 @@ impl NostrDiscovery {
             relays,
             timeout: Duration::from_secs(5),
             network_secret: None,
+            network_epoch: DEFAULT_NETWORK_EPOCH,
         }
     }
 
@@ -492,19 +556,25 @@ impl NostrDiscovery {
         self.network_secret = Some(secret);
         self
     }
+
+    pub fn with_network_epoch(mut self, epoch: u32) -> Self {
+        self.network_epoch = epoch;
+        self
+    }
 }
 
 fn build_nostr_event(
     identity: &Identity,
     announcement: &PeerAnnouncement,
     network_secret: Option<&[u8; 32]>,
+    network_epoch: u32,
 ) -> io::Result<Value> {
-    let encoded = encode_for_network(announcement, network_secret)?;
+    let encoded = encode_for_network(announcement, network_secret, network_epoch)?;
     let content = BASE64.encode(encoded);
     let node_id = identity.node_id();
     let (d_tag, t_tag) = match network_secret {
         Some(secret) => {
-            let blinded = blinded_d_tag(secret, &node_id);
+            let blinded = blinded_d_tag_with_epoch(secret, network_epoch, &node_id);
             (blinded.clone(), blinded)
         }
         None => (NOSTR_D_TAG.to_string(), hex::encode(node_id)),
@@ -574,13 +644,14 @@ async fn lookup_one_relay(
     relay_url: String,
     target_node_id: NodeId,
     network_secret: Option<[u8; 32]>,
+    network_epoch: u32,
     timeout: Duration,
 ) -> Option<PeerAnnouncement> {
     let fut = async move {
         let (mut ws, _) = connect_async(&relay_url).await.ok()?;
         let sub_id = format!("zw-{}", hex::encode(&target_node_id[..4]));
         let d_tag = match network_secret {
-            Some(ref secret) => blinded_d_tag(secret, &target_node_id),
+            Some(ref secret) => blinded_d_tag_with_epoch(secret, network_epoch, &target_node_id),
             None => NOSTR_D_TAG.to_string(),
         };
         let req = json!([
@@ -617,9 +688,12 @@ async fn lookup_one_relay(
                     let Ok(raw) = BASE64.decode(content_b64) else {
                         continue;
                     };
-                    if let Some(ann) =
-                        decode_for_network(&raw, &target_node_id, network_secret.as_ref())
-                    {
+                    if let Some(ann) = decode_for_network(
+                        &raw,
+                        &target_node_id,
+                        network_secret.as_ref(),
+                        network_epoch,
+                    ) {
                         if best.as_ref().is_none_or(|b| ann.timestamp > b.timestamp) {
                             best = Some(ann);
                         }
@@ -646,7 +720,12 @@ impl Discovery for NostrDiscovery {
         if self.relays.is_empty() {
             return Ok(());
         }
-        let event = build_nostr_event(identity, announcement, self.network_secret.as_ref())?;
+        let event = build_nostr_event(
+            identity,
+            announcement,
+            self.network_secret.as_ref(),
+            self.network_epoch,
+        )?;
         let msg = json!(["EVENT", event]).to_string();
         let futs = self
             .relays
@@ -662,11 +741,10 @@ impl Discovery for NostrDiscovery {
             return Ok(None);
         }
         let network_secret = self.network_secret;
-        let futs = self
-            .relays
-            .iter()
-            .cloned()
-            .map(|url| lookup_one_relay(url, *node_id, network_secret, self.timeout));
+        let network_epoch = self.network_epoch;
+        let futs = self.relays.iter().cloned().map(|url| {
+            lookup_one_relay(url, *node_id, network_secret, network_epoch, self.timeout)
+        });
         let results = join_all(futs).await;
         let newest = results
             .into_iter()

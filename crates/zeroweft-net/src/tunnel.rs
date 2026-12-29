@@ -12,8 +12,9 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType,
-    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP,
+    verify_mac1, BlocklistError, BlocklistState, ChunkReassembler, CookieGuard, HandshakeChunk,
+    HsInit, Identity, NodeId, PacketType, ReceiveEvent, SignedBlocklist, HS_INIT_LEN, HS_MSG_INIT,
+    HS_MSG_RESP,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -76,6 +77,7 @@ pub fn lookup_backoff_for_failures(failures: u32, base_interval: Duration) -> Du
 }
 
 const MAX_REASSEMBLERS: usize = 256;
+const COOKIE_LOAD_THRESHOLD: usize = 8;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
 
@@ -195,6 +197,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     max_announcement_age: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
+    cookie_guard: CookieGuard,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     endpoint_cache: EndpointCache,
@@ -262,6 +265,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             max_announcement_age: config.max_announcement_age,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
+            cookie_guard: CookieGuard::new(&mut OsRng, 0),
             relay: None,
             relay_url: config.relay_url,
             endpoint_cache: cache,
@@ -364,9 +368,16 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     self.handle_tun_packet(&tun_buf[..n]).await;
                 }
                 res = self.socket.recv_from(&mut udp_buf) => {
-                    let (n, src) = res?;
-                    let src = normalize_addr(src);
-                    self.handle_udp_packet(&udp_buf[..n], src).await;
+                    match res {
+                        Ok((n, src)) => {
+                            let src = normalize_addr(src);
+                            self.handle_udp_packet(&udp_buf[..n], src).await;
+                        }
+                        // On Windows, ICMP Port Unreachable after probing a dead UDP port surfaces
+                        // as WSAECONNRESET (10054) on the next recv_from(). Ignore and continue.
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
                 maybe_relay = recv_relay(&mut self.relay) => {
                     if let Some((src_node_id, pkt)) = maybe_relay {
@@ -457,7 +468,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
                 self.handle_indexed_packet(packet, src, now, now_ms).await;
             }
-            None => {}
+            Some(PacketType::CookieReply) | None => {}
         }
     }
 
@@ -488,6 +499,26 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
         if self.is_revoked(&node_id) {
+            return;
+        }
+
+        // Under load, send a lightweight 37-byte stateless CookieReply before running
+        // expensive Ed25519 verification or ML-KEM-768 encapsulation.
+        if raw.first().copied() == Some(HS_MSG_INIT)
+            && raw.len() == HS_INIT_LEN
+            && self.reassemblers.len() >= COOKIE_LOAD_THRESHOLD
+        {
+            self.cookie_guard.maybe_rotate(&mut OsRng, now_ms);
+            let (_, init_body, _, mac1) = HsInit::split_raw(&raw);
+            if verify_mac1(&self.identity.node_id(), init_body, mac1) {
+                let sender_index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                let ip_bytes = match src.ip() {
+                    IpAddr::V4(v4) => v4.octets().to_vec(),
+                    IpAddr::V6(v6) => v6.octets().to_vec(),
+                };
+                let reply = self.cookie_guard.build_reply(&ip_bytes, sender_index, mac1);
+                let _ = send_udp(&self.socket, &reply.encode(), src).await;
+            }
             return;
         }
 
@@ -660,7 +691,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 .as_secs();
             let needs_lookup = self.peers.get(&node_id).is_some_and(|p| {
                 let wait = lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval);
-                !p.engine.is_established()
+                let needs_direct =
+                    !p.engine.is_established() || (p.endpoint.is_none() && has_relay);
+                needs_direct
                     && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
                     && p.last_discovery_lookup
                         .is_none_or(|t| now.duration_since(t) >= wait)
@@ -753,6 +786,20 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     }
                 }
             } else if has_relay {
+                // ICE-style direct UDP upgrade: keep probing candidate UDP endpoints with
+                // authenticated Keepalives so an incoming reply promotes the peer off the relay.
+                if !peer.candidate_endpoints.is_empty()
+                    && peer
+                        .last_handshake_attempt
+                        .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
+                {
+                    peer.last_handshake_attempt = Some(now);
+                    if let Ok(ka) = peer.engine.make_keepalive() {
+                        for &addr in &peer.candidate_endpoints {
+                            outbound.push((addr, ka.clone()));
+                        }
+                    }
+                }
                 if !peer.engine.has_pending_handshake()
                     && peer
                         .established_at
@@ -835,7 +882,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.receive_packet(packet, now_ms, &mut OsRng)
             }
-            None => return,
+            Some(PacketType::CookieReply) | None => return,
         };
 
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);

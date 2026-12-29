@@ -9,16 +9,18 @@ pub mod wire;
 
 pub use blocklist::{BlocklistError, BlocklistState, SignedBlocklist, MAX_REVOKED_NODES};
 pub use crypto::{
-    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
-    derive_x25519_secret_from_ed25519, verify_bytes, Identity, NodeId, PeerConfig, SessionKeys,
+    compute_mac2, derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
+    derive_x25519_secret_from_ed25519, verify_bytes, verify_mac1, verify_mac2, CookieGuard,
+    Identity, NodeId, PeerConfig, SessionKeys,
 };
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};
 pub use wire::{
-    chunk_message, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive, PacketType,
-    CHUNK_HEADER_LEN, DATA_HEADER_LEN, DATA_TAG_LEN, HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP,
-    HS_RESP_LEN, KEEPALIVE_LEN, MAC1_LEN, MAX_CHUNK_PAYLOAD, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    chunk_message, CookieReply, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive,
+    PacketType, CHUNK_HEADER_LEN, COOKIE_LEN, COOKIE_REPLY_LEN, DATA_HEADER_LEN, DATA_TAG_LEN,
+    HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, KEEPALIVE_LEN, MAC1_LEN, MAX_CHUNK_PAYLOAD,
+    MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 
 /// Errors returned by explicit outbound operations in `zeroweft-core`.

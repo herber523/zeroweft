@@ -239,7 +239,7 @@ impl SessionEngine {
             Some(PacketType::HandshakeChunk) => self.handle_chunk(packet, now_ms, rng),
             Some(PacketType::DataFrame) => self.handle_data(packet),
             Some(PacketType::Keepalive) => self.handle_keepalive(packet),
-            None => ReceiveOutcome::silent(),
+            Some(PacketType::CookieReply) | None => ReceiveOutcome::silent(),
         }
     }
 
