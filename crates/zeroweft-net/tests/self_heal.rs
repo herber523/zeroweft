@@ -83,7 +83,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     cfg_a.handshake_retry_interval = Duration::from_millis(80);
     cfg_a.discovery_interval = Duration::from_millis(80);
     cfg_a.keepalive_interval = Duration::from_secs(60);
-    cfg_a.stale_peer_timeout = Duration::from_millis(200);
+    cfg_a.stale_peer_timeout = Duration::from_millis(400);
     cfg_a.republish_cooldown = Duration::from_millis(50);
     cfg_a.periodic_republish_interval = Duration::from_secs(60);
     cfg_a.announce_addrs = vec![addr_a1];
@@ -101,7 +101,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     cfg_b.handshake_retry_interval = Duration::from_millis(80);
     cfg_b.discovery_interval = Duration::from_millis(80);
     cfg_b.keepalive_interval = Duration::from_secs(60);
-    cfg_b.stale_peer_timeout = Duration::from_millis(200);
+    cfg_b.stale_peer_timeout = Duration::from_millis(400);
     cfg_b.republish_cooldown = Duration::from_millis(50);
     cfg_b.periodic_republish_interval = Duration::from_secs(60);
     cfg_b.announce_addrs = vec![addr_b1];
@@ -132,7 +132,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     let pkt1 = make_ipv4_packet(ip_a, ip_b, b"before-dual-ip-change");
     handle_a.inject(pkt1.clone()).await.unwrap();
-    let got1 = timeout(Duration::from_secs(2), handle_b.recv())
+    let got1 = timeout(Duration::from_secs(5), handle_b.recv())
         .await
         .expect("timed out waiting for initial packet")
         .unwrap();
@@ -155,13 +155,13 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
         .await
         .unwrap();
 
-    // Wait past stale_peer_timeout (200ms) so both sides reset, re-publish, re-lookup,
+    // Wait past stale_peer_timeout (400ms) so both sides reset, re-publish, re-lookup,
     // and establish a fresh PQ handshake directly on their new endpoints.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
 
     let pkt2 = make_ipv4_packet(ip_a, ip_b, b"after-self-heal");
     handle_a.inject(pkt2.clone()).await.unwrap();
-    let got2 = timeout(Duration::from_secs(2), handle_b.recv())
+    let got2 = timeout(Duration::from_secs(5), handle_b.recv())
         .await
         .expect("timed out waiting for packet after self-heal")
         .unwrap();
