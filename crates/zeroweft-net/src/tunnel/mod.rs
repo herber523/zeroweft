@@ -249,6 +249,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) maint_tx: mpsc::Sender<MaintEvent>,
     maint_rx: mpsc::Receiver<MaintEvent>,
     pub(super) publish_in_flight: bool,
+    pub(super) publish_dirty: bool,
     pub(super) lookup_in_flight: HashSet<NodeId>,
     pub(super) upnp_in_flight: bool,
     pub(super) pending_stun: HashMap<[u8; 12], Instant>,
@@ -427,6 +428,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             maint_tx,
             maint_rx,
             publish_in_flight: false,
+            publish_dirty: false,
             lookup_in_flight: HashSet::new(),
             upnp_in_flight: false,
             pending_stun: HashMap::new(),
@@ -1376,5 +1378,54 @@ mod tests {
             Some("34.80.1.2:51877".parse().unwrap())
         );
         assert!(!tunnel.pending_stun.contains_key(&tx_id));
+    }
+
+    #[tokio::test]
+    async fn publish_dirty_coalesces_and_republishes_after_in_flight() {
+        use crate::discovery::{Discovery, MockDiscovery};
+
+        let discovery = MockDiscovery::new();
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut cfg = TunnelConfig::new(local.clone(), vec![]);
+        cfg.announce_addrs = vec!["192.0.2.1:51877".parse().unwrap()];
+        let mut tunnel = Tunnel::with_discovery(tun, sock, cfg, discovery.clone());
+
+        // Simulate an in-flight publish containing only the initial LAN IP.
+        tunnel.publish_in_flight = true;
+        // STUN response arrives while publish is in flight -> must set publish_dirty.
+        let reflexive: SocketAddr = "203.0.113.10:51877".parse().unwrap();
+        tunnel.reflexive_addr = Some(reflexive);
+        tunnel.spawn_publish(Instant::now());
+        assert!(tunnel.publish_in_flight);
+        assert!(tunnel.publish_dirty);
+
+        // First publish finishes -> must immediately clear dirty and spawn follow-up publish.
+        tunnel
+            .handle_maint_event(MaintEvent::Published {
+                ok: true,
+                count: 1,
+                addrs: vec!["192.0.2.1:51877".parse().unwrap()],
+            })
+            .await;
+        assert!(!tunnel.publish_dirty);
+        assert!(tunnel.publish_in_flight);
+
+        // Receive follow-up MaintEvent::Published and verify reflexive IP was published.
+        let ev = tokio::time::timeout(Duration::from_secs(2), tunnel.maint_rx.recv())
+            .await
+            .expect("follow-up publish event timed out")
+            .expect("maint_rx closed");
+        tunnel.handle_maint_event(ev).await;
+        assert!(!tunnel.publish_in_flight);
+        assert!(!tunnel.publish_dirty);
+
+        let ann = discovery
+            .lookup(&local.node_id())
+            .await
+            .unwrap()
+            .expect("announcement must be published");
+        assert!(ann.addrs.contains(&reflexive));
     }
 }

@@ -100,6 +100,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
 
     pub(super) fn spawn_publish(&mut self, now: Instant) {
         if self.publish_in_flight {
+            self.publish_dirty = true;
             return;
         }
         let host_candidates = if self.announce_addrs.is_empty() {
@@ -165,13 +166,21 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 if ok {
                     println!("discovery: published {count} candidate(s): {addrs:?}");
                 }
+                if self.publish_dirty {
+                    self.publish_dirty = false;
+                    self.spawn_publish(Instant::now());
+                }
             }
             MaintEvent::UpnpMapped { lease } => {
                 self.upnp_in_flight = false;
                 if let Some(lease) = lease {
                     println!("upnp: mapped external endpoint {}", lease.external_addr);
+                    let changed = self.upnp_addr != Some(lease.external_addr);
                     self.upnp_addr = Some(lease.external_addr);
                     self.upnp_lease = Some(lease);
+                    if changed {
+                        self.spawn_publish(Instant::now());
+                    }
                 }
             }
             MaintEvent::LookupResult { node_id, result } => {
