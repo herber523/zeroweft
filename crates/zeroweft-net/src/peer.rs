@@ -57,6 +57,10 @@ pub struct PeerEntry {
     pub last_rtt_probe_tx: Option<Instant>,
     pub rtt_ms: Option<f32>,
     pub cookie_received_at: Option<Instant>,
+    /// When the direct path first looked dead (unanswered TX); cleared on authenticated RX.
+    pub path_suspect_since: Option<Instant>,
+    /// Last path-recovery attempt (republish/lookup/probe) for rate limiting.
+    pub last_path_recovery_attempt: Option<Instant>,
 }
 
 impl PeerEntry {
@@ -169,6 +173,8 @@ impl PeerTable {
                     last_rtt_probe_tx: None,
                     rtt_ms: None,
                     cookie_received_at: None,
+                    path_suspect_since: None,
+                    last_path_recovery_attempt: None,
                 },
             );
         }
@@ -250,6 +256,8 @@ impl PeerTable {
                     last_rtt_probe_tx: None,
                     rtt_ms: None,
                     cookie_received_at: None,
+                    path_suspect_since: None,
+                    last_path_recovery_attempt: None,
                 },
             );
             added.push(entry.node_id);
@@ -354,6 +362,8 @@ impl PeerTable {
             entry.last_discovery_lookup = None;
             entry.lookup_failures = 0;
             entry.cookie_received_at = None;
+            entry.path_suspect_since = None;
+            entry.last_path_recovery_attempt = None;
             entry.engine.set_cookie(None);
         }
         self.index_map.retain(|_, id| *id != node_id);

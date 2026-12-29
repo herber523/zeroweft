@@ -837,6 +837,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
+                peer.path_suspect_since = None;
                 // First authenticated packet locks in the active path and updates EndpointCache.
                 if peer.endpoint != Some(src) {
                     peer.endpoint = Some(src);
