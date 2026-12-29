@@ -21,6 +21,7 @@ const MAC1_LABEL: &[u8] = b"zeroweft-v1-mac1";
 const TRANSCRIPT_INIT_LABEL: &[u8] = b"zeroweft-v2-hs-init-sig";
 const TRANSCRIPT_RESP_LABEL: &[u8] = b"zeroweft-v2-hs-resp-sig";
 const KDF_CONTEXT: &str = "zeroweft-v2-session-keys";
+const PEER_RELAY_AUTH_LABEL: &[u8] = b"zeroweft-v2-peer-relay-auth";
 const NODE_IPV4_LABEL: &[u8] = b"zeroweft-v1-ipv4";
 const NODE_IPV6_LABEL: &[u8] = b"zeroweft-v1-ipv6";
 
@@ -396,6 +397,35 @@ impl SessionKeys {
         out.extend_from_slice(&ct);
         Ok(out)
     }
+
+    /// Computes a 16-byte BLAKE3 authentication tag for a `PeerRelay` (`0x06`) envelope
+    /// bound to this session's directional `send_key`.
+    pub fn compute_peer_relay_tag(&self, peer_id: &NodeId, inner: &[u8]) -> [u8; MAC1_LEN] {
+        peer_relay_tag(&self.send_key, peer_id, inner)
+    }
+
+    /// Constant-time verification of a `PeerRelay` (`0x06`) envelope tag bound to this
+    /// session's directional `recv_key`.
+    pub fn verify_peer_relay_tag(
+        &self,
+        peer_id: &NodeId,
+        inner: &[u8],
+        tag: &[u8; MAC1_LEN],
+    ) -> bool {
+        let expected = peer_relay_tag(&self.recv_key, peer_id, inner);
+        constant_time_eq(&expected, tag)
+    }
+}
+
+fn peer_relay_tag(key: &[u8; 32], peer_id: &NodeId, inner: &[u8]) -> [u8; MAC1_LEN] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(PEER_RELAY_AUTH_LABEL);
+    h.update(peer_id);
+    h.update(inner);
+    let digest = h.finalize();
+    let mut out = [0u8; MAC1_LEN];
+    out.copy_from_slice(&digest.as_bytes()[..MAC1_LEN]);
+    out
 }
 
 /// 96-bit ChaCha20Poly1305 nonce: 4 zero bytes followed by big-endian counter.

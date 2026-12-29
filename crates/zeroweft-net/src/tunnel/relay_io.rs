@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use rand_core::OsRng;
-use zeroweft_core::{HandshakeChunk, NodeId, PacketType, ReceiveEvent, PEER_RELAY_HEADER_LEN};
+use zeroweft_core::{
+    HandshakeChunk, NodeId, PacketType, ReceiveEvent, PEER_RELAY_HEADER_LEN, PEER_RELAY_TAG_LEN,
+};
 use zeroweft_tun::{extract_src_ip, AsyncTun};
 
 use crate::acl::allow_packet;
@@ -32,8 +34,16 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     }
 
     pub(super) async fn send_relayed(&self, dst_node_id: NodeId, pkt: &[u8]) {
-        if let Some((_, relay_ep)) = self.peer_relay_target(&dst_node_id) {
-            let framed = encode_peer_relay(&dst_node_id, pkt);
+        if let Some((relay_id, relay_ep)) = self.peer_relay_target(&dst_node_id) {
+            let Some(tag) = self
+                .peers
+                .get(&relay_id)
+                .and_then(|p| p.engine.compute_peer_relay_tag(&dst_node_id, pkt))
+            else {
+                // Do not emit unauthenticated 0x06 envelopes before the relay-peer session exists.
+                return;
+            };
+            let framed = encode_peer_relay(&dst_node_id, &tag, pkt);
             let _ = send_udp(&self.socket, &framed, relay_ep).await;
             return;
         }
@@ -61,7 +71,11 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         if packet.len() <= PEER_RELAY_HEADER_LEN || packet.len() > UDP_BUF_SIZE {
             return;
         }
-        let Ok(peer_id) = <[u8; 32]>::try_from(&packet[1..PEER_RELAY_HEADER_LEN]) else {
+        let Ok(peer_id) = <[u8; 32]>::try_from(&packet[1..33]) else {
+            return;
+        };
+        let Ok(tag) = <[u8; PEER_RELAY_TAG_LEN]>::try_from(&packet[33..PEER_RELAY_HEADER_LEN])
+        else {
             return;
         };
         let inner = &packet[PEER_RELAY_HEADER_LEN..];
@@ -78,21 +92,30 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             return;
         }
 
-        // Peer-as-Relay blind forwarding: if enabled and sender is an authenticated peer,
-        // rewrite the 32-byte header from dst_node_id to sender_id and forward opaque bytes.
+        // Authenticate the relay sender cryptographically using the established
+        // sender <-> self session BEFORE quota accounting, forwarding, or delivery.
         let now = Instant::now();
         let sender_authed = self.peers.get(&sender_id).is_some_and(|p| {
             p.last_authenticated_rx
                 .is_some_and(|t| now.duration_since(t) <= RELAY_SENDER_AUTH_MAX_AGE)
+                && p.engine.verify_peer_relay_tag(&peer_id, inner, &tag)
         });
-        if self.enable_peer_relay
-            && sender_authed
-            && self.allow_relay_forward(sender_id, packet.len(), now)
-        {
-            if let Some(dst_ep) = self.peers.get(&peer_id).and_then(|p| p.endpoint) {
-                let framed = encode_peer_relay(&sender_id, inner);
-                let _ = send_udp(&self.socket, &framed, dst_ep).await;
-                return;
+        if !sender_authed {
+            return;
+        }
+
+        // Peer-as-Relay blind forwarding: if enabled, re-tag the envelope with the
+        // self <-> dst session key and forward opaque bytes.
+        if self.enable_peer_relay && self.allow_relay_forward(sender_id, packet.len(), now) {
+            if let Some(dst_peer) = self.peers.get(&peer_id) {
+                if let (Some(dst_ep), Some(fwd_tag)) = (
+                    dst_peer.endpoint,
+                    dst_peer.engine.compute_peer_relay_tag(&sender_id, inner),
+                ) {
+                    let framed = encode_peer_relay(&sender_id, &fwd_tag, inner);
+                    let _ = send_udp(&self.socket, &framed, dst_ep).await;
+                    return;
+                }
             }
         }
 
@@ -253,10 +276,15 @@ pub(super) async fn recv_relay(relay: &mut Option<RelayClient>) -> Option<(NodeI
     }
 }
 
-fn encode_peer_relay(node_id: &NodeId, inner: &[u8]) -> Vec<u8> {
+fn encode_peer_relay(
+    node_id: &NodeId,
+    auth_tag: &[u8; PEER_RELAY_TAG_LEN],
+    inner: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(PEER_RELAY_HEADER_LEN + inner.len());
     out.push(PacketType::PeerRelay as u8);
     out.extend_from_slice(node_id);
+    out.extend_from_slice(auth_tag);
     out.extend_from_slice(inner);
     out
 }

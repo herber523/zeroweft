@@ -196,8 +196,34 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         });
     }
 
+    pub(super) fn spawn_relay_connect(&mut self, now: Instant) {
+        if self.relay_connect_in_flight {
+            return;
+        }
+        let Some(url) = self.relay_url.clone() else {
+            return;
+        };
+        self.relay_connect_in_flight = true;
+        self.last_relay_reconnect = Some(now);
+        let identity = self.identity.clone();
+        let tx = self.maint_tx.clone();
+        tokio::spawn(async move {
+            let client = RelayClient::connect(&url, &identity).await.ok();
+            let _ = tx.send(MaintEvent::RelayConnected { client, url }).await;
+        });
+    }
+
     pub(super) async fn handle_maint_event(&mut self, event: MaintEvent) {
         match event {
+            MaintEvent::RelayConnected { client, url } => {
+                self.relay_connect_in_flight = false;
+                if let Some(c) = client {
+                    if self.relay.is_none() {
+                        tracing::info!(relay = %url, "reconnected to blind relay");
+                        self.relay = Some(c);
+                    }
+                }
+            }
             MaintEvent::Published { ok, count, addrs } => {
                 self.publish_in_flight = false;
                 if ok {
@@ -308,19 +334,14 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             now.duration_since(*window_start) < Duration::from_secs(10)
         });
 
-        // Reconnect dropped WebSocket relay after a 5s cooldown.
+        // Reconnect dropped WebSocket relay after a 5s cooldown without blocking the loop.
         if self.relay.is_none()
+            && !self.relay_connect_in_flight
             && self
                 .last_relay_reconnect
                 .is_none_or(|t| now.duration_since(t) >= RELAY_RECONNECT_INTERVAL)
         {
-            if let Some(url) = self.relay_url.clone() {
-                self.last_relay_reconnect = Some(now);
-                if let Ok(client) = RelayClient::connect(&url, &self.identity).await {
-                    tracing::info!(relay = %url, "reconnected to blind relay");
-                    self.relay = Some(client);
-                }
-            }
+            self.spawn_relay_connect(now);
         }
 
         // Renew active UPnP IGD port mapping every 1800s (half of the 3600s lease).
