@@ -8,7 +8,7 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeId,
     SignedBlocklist,
@@ -21,7 +21,8 @@ use zeroweft_tun::{RealTun, TunConfig};
 
 use crate::config::{
     decode_key32, endpoint_cache_path, load_blocklist, load_config, parse_admin_pubkey,
-    parse_identity, parse_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
+    parse_identity, parse_network_secret, parse_peers, resolve_addresses, resolve_config_path,
+    resolve_listen_port,
 };
 
 #[derive(Parser)]
@@ -37,6 +38,9 @@ enum Commands {
     Init {
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Optional shared discovery encryption secret (64 hex chars; random if omitted)
+        #[arg(long)]
+        network_secret: Option<String>,
         /// Overwrite an existing configuration file
         #[arg(short, long)]
         force: bool,
@@ -124,7 +128,11 @@ enum BlocklistAction {
 async fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Commands::Init { config, force } => cmd_init(config, force),
+        Commands::Init {
+            config,
+            network_secret,
+            force,
+        } => cmd_init(config, network_secret, force),
         Commands::Id { config } => cmd_id(config),
         Commands::Add {
             peer_node_id,
@@ -148,7 +156,11 @@ async fn main() {
     }
 }
 
-fn cmd_init(config: Option<PathBuf>, force: bool) -> Result<(), String> {
+fn cmd_init(
+    config: Option<PathBuf>,
+    network_secret: Option<String>,
+    force: bool,
+) -> Result<(), String> {
     let path = resolve_config_path(config)?;
     if path.exists() && !force {
         return Err(format!(
@@ -163,6 +175,16 @@ fn cmd_init(config: Option<PathBuf>, force: bool) -> Result<(), String> {
         }
     }
 
+    let secret = match network_secret {
+        Some(hex_str) => decode_key32(&hex_str, "network_secret")?,
+        None => {
+            let mut s = [0u8; 32];
+            OsRng.fill_bytes(&mut s);
+            s
+        }
+    };
+    let secret_hex = hex::encode(secret);
+
     let generated = Identity::generate(&mut OsRng);
     let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
     let node_id = identity.node_id();
@@ -170,15 +192,16 @@ fn cmd_init(config: Option<PathBuf>, force: bool) -> Result<(), String> {
     let ipv6 = derive_node_ipv6(&node_id);
 
     let content = format!(
-        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\n",
+        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnetwork_secret = \"{secret_hex}\"\n",
         hex::encode(identity.ed25519_secret_bytes())
     );
     fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
 
     println!("initialized {}", path.display());
-    println!("node_id: {}", hex::encode(node_id));
-    println!("ipv4:    {ipv4}/10");
-    println!("ipv6:    {ipv6}/16");
+    println!("node_id:        {}", hex::encode(node_id));
+    println!("ipv4:           {ipv4}/10");
+    println!("ipv6:           {ipv6}/16");
+    println!("network_secret: {secret_hex}");
     Ok(())
 }
 
@@ -193,6 +216,9 @@ fn cmd_id(config: Option<PathBuf>) -> Result<(), String> {
     println!("node_id: {}", hex::encode(node_id));
     println!("ipv4:    {ipv4}");
     println!("ipv6:    {ipv6}");
+    if let Some(ref secret) = cfg.discovery.network_secret {
+        println!("network_secret: {secret}");
+    }
     Ok(())
 }
 
@@ -308,10 +334,14 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
 
+    let network_secret = parse_network_secret(&cfg.discovery)?;
     let mut multi = MultiDiscovery::new();
     if cfg.discovery.dht {
         match DhtDiscovery::new() {
-            Ok(dht) => {
+            Ok(mut dht) => {
+                if let Some(secret) = network_secret {
+                    dht = dht.with_network_secret(secret);
+                }
                 println!("discovery: Mainline DHT (BEP 44) enabled");
                 multi.push(dht);
             }
@@ -325,7 +355,11 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
             "discovery: Nostr relays enabled ({})",
             cfg.discovery.nostr_relays.len()
         );
-        multi.push(NostrDiscovery::new(cfg.discovery.nostr_relays.clone()));
+        let mut nostr = NostrDiscovery::new(cfg.discovery.nostr_relays.clone());
+        if let Some(secret) = network_secret {
+            nostr = nostr.with_network_secret(secret);
+        }
+        multi.push(nostr);
     }
 
     if !multi.is_empty() {

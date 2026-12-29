@@ -8,7 +8,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use mainline::{Dht, MutableItem, SigningKey};
+use rand_core::{OsRng, RngCore};
 use zeroweft_core::{verify_bytes, Identity, NodeId};
 
 /// Current binary format version for [`PeerAnnouncement`].
@@ -24,6 +27,102 @@ const ANNOUNCE_DOMAIN: &[u8] = b"zeroweft-v1-announce";
 const DHT_SALT: &[u8] = b"zeroweft-v1";
 const ADDR_FAMILY_V4: u8 = 4;
 const ADDR_FAMILY_V6: u8 = 6;
+const ENVELOPE_MAGIC: [u8; 2] = [0x5A, 0x57];
+const ENVELOPE_NONCE_LEN: usize = 12;
+const ENVELOPE_KEY_CONTEXT: &str = "zeroweft-announce-aead-v1";
+
+/// Encrypts a signed [`PeerAnnouncement`] with `ChaCha20Poly1305` under a key
+/// derived from `network_secret`: `[0x5A, 0x57][nonce: 12 B][ciphertext + 16 B tag]`.
+pub fn seal_announcement(
+    ann: &PeerAnnouncement,
+    network_secret: &[u8; 32],
+) -> io::Result<Vec<u8>> {
+    let key = blake3::derive_key(ENVELOPE_KEY_CONTEXT, network_secret);
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+
+    let plaintext = ann.encode();
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &ENVELOPE_MAGIC,
+            },
+        )
+        .map_err(|_| io::Error::other("announcement encryption failed"))?;
+
+    let mut out = Vec::with_capacity(ENVELOPE_MAGIC.len() + ENVELOPE_NONCE_LEN + ct.len());
+    out.extend_from_slice(&ENVELOPE_MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    if out.len() > MAX_ANNOUNCEMENT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encrypted announcement exceeds 1000 bytes",
+        ));
+    }
+    Ok(out)
+}
+
+/// Decrypts an encrypted [`PeerAnnouncement`] envelope. Rejects plaintext or wrong-secret data.
+pub fn open_announcement(raw: &[u8], network_secret: &[u8; 32]) -> io::Result<PeerAnnouncement> {
+    if raw.len() < ENVELOPE_MAGIC.len() + ENVELOPE_NONCE_LEN + 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encrypted announcement too short",
+        ));
+    }
+    if raw[..2] != ENVELOPE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing encrypted announcement magic",
+        ));
+    }
+    let key = blake3::derive_key(ENVELOPE_KEY_CONTEXT, network_secret);
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let nonce = &raw[2..2 + ENVELOPE_NONCE_LEN];
+    let ct = &raw[2 + ENVELOPE_NONCE_LEN..];
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: &ENVELOPE_MAGIC,
+            },
+        )
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "announcement decryption failed"))?;
+    PeerAnnouncement::decode(&plaintext)
+}
+
+/// Computes the 32-hex blinded Nostr `d` tag derived from `network_secret` and `node_id`.
+pub fn blinded_d_tag(network_secret: &[u8; 32], node_id: &NodeId) -> String {
+    let hash = blake3::keyed_hash(network_secret, node_id);
+    hex::encode(&hash.as_bytes()[..16])
+}
+
+fn encode_for_network(
+    ann: &PeerAnnouncement,
+    network_secret: Option<&[u8; 32]>,
+) -> io::Result<Vec<u8>> {
+    match network_secret {
+        Some(secret) => seal_announcement(ann, secret),
+        None => Ok(ann.encode()),
+    }
+}
+
+fn decode_for_network(
+    raw: &[u8],
+    node_id: &NodeId,
+    network_secret: Option<&[u8; 32]>,
+) -> Option<PeerAnnouncement> {
+    let ann = match network_secret {
+        Some(secret) => open_announcement(raw, secret).ok()?,
+        None => PeerAnnouncement::decode(raw).ok()?,
+    };
+    ann.verify(node_id).then_some(ann)
+}
 
 /// Compact, Ed25519-signed peer endpoint advertisement (<= 226 B, well under BEP 44's 1000 B cap).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +372,7 @@ impl Discovery for MockDiscovery {
 pub struct DhtDiscovery {
     dht: Arc<Dht>,
     timeout: Duration,
+    network_secret: Option<[u8; 32]>,
 }
 
 impl DhtDiscovery {
@@ -283,11 +383,17 @@ impl DhtDiscovery {
         Ok(Self {
             dht: Arc::new(dht),
             timeout: Duration::from_secs(5),
+            network_secret: None,
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_network_secret(mut self, secret: [u8; 32]) -> Self {
+        self.network_secret = Some(secret);
         self
     }
 }
@@ -298,7 +404,7 @@ impl Discovery for DhtDiscovery {
         identity: &Identity,
         announcement: &PeerAnnouncement,
     ) -> io::Result<()> {
-        let encoded = announcement.encode();
+        let encoded = encode_for_network(announcement, self.network_secret.as_ref())?;
         if encoded.len() > MAX_ANNOUNCEMENT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -323,13 +429,12 @@ impl Discovery for DhtDiscovery {
     async fn lookup(&self, node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
         let target_key = *node_id;
         let dht = self.dht.clone();
+        let network_secret = self.network_secret;
 
         let job = tokio::task::spawn_blocking(move || {
             dht.get_mutable(&target_key, Some(DHT_SALT), None)
                 .filter_map(|item| {
-                    PeerAnnouncement::decode(item.value())
-                        .ok()
-                        .filter(|ann| ann.verify(&target_key))
+                    decode_for_network(item.value(), &target_key, network_secret.as_ref())
                 })
                 .max_by_key(|ann| ann.timestamp)
         });
@@ -361,6 +466,7 @@ const NOSTR_D_TAG: &str = "zeroweft-endpoint";
 pub struct NostrDiscovery {
     relays: Vec<String>,
     timeout: Duration,
+    network_secret: Option<[u8; 32]>,
 }
 
 /// Ensures a process-level `rustls` CryptoProvider (`ring`) is installed before WSS connections.
@@ -375,6 +481,7 @@ impl NostrDiscovery {
         Self {
             relays,
             timeout: Duration::from_secs(5),
+            network_secret: None,
         }
     }
 
@@ -382,21 +489,47 @@ impl NostrDiscovery {
         self.timeout = timeout;
         self
     }
+
+    pub fn with_network_secret(mut self, secret: [u8; 32]) -> Self {
+        self.network_secret = Some(secret);
+        self
+    }
 }
 
-fn build_nostr_event(identity: &Identity, announcement: &PeerAnnouncement) -> Value {
-    let pubkey_hex = hex::encode(identity.node_id());
-    let content = BASE64.encode(announcement.encode());
-    let tags = json!([["d", NOSTR_D_TAG], ["t", pubkey_hex]]);
+fn build_nostr_event(
+    identity: &Identity,
+    announcement: &PeerAnnouncement,
+    network_secret: Option<&[u8; 32]>,
+) -> io::Result<Value> {
+    let encoded = encode_for_network(announcement, network_secret)?;
+    let content = BASE64.encode(encoded);
+    let node_id = identity.node_id();
+    let (d_tag, t_tag) = match network_secret {
+        Some(secret) => {
+            let blinded = blinded_d_tag(secret, &node_id);
+            (blinded.clone(), blinded)
+        }
+        None => (NOSTR_D_TAG.to_string(), hex::encode(node_id)),
+    };
+    let tags = json!([["d", d_tag], ["t", t_tag]]);
     let created_at = announcement.timestamp;
 
-    let serialized = json!([0, pubkey_hex, created_at, NOSTR_KIND_APP_DATA, tags, content]);
-    let mut hasher = Sha256::new();
-    hasher.update(serialized.to_string().as_bytes());
-    let id_hex = hex::encode(hasher.finalize());
-    let sig_hex = hex::encode(announcement.signature);
+    // Ephemeral secp256k1 keypair for NIP-01 BIP-340 Schnorr signing (unlinkable outer event).
+    let signing_key = k256::schnorr::SigningKey::random(&mut OsRng);
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
-    json!({
+    let serialized = json!([0, pubkey_hex, created_at, NOSTR_KIND_APP_DATA, tags, content]);
+    let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
+    let id_hex = hex::encode(id_bytes);
+
+    let mut aux_rand = [0u8; 32];
+    OsRng.fill_bytes(&mut aux_rand);
+    let sig = signing_key
+        .sign_raw(&id_bytes, &aux_rand)
+        .map_err(|_| io::Error::other("nostr BIP-340 Schnorr signing failed"))?;
+    let sig_hex = hex::encode(sig.to_bytes());
+
+    Ok(json!({
         "id": id_hex,
         "pubkey": pubkey_hex,
         "created_at": created_at,
@@ -404,7 +537,7 @@ fn build_nostr_event(identity: &Identity, announcement: &PeerAnnouncement) -> Va
         "tags": tags,
         "content": content,
         "sig": sig_hex,
-    })
+    }))
 }
 
 async fn publish_one_relay(relay_url: String, event_msg: String, timeout: Duration) {
@@ -412,7 +545,21 @@ async fn publish_one_relay(relay_url: String, event_msg: String, timeout: Durati
         let Ok((mut ws, _)) = connect_async(&relay_url).await else {
             return;
         };
-        let _ = ws.send(Message::Text(event_msg.into())).await;
+        if ws.send(Message::Text(event_msg.into())).await.is_err() {
+            return;
+        }
+        // Check relay OK response so NIP-01 rejections are never silent.
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            if let Ok(arr) = serde_json::from_str::<Value>(&text) {
+                if arr.get(0).and_then(Value::as_str) == Some("OK")
+                    && arr.get(2).and_then(Value::as_bool) == Some(false)
+                {
+                    let id = arr.get(1).and_then(Value::as_str).unwrap_or("?");
+                    let reason = arr.get(3).and_then(Value::as_str).unwrap_or("rejected");
+                    tracing::warn!(%relay_url, %id, %reason, "nostr relay rejected event");
+                }
+            }
+        }
         let _ = ws.send(Message::Close(None)).await;
     };
     let _ = tokio::time::timeout(timeout, fut).await;
@@ -421,19 +568,23 @@ async fn publish_one_relay(relay_url: String, event_msg: String, timeout: Durati
 async fn lookup_one_relay(
     relay_url: String,
     target_node_id: NodeId,
+    network_secret: Option<[u8; 32]>,
     timeout: Duration,
 ) -> Option<PeerAnnouncement> {
     let fut = async move {
         let (mut ws, _) = connect_async(&relay_url).await.ok()?;
         let sub_id = format!("zw-{}", hex::encode(&target_node_id[..4]));
+        let d_tag = match network_secret {
+            Some(ref secret) => blinded_d_tag(secret, &target_node_id),
+            None => NOSTR_D_TAG.to_string(),
+        };
         let req = json!([
             "REQ",
             sub_id,
             {
                 "kinds": [NOSTR_KIND_APP_DATA],
-                "#d": [NOSTR_D_TAG],
-                "#t": [hex::encode(target_node_id)],
-                "limit": 4
+                "#d": [d_tag],
+                "limit": 5
             }
         ]);
         ws.send(Message::Text(req.to_string().into())).await.ok()?;
@@ -461,15 +612,15 @@ async fn lookup_one_relay(
                     let Ok(raw) = BASE64.decode(content_b64) else {
                         continue;
                     };
-                    let Ok(ann) = PeerAnnouncement::decode(&raw) else {
-                        continue;
-                    };
-                    if ann.verify(&target_node_id)
-                        && best
+                    if let Some(ann) =
+                        decode_for_network(&raw, &target_node_id, network_secret.as_ref())
+                    {
+                        if best
                             .as_ref()
                             .is_none_or(|b| ann.timestamp > b.timestamp)
-                    {
-                        best = Some(ann);
+                        {
+                            best = Some(ann);
+                        }
                     }
                 }
                 Some("EOSE") => break,
@@ -493,7 +644,7 @@ impl Discovery for NostrDiscovery {
         if self.relays.is_empty() {
             return Ok(());
         }
-        let event = build_nostr_event(identity, announcement);
+        let event = build_nostr_event(identity, announcement, self.network_secret.as_ref())?;
         let msg = json!(["EVENT", event]).to_string();
         let futs = self
             .relays
@@ -508,11 +659,12 @@ impl Discovery for NostrDiscovery {
         if self.relays.is_empty() {
             return Ok(None);
         }
+        let network_secret = self.network_secret;
         let futs = self
             .relays
             .iter()
             .cloned()
-            .map(|url| lookup_one_relay(url, *node_id, self.timeout));
+            .map(|url| lookup_one_relay(url, *node_id, network_secret, self.timeout));
         let results = join_all(futs).await;
         let newest = results
             .into_iter()
