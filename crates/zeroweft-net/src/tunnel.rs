@@ -12,13 +12,15 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, DelegationCert,
-    HandshakeChunk, Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterMeta, RosterPage,
-    RosterVerifier, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
+    encode_roster_meta_gossip, encode_roster_page_gossip, BlocklistError,
+    BlocklistGossipReassembler, BlocklistState, ChunkReassembler, DelegationCert, HandshakeChunk,
+    Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterGossipReassembler, RosterMeta,
+    RosterPage, RosterVerifier, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
+    ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
-use crate::cache::EndpointCache;
+use crate::cache::{EndpointCache, MAX_ENROLL_CLAIMS};
 use crate::candidates::{collect_host_candidates, merge_candidates, MAX_HOST_CANDIDATES};
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
@@ -85,7 +87,6 @@ pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_REASSEMBLERS: usize = 256;
 const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
-const MAX_ENROLL_CLAIMS: usize = 256;
 /// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
 const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
 const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
@@ -232,7 +233,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
     gossip_reassemblers: HashMap<NodeId, BlocklistGossipReassembler>,
+    roster_gossip_reassemblers: HashMap<NodeId, RosterGossipReassembler>,
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
+    relay_control_rates: HashMap<NodeId, (Instant, u32)>,
     relay_rates: HashMap<NodeId, (Instant, u32, u64)>,
     event_log: Option<crate::event_log::EventLog>,
     admin_pubkey: Option<NodeId>,
@@ -251,6 +254,8 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     ipc_socket_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
     latest_blocklist: Option<SignedBlocklist>,
+    roster_verifier: Option<RosterVerifier>,
+    latest_roster: Option<(RosterMeta, Vec<RosterPage>)>,
     started_at: Instant,
     keepalive_interval: Duration,
     rekey_interval: Duration,
@@ -300,21 +305,28 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         let mut peers = PeerTable::new(&config.identity, config.peers);
 
+        let mut roster_verifier =
+            config
+                .admin_pubkey
+                .map(|admin_pk| match cache.get_last_roster_version() {
+                    Some(v) => RosterVerifier::with_last_version(admin_pk, v),
+                    None => RosterVerifier::new(admin_pk),
+                });
+        let mut latest_roster = None;
+
         // If a signed roster and admin_pubkey are provided, verify and sync roster peers
         // with anti-rollback floor persisted in EndpointCache.
-        if let (Some(admin_pk), Some((ref meta, ref pages))) = (config.admin_pubkey, &config.roster)
+        if let (Some(ref mut verifier), Some((ref meta, ref pages))) =
+            (&mut roster_verifier, &config.roster)
         {
-            let mut verifier = match cache.get_last_roster_version() {
-                Some(v) => RosterVerifier::with_last_version(admin_pk, v),
-                None => RosterVerifier::new(admin_pk),
-            };
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            match peers.sync_from_roster(pages, meta, now_secs, &mut verifier) {
+            match peers.sync_from_roster(pages, meta, now_secs, verifier) {
                 Ok(_) => {
                     cache.set_last_roster_version(meta.version);
+                    latest_roster = Some((meta.clone(), pages.clone()));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "ignoring invalid or stale signed roster");
@@ -355,6 +367,14 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
             }
         }
+        let mut enroll_claims = HashMap::new();
+        let mut enroll_claim_order = VecDeque::new();
+        for &(id, claimant) in cache.enroll_claims() {
+            if enroll_claims.insert(id, claimant).is_none() {
+                enroll_claim_order.push_back(id);
+            }
+        }
+
         Self {
             identity: config.identity,
             tun,
@@ -377,7 +397,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
             gossip_reassemblers: HashMap::new(),
+            roster_gossip_reassemblers: HashMap::new(),
             ip_chunk_rates: HashMap::new(),
+            relay_control_rates: HashMap::new(),
             relay_rates: HashMap::new(),
             event_log: config.event_log_path.clone().and_then(|p| {
                 crate::event_log::EventLog::open(p)
@@ -388,8 +410,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             node_cert: config.node_cert.clone(),
             pending_certs: HashMap::new(),
             delegation: config.delegation.clone(),
-            enroll_claims: HashMap::new(),
-            enroll_claim_order: VecDeque::new(),
+            enroll_claims,
+            enroll_claim_order,
             admitted_delegations: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
@@ -399,6 +421,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             ipc_socket_path: config.ipc_socket_path,
             blocklist,
             latest_blocklist,
+            roster_verifier,
+            latest_roster,
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -452,6 +476,16 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     pub fn blocklist_version(&self) -> Option<u64> {
         self.blocklist.as_ref().and_then(|b| b.current_version())
+    }
+
+    pub fn roster_version(&self) -> Option<u64> {
+        self.roster_verifier
+            .as_ref()
+            .and_then(|v| v.current_version())
+    }
+
+    pub fn has_peer(&self, node_id: &NodeId) -> bool {
+        self.peers.get(node_id).is_some()
     }
 
     /// Returns a point-in-time telemetry snapshot across all peers.
@@ -531,6 +565,46 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 if let Ok(frames) = peer.engine.encrypt_blocklist_gossip_pages(list) {
                     for frame in frames {
+                        if let Some(ep) = peer.endpoint {
+                            udp_out.push((ep, frame));
+                        } else if self.relay.is_some() {
+                            relay_out.push((node_id, frame));
+                        }
+                    }
+                }
+            }
+        }
+        for (ep, frame) in udp_out {
+            let _ = send_udp(&self.socket, &frame, ep).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for (node_id, frame) in relay_out {
+                let _ = relay.send(node_id, &frame).await;
+            }
+        }
+    }
+
+    /// Gossips the latest verified signed roster (`ZWROSTM1` + `ZWROSTP1`) to all
+    /// established non-revoked peers inside encrypted `BlocklistGossip` frames.
+    pub async fn gossip_roster(&mut self) {
+        let Some((meta, pages)) = self.latest_roster.clone() else {
+            return;
+        };
+        let mut payloads = Vec::with_capacity(1 + pages.len());
+        payloads.push(encode_roster_meta_gossip(&meta));
+        for page in &pages {
+            payloads.push(encode_roster_page_gossip(page));
+        }
+        let ids = self.peers.peer_ids();
+        let mut udp_out = Vec::new();
+        let mut relay_out = Vec::new();
+        for node_id in ids {
+            if self.is_revoked(&node_id) {
+                continue;
+            }
+            if let Some(peer) = self.peers.get_mut(&node_id) {
+                for payload in &payloads {
+                    if let Ok(frame) = peer.engine.encrypt_gossip_payload(payload) {
                         if let Some(ep) = peer.endpoint {
                             udp_out.push((ep, frame));
                         } else if self.relay.is_some() {
@@ -747,6 +821,15 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         if !self.allow_ip_chunk(src.ip(), now) {
             return;
         }
+        self.handle_cert_present_inner(packet, now, None);
+    }
+
+    fn handle_cert_present_inner(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        expected_node_id: Option<NodeId>,
+    ) {
         let Some(admin_pk) = self.admin_pubkey else {
             return;
         };
@@ -760,6 +843,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let Ok(cert) = NodeCert::decode(&packet[3..3 + cert_len]) else {
             return;
         };
+        if expected_node_id.is_some_and(|expected| cert.node_id != expected) {
+            return;
+        }
         let delegation = if packet.len() > 3 + cert_len {
             match DelegationCert::decode(&packet[3 + cert_len..]) {
                 Ok(d) => Some(d),
@@ -839,7 +925,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
 
-        let Some(node_id) = self.resolve_handshake_peer(&raw, src) else {
+        let Some(node_id) = self.resolve_handshake_peer(&raw, Some(src)) else {
             return;
         };
         if self.is_revoked(&node_id) {
@@ -951,6 +1037,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 );
             }
             self.gossip_blocklist().await;
+            self.gossip_roster().await;
             self.gossip_enroll_claims().await;
         }
     }
@@ -966,6 +1053,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
         self.enroll_claims.insert(id, claimant);
         self.enroll_claim_order.push_back(id);
+        if self.endpoint_cache.record_enroll_claim(id, claimant) {
+            if let Some(ref path) = self.endpoint_cache_path {
+                let _ = self.endpoint_cache.save(path);
+            }
+        }
     }
 
     async fn handle_gossip_payload(&mut self, sender_node_id: NodeId, bytes: &[u8]) {
@@ -983,6 +1075,46 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     }
                 }
                 _ => {}
+            }
+        } else if bytes.starts_with(ROSTER_META_GOSSIP_MAGIC)
+            || bytes.starts_with(ROSTER_PAGE_GOSSIP_MAGIC)
+        {
+            let reasm = self
+                .roster_gossip_reassemblers
+                .entry(sender_node_id)
+                .or_default();
+            if let Some((meta, pages)) = reasm.insert(bytes) {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let accepted = match self.roster_verifier.as_mut() {
+                    Some(verifier) => {
+                        match self
+                            .peers
+                            .sync_from_roster(&pages, &meta, now_secs, verifier)
+                        {
+                            Ok(added) => {
+                                tracing::info!(
+                                    version = meta.version,
+                                    added = added.len(),
+                                    "synced roster from gossip"
+                                );
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                if accepted {
+                    self.endpoint_cache.set_last_roster_version(meta.version);
+                    if let Some(ref path) = self.endpoint_cache_path {
+                        let _ = self.endpoint_cache.save(path);
+                    }
+                    self.latest_roster = Some((meta, pages));
+                    self.gossip_roster().await;
+                }
             }
         } else {
             let reasm = self.gossip_reassemblers.entry(sender_node_id).or_default();
@@ -1040,6 +1172,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             r.pending_count() > 0
         });
         self.ip_chunk_rates.retain(|_, (window_start, _)| {
+            now.duration_since(*window_start) < Duration::from_secs(10)
+        });
+        self.relay_control_rates.retain(|_, (window_start, _)| {
             now.duration_since(*window_start) < Duration::from_secs(10)
         });
 
@@ -1244,6 +1379,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         }
                     }
                     if has_relay && peer.endpoint.is_none() {
+                        if let Some(frame) = &cert_frame {
+                            relay_outbound.push((node_id, frame.clone()));
+                        }
                         for pkt in chunks {
                             relay_outbound.push((node_id, pkt));
                         }
@@ -1317,7 +1455,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
     }
 
-    fn resolve_handshake_peer(&mut self, raw: &[u8], src: SocketAddr) -> Option<NodeId> {
+    fn resolve_handshake_peer(&mut self, raw: &[u8], src: Option<SocketAddr>) -> Option<NodeId> {
         match raw.first().copied() {
             Some(HS_MSG_INIT) if raw.len() >= 37 => {
                 let node_id: NodeId = raw[5..37].try_into().ok()?;
@@ -1339,8 +1477,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         }
                     }
                 }
-                if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, Some(src))
-                {
+                if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, src) {
                     if let Some(id) = delegation_id {
                         self.record_enroll_claim(id, node_id);
                         self.admitted_delegations.insert(node_id, id);
@@ -1380,6 +1517,30 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
         let entry = self.ip_chunk_rates.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= MAX_CHUNKS_PER_IP_PER_SEC {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    fn allow_relay_control(&mut self, sender: NodeId, now: Instant) -> bool {
+        if !self.relay_control_rates.contains_key(&sender)
+            && self.relay_control_rates.len() >= MAX_RATE_LIMIT_IPS
+        {
+            self.relay_control_rates
+                .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(1));
+            if self.relay_control_rates.len() >= MAX_RATE_LIMIT_IPS {
+                if let Some(evict) = self.relay_control_rates.keys().next().copied() {
+                    self.relay_control_rates.remove(&evict);
+                }
+            }
+        }
+        let entry = self.relay_control_rates.entry(sender).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(1) {
             *entry = (now, 1);
             return true;
@@ -1471,13 +1632,27 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             if peer.relay_peer.is_none() {
                 peer.learned_relay_peer = Some(sender_id);
             }
-        } else {
+        } else if !matches!(
+            inner.first().copied().and_then(PacketType::from_byte),
+            Some(PacketType::CertPresent) | Some(PacketType::HandshakeChunk)
+        ) {
             return;
         }
-        self.handle_relay_packet(peer_id, inner).await;
+        self.handle_relay_packet_with_hint(peer_id, inner, Some(sender_id))
+            .await;
     }
 
     async fn handle_relay_packet(&mut self, src_node_id: NodeId, packet: &[u8]) {
+        self.handle_relay_packet_with_hint(src_node_id, packet, None)
+            .await;
+    }
+
+    async fn handle_relay_packet_with_hint(
+        &mut self,
+        src_node_id: NodeId,
+        packet: &[u8],
+        relay_peer_hint: Option<NodeId>,
+    ) {
         if self.is_revoked(&src_node_id) {
             return;
         }
@@ -1487,16 +1662,51 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let now = Instant::now();
         let now_ms = self.now_ms(now);
 
+        let mut peer_id = src_node_id;
         let outcome = match PacketType::from_byte(first) {
+            Some(PacketType::CertPresent) => {
+                if !self.allow_relay_control(src_node_id, now) {
+                    return;
+                }
+                self.handle_cert_present_inner(packet, now, Some(src_node_id));
+                return;
+            }
             Some(PacketType::HandshakeChunk) => {
+                if !self.allow_relay_control(src_node_id, now) {
+                    return;
+                }
                 let Ok(chunk) = HandshakeChunk::decode(packet) else {
                     return;
                 };
+                if !self.relay_reassemblers.contains_key(&src_node_id)
+                    && self.relay_reassemblers.len() >= MAX_REASSEMBLERS
+                {
+                    self.relay_reassemblers.retain(|_, r| r.pending_count() > 0);
+                    if self.relay_reassemblers.len() >= MAX_REASSEMBLERS {
+                        if let Some(evict_key) = self.relay_reassemblers.keys().next().copied() {
+                            self.relay_reassemblers.remove(&evict_key);
+                        }
+                    }
+                }
                 let reassembler = self.relay_reassemblers.entry(src_node_id).or_default();
                 let Some(raw) = reassembler.insert(chunk, now_ms) else {
                     return;
                 };
-                let Some(peer) = self.peers.get_mut(&src_node_id) else {
+                let Some(resolved) = self.resolve_handshake_peer(&raw, None) else {
+                    return;
+                };
+                if self.is_revoked(&resolved) {
+                    return;
+                }
+                peer_id = resolved;
+                if let Some(relay_id) = relay_peer_hint {
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        if peer.relay_peer.is_none() {
+                            peer.learned_relay_peer = Some(relay_id);
+                        }
+                    }
+                }
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
                     return;
                 };
                 peer.engine.handle_reassembled_handshake(&raw, &mut OsRng)
@@ -1509,19 +1719,18 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.receive_packet(packet, now_ms, &mut OsRng)
             }
-            Some(PacketType::CookieReply)
-            | Some(PacketType::PeerRelay)
-            | Some(PacketType::CertPresent)
-            | None => return,
+            Some(PacketType::CookieReply) | Some(PacketType::PeerRelay) | None => return,
         };
 
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
+        let mut handshake_completed = false;
         if authenticated {
-            if let Some(peer) = self.peers.get_mut(&src_node_id) {
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
+                    handshake_completed = true;
                     if let Some(probe_t) = peer.last_rtt_probe_tx.take() {
                         peer.rtt_ms = Some(now.duration_since(probe_t).as_secs_f32() * 1000.0);
                     }
@@ -1538,11 +1747,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     peer.last_tx = Some(now);
                 }
             }
-            self.peers.sync_peer_indices(src_node_id);
+            self.peers.sync_peer_indices(peer_id);
         }
 
         for pkt in outcome.outbound {
-            self.send_relayed(src_node_id, &pkt).await;
+            self.send_relayed(peer_id, &pkt).await;
         }
 
         match outcome.event {
@@ -1550,9 +1759,15 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                self.handle_gossip_payload(src_node_id, &bytes).await;
+                self.handle_gossip_payload(peer_id, &bytes).await;
             }
             _ => {}
+        }
+
+        if handshake_completed {
+            self.gossip_blocklist().await;
+            self.gossip_roster().await;
+            self.gossip_enroll_claims().await;
         }
     }
 }
@@ -1706,5 +1921,85 @@ mod tests {
         }
         assert_eq!(tunnel.enroll_claims.len(), MAX_ENROLL_CLAIMS);
         assert_eq!(tunnel.enroll_claim_order.len(), MAX_ENROLL_CLAIMS);
+    }
+
+    #[tokio::test]
+    async fn enroll_claims_persist_across_restart_and_block_second_claimant() {
+        let dir =
+            std::env::temp_dir().join(format!("zw-enroll-claims-persist-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cache_path = dir.join("admin.endpoints");
+
+        let admin = Identity::generate(&mut OsRng);
+        let enroll_key = Identity::generate(&mut OsRng);
+        let claimant_1 = Identity::generate(&mut OsRng);
+        let claimant_2 = Identity::generate(&mut OsRng);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let delegation = DelegationCert::sign(
+            &admin,
+            [0x55u8; 16],
+            enroll_key.node_id(),
+            "device".to_string(),
+            now,
+            now + 900,
+        )
+        .unwrap();
+        let cert_2 = NodeCert::sign(
+            &enroll_key,
+            claimant_2.node_id(),
+            "device".to_string(),
+            now,
+            now + 86_400,
+        )
+        .unwrap();
+
+        // First tunnel instance records a claim and flushes atomically to cache_path.
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _handle) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(admin.clone(), vec![]);
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.endpoint_cache_path = Some(cache_path.clone());
+            let mut tunnel = Tunnel::new(tun, sock, cfg);
+            tunnel.record_enroll_claim(delegation.id, claimant_1.node_id());
+        }
+
+        // Reload EndpointCache and verify the claim line was persisted.
+        let reloaded = EndpointCache::load(&cache_path).unwrap();
+        assert_eq!(
+            reloaded.enroll_claims(),
+            &[(delegation.id, claimant_1.node_id())]
+        );
+
+        // Second tunnel instance after "restart" loads the claim and rejects claimant_2.
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut cfg = TunnelConfig::new(admin.clone(), vec![]);
+        cfg.admin_pubkey = Some(admin.node_id());
+        cfg.endpoint_cache_path = Some(cache_path.clone());
+        let mut restarted = Tunnel::new(tun, sock, cfg);
+        assert_eq!(
+            restarted.enroll_claims.get(&delegation.id).copied(),
+            Some(claimant_1.node_id())
+        );
+
+        let mut frame = vec![PacketType::CertPresent as u8];
+        let enc = cert_2.encode();
+        frame.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&enc);
+        frame.extend_from_slice(&delegation.encode());
+
+        let src: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+        restarted.handle_cert_present(&frame, src, Instant::now());
+        assert!(
+            !restarted.pending_certs.contains_key(&claimant_2.node_id()),
+            "second claimant for the same delegation must be blocked after restart"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

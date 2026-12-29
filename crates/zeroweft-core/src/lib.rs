@@ -25,8 +25,9 @@ pub use crypto::{
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use roster::{
-    RosterBuilder, RosterEntry, RosterError, RosterMeta, RosterPage, RosterVerifier,
-    MAX_ROSTER_FUTURE_SKEW_SECS, MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES,
+    encode_roster_meta_gossip, encode_roster_page_gossip, RosterBuilder, RosterEntry, RosterError,
+    RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, MAX_ROSTER_FUTURE_SKEW_SECS,
+    MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};
 pub use wire::{

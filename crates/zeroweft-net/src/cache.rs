@@ -8,6 +8,9 @@ use std::path::Path;
 
 use zeroweft_core::NodeId;
 
+/// Maximum persisted enrollment delegation claims (FIFO-evicted).
+pub const MAX_ENROLL_CLAIMS: usize = 256;
+
 /// Persists the last known working UDP endpoint and monotonic `HS_INIT` timestamp
 /// per peer `NodeId` across restarts (backwards-compatible with 2-column files).
 #[derive(Debug, Default, Clone)]
@@ -15,6 +18,7 @@ pub struct EndpointCache {
     entries: BTreeMap<NodeId, SocketAddr>,
     last_hs_ts: BTreeMap<NodeId, u64>,
     last_roster_version: Option<u64>,
+    enroll_claims: Vec<([u8; 16], NodeId)>,
 }
 
 impl EndpointCache {
@@ -30,14 +34,26 @@ impl EndpointCache {
             Err(e) => return Err(e),
         };
 
-        let mut entries = BTreeMap::new();
-        let mut last_hs_ts = BTreeMap::new();
-        let mut last_roster_version = None;
+        let mut cache = Self::new();
         for line in content.lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("# roster_version ") {
                 if let Ok(v) = rest.trim().parse::<u64>() {
-                    last_roster_version = Some(v);
+                    cache.last_roster_version = Some(v);
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# claim ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(id_hex), Some(node_hex)) = (parts.next(), parts.next()) {
+                    if let (Ok(raw_id), Ok(raw_node)) = (hex::decode(id_hex), hex::decode(node_hex))
+                    {
+                        if let (Ok(id), Ok(node_id)) =
+                            (<[u8; 16]>::try_from(raw_id), NodeId::try_from(raw_node))
+                        {
+                            cache.record_enroll_claim(id, node_id);
+                        }
+                    }
                 }
                 continue;
             }
@@ -55,19 +71,15 @@ impl EndpointCache {
                 continue;
             };
             if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-                entries.insert(node_id, addr);
+                cache.entries.insert(node_id, addr);
             }
             if let Some(ts_str) = parts.next() {
                 if let Ok(ts) = ts_str.parse::<u64>() {
-                    last_hs_ts.insert(node_id, ts);
+                    cache.last_hs_ts.insert(node_id, ts);
                 }
             }
         }
-        Ok(Self {
-            entries,
-            last_hs_ts,
-            last_roster_version,
-        })
+        Ok(cache)
     }
 
     /// Atomically saves cached endpoints and timestamps to `path`.
@@ -82,6 +94,13 @@ impl EndpointCache {
             String::from("# zeroweft endpoint cache (node_id socket_addr [last_hs_ts])\n");
         if let Some(ver) = self.last_roster_version {
             buf.push_str(&format!("# roster_version {ver}\n"));
+        }
+        for (id, node_id) in &self.enroll_claims {
+            buf.push_str("# claim ");
+            buf.push_str(&hex::encode(id));
+            buf.push(' ');
+            buf.push_str(&hex::encode(node_id));
+            buf.push('\n');
         }
         for (node_id, addr) in &self.entries {
             buf.push_str(&hex::encode(node_id));
@@ -126,6 +145,27 @@ impl EndpointCache {
         if self.last_roster_version.is_none_or(|prev| version > prev) {
             self.last_roster_version = Some(version);
         }
+    }
+
+    pub fn enroll_claims(&self) -> &[([u8; 16], NodeId)] {
+        &self.enroll_claims
+    }
+
+    /// Records a first-claim delegation binding (FIFO-bounded to [`MAX_ENROLL_CLAIMS`]).
+    /// Returns `true` if newly inserted, `false` if the delegation ID was already claimed.
+    pub fn record_enroll_claim(&mut self, id: [u8; 16], claimant: NodeId) -> bool {
+        if self
+            .enroll_claims
+            .iter()
+            .any(|(existing, _)| *existing == id)
+        {
+            return false;
+        }
+        if self.enroll_claims.len() >= MAX_ENROLL_CLAIMS {
+            self.enroll_claims.remove(0);
+        }
+        self.enroll_claims.push((id, claimant));
+        true
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &SocketAddr)> {
