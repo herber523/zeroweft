@@ -34,6 +34,7 @@ socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = "0.8"
+toml_edit = "0.22"
 tracing = "0.1"
 tun-rs = { version = "2", features = ["async"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
