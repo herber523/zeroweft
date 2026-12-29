@@ -2192,6 +2192,7 @@ dependencies = [
  "mainline",
  "rand_core 0.6.4",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "socket2 0.5.10",
