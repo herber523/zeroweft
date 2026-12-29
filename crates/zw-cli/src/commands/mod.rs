@@ -308,7 +308,7 @@ pub async fn cmd_share(target: String, port: u16, config: Option<PathBuf>) -> Re
     let cfg = load_config(&config_path)?;
     let identity = parse_identity(&cfg.interface)?;
     let bind_ip = derive_node_ipv4(&identity.node_id());
-    share::run_share(target, bind_ip, port, cfg.interface.name).await
+    share::run_share(target, bind_ip, port, cfg.interface.name.clone()).await
 }
 
 pub async fn cmd_party(action: PartyAction) -> Result<(), String> {

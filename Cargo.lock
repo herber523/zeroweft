@@ -2238,6 +2238,7 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
+ "zeroize",
  "zeroweft-core",
  "zeroweft-net",
  "zeroweft-tun",

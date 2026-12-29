@@ -47,6 +47,17 @@ struct PendingHandshake {
     last_mac1: [u8; MAC1_LEN],
 }
 
+impl core::fmt::Debug for PendingHandshake {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingHandshake")
+            .field("local_index", &self.local_index)
+            .field("suite_id", &self.suite_id)
+            .field("ephemeral_x25519", &"<redacted>")
+            .field("mlkem_dk", &"<redacted>")
+            .finish()
+    }
+}
+
 /// High-level event produced when a packet is processed by [`SessionEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiveEvent {

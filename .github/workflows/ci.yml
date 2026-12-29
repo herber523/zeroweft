@@ -44,6 +44,8 @@ jobs:
         # - RUSTSEC-2026-0620: curve25519-dalek 4.1.4 (latest 4.x release; no upstream 4.x patch yet).
         # Review by 2027-03-31.
         run: cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
+      - name: Run cargo deny
+        uses: EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b # v2
 
   # Stage 2: gated on Linux tests passing
   nat-matrix:

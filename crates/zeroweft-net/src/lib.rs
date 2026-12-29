@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Async UDP transport, peer routing, endpoint cache, signed revocation
 //! enforcement, pluggable discovery (DHT + Nostr + Multi), blind relay fallback,
 //! and tunnel event loop.
