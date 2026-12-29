@@ -85,6 +85,12 @@ pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_REASSEMBLERS: usize = 256;
 const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
+/// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
+const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
+const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
+/// A relay sender must have authenticated traffic this recently; endpoint match alone
+/// (spoofable UDP source) is not enough for a peer that went silent long ago.
+const RELAY_SENDER_AUTH_MAX_AGE: Duration = Duration::from_secs(180);
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
 
@@ -222,6 +228,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
     gossip_reassemblers: HashMap<NodeId, BlocklistGossipReassembler>,
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
+    relay_rates: HashMap<NodeId, (Instant, u32, u64)>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
@@ -358,6 +365,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             relay_reassemblers: HashMap::new(),
             gossip_reassemblers: HashMap::new(),
             ip_chunk_rates: HashMap::new(),
+            relay_rates: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
             enable_peer_relay: config.enable_peer_relay,
@@ -1169,6 +1177,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
     }
 
+    fn allow_relay_forward(&mut self, sender: NodeId, bytes: usize, now: Instant) -> bool {
+        let entry = self.relay_rates.entry(sender).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 0, 0);
+        }
+        if entry.1 >= MAX_RELAY_PACKETS_PER_PEER_PER_SEC
+            || entry.2.saturating_add(bytes as u64) > MAX_RELAY_BYTES_PER_PEER_PER_SEC
+        {
+            return false;
+        }
+        entry.1 += 1;
+        entry.2 += bytes as u64;
+        true
+    }
+
     async fn handle_peer_relay_packet(&mut self, packet: &[u8], src: SocketAddr) {
         if packet.len() <= PEER_RELAY_HEADER_LEN || packet.len() > UDP_BUF_SIZE {
             return;
@@ -1177,6 +1200,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
         let inner = &packet[PEER_RELAY_HEADER_LEN..];
+        // 1-hop iron rule: never relay a PeerRelay frame. Relay-over-relay would
+        // allow forwarding loops and packet storms from a misconfigured mesh.
+        if inner.first() == Some(&(PacketType::PeerRelay as u8)) {
+            return;
+        }
 
         let Some(sender_id) = self.peers.node_id_by_endpoint(src) else {
             return;
@@ -1187,11 +1215,15 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         // Peer-as-Relay blind forwarding: if enabled and sender is an authenticated peer,
         // rewrite the 32-byte header from dst_node_id to sender_id and forward opaque bytes.
-        let sender_authed = self
-            .peers
-            .get(&sender_id)
-            .is_some_and(|p| p.last_authenticated_rx.is_some());
-        if self.enable_peer_relay && sender_authed {
+        let now = Instant::now();
+        let sender_authed = self.peers.get(&sender_id).is_some_and(|p| {
+            p.last_authenticated_rx
+                .is_some_and(|t| now.duration_since(t) <= RELAY_SENDER_AUTH_MAX_AGE)
+        });
+        if self.enable_peer_relay
+            && sender_authed
+            && self.allow_relay_forward(sender_id, packet.len(), now)
+        {
             if let Some(dst_ep) = self.peers.get(&peer_id).and_then(|p| p.endpoint) {
                 let framed = encode_peer_relay(&sender_id, inner);
                 let _ = send_udp(&self.socket, &framed, dst_ep).await;
