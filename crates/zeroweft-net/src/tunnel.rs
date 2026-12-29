@@ -95,6 +95,8 @@ const COOKIE_TTL: Duration = Duration::from_secs(120);
 const MAX_REASSEMBLERS: usize = 256;
 const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
+const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 /// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
 const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
 const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
@@ -232,6 +234,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     announce_addrs: Vec<SocketAddr>,
     enable_stun: bool,
     reflexive_addr: Option<SocketAddr>,
+    last_stun_retry: Option<Instant>,
     upnp_addr: Option<SocketAddr>,
     upnp_lease: Option<UpnpLease>,
     last_upnp_renewal: Option<Instant>,
@@ -399,6 +402,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             announce_addrs: config.announce_addrs,
             enable_stun: config.enable_stun,
             reflexive_addr: None,
+            last_stun_retry: None,
             upnp_addr: None,
             upnp_lease: None,
             last_upnp_renewal: None,
@@ -1314,8 +1318,40 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        // Publish our own candidate endpoints on startup, periodically, or when a peer goes stale
-        // (rate-limited by republish_cooldown).
+        // If any established peer is currently relayed and STUN failed earlier (e.g. UDP was
+        // blocked at startup), retry STUN every 5s and immediately republish on success so
+        // both sides can punch back to direct UDP once UDP unblocks.
+        let any_relayed = ids.iter().any(|id| {
+            !self.is_revoked(id)
+                && self.peers.get(id).is_some_and(|p| {
+                    p.engine.is_established()
+                        && p.endpoint.is_none()
+                        && (self.relay.is_some() || self.peer_relay_target(id).is_some())
+                })
+        });
+        let mut stun_recovered = false;
+        if any_relayed
+            && self.enable_stun
+            && self.announce_addrs.is_empty()
+            && self.reflexive_addr.is_none()
+            && self
+                .last_stun_retry
+                .is_none_or(|t| now.duration_since(t) >= RELAY_STUN_RETRY_INTERVAL)
+        {
+            self.last_stun_retry = Some(now);
+            let stun_list = stun_servers_from_env();
+            let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
+            if let Some(ep) =
+                discover_reflexive_addr(&self.socket, &stun_refs, DEFAULT_STUN_TIMEOUT).await
+            {
+                println!("stun: recovered reflexive endpoint {ep}");
+                self.reflexive_addr = Some(ep);
+                stun_recovered = true;
+            }
+        }
+
+        // Publish our own candidate endpoints on startup, periodically, when STUN recovers
+        // while relayed, or when a peer goes stale (rate-limited by republish_cooldown).
         let due_periodic = self
             .last_publish
             .is_none_or(|t| now.duration_since(t) >= self.periodic_republish_interval);
@@ -1323,8 +1359,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             && self
                 .last_publish
                 .is_none_or(|t| now.duration_since(t) >= self.republish_cooldown);
-        if due_periodic || due_stale_republish {
-            if self.enable_stun && self.announce_addrs.is_empty() && self.last_publish.is_some() {
+        if due_periodic || due_stale_republish || stun_recovered {
+            if self.enable_stun
+                && self.announce_addrs.is_empty()
+                && self.last_publish.is_some()
+                && !stun_recovered
+            {
                 let stun_list = stun_servers_from_env();
                 let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
                 if let Some(ep) =
@@ -1380,9 +1420,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 .unwrap_or_default()
                 .as_secs();
             let needs_lookup = self.peers.get(&node_id).is_some_and(|p| {
-                let wait = lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval);
-                let needs_direct =
-                    !p.engine.is_established() || (p.endpoint.is_none() && has_relay);
+                let on_relay = p.engine.is_established() && p.endpoint.is_none() && has_relay;
+                let wait = if on_relay {
+                    RELAY_LOOKUP_INTERVAL
+                } else {
+                    lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval)
+                };
+                let needs_direct = !p.engine.is_established() || on_relay;
                 needs_direct
                     && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
                     && p.last_discovery_lookup
