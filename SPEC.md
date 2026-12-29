@@ -45,7 +45,7 @@ Offset  Size   Field
 37      32     initiator_static_x25519
 69      32     ephemeral_x25519
 101     1184   mlkem_ek (ML-KEM-768 / FIPS 203 encapsulation key)
-1285    8      timestamp_ms (u64 BE, strictly monotonic per peer)
+1285    8      timestamp_ns (u64 BE, Unix nanoseconds, strictly monotonic per peer like TAI64N)
 1293    64     signature (Ed25519 by initiator)
 1357    16     mac1 (BLAKE3 keyed MAC under responder NodeID)
 ```
