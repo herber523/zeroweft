@@ -85,6 +85,7 @@ pub struct SessionEngine {
     previous: Option<SessionSlot>,
     pending: Option<PendingHandshake>,
     reassembler: ChunkReassembler,
+    last_hs_ts: Option<u64>,
     next_msg_id: u16,
     next_index: u32,
 }
@@ -98,6 +99,7 @@ impl SessionEngine {
             previous: None,
             pending: None,
             reassembler: ChunkReassembler::default(),
+            last_hs_ts: None,
             next_msg_id: 1,
             next_index: 1,
         }
@@ -280,6 +282,14 @@ impl SessionEngine {
         if !self.peer.verify(&sig_input, sig) {
             return ReceiveOutcome::silent();
         }
+        // Reject replayed HS_INIT messages with non-increasing timestamps.
+        if self
+            .last_hs_ts
+            .is_some_and(|prev| init.timestamp_ms <= prev)
+        {
+            return ReceiveOutcome::silent();
+        }
+        self.last_hs_ts = Some(init.timestamp_ms);
 
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes((&init.mlkem_ek).into());
         let Ok((mlkem_ct, mlkem_ss)) = ek.encapsulate(&mut *rng) else {
