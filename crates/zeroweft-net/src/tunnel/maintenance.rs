@@ -416,16 +416,15 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             }
         }
 
-        // If any established peer is currently relayed and STUN failed earlier (e.g. UDP was
-        // blocked at startup), retry STUN every 5s and immediately republish on success so
-        // both sides can punch back to direct UDP once UDP unblocks.
+        // If any established peer has no direct UDP endpoint (relayed or relay just died)
+        // and STUN failed earlier (e.g. UDP was blocked at startup), retry STUN every 5s and
+        // immediately republish on success so both sides can punch to direct UDP.
         let any_relayed = ids.iter().any(|id| {
             !self.is_revoked(id)
-                && self.peers.get(id).is_some_and(|p| {
-                    p.engine.is_established()
-                        && p.endpoint.is_none()
-                        && (self.relay.is_some() || self.peer_relay_target(id).is_some())
-                })
+                && self
+                    .peers
+                    .get(id)
+                    .is_some_and(|p| p.engine.is_established() && p.endpoint.is_none())
         });
         if any_relayed
             && self.enable_stun
@@ -470,14 +469,14 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
 
             let needs_lookup = !self.lookup_in_flight.contains(&node_id)
                 && self.peers.get(&node_id).is_some_and(|p| {
-                    let on_relay = p.engine.is_established() && p.endpoint.is_none() && has_relay;
-                    let wait = if on_relay {
+                    let no_direct = p.engine.is_established() && p.endpoint.is_none();
+                    let wait = if no_direct {
                         RELAY_LOOKUP_INTERVAL
                     } else {
                         lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval)
                     };
                     let suspect = p.path_suspect_since.is_some();
-                    let needs_direct = !p.engine.is_established() || on_relay || suspect;
+                    let needs_direct = !p.engine.is_established() || no_direct || suspect;
                     needs_direct
                         && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
                         && p.last_discovery_lookup
@@ -597,9 +596,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         outbound.push((endpoint, ka));
                     }
                 }
-            } else if has_relay {
+            } else {
                 // ICE-style direct UDP upgrade: keep probing candidate UDP endpoints with
-                // authenticated Keepalives so an incoming reply promotes the peer off the relay.
+                // authenticated Keepalives whenever we lack a direct endpoint — even if the
+                // relay disconnected — so an incoming reply promotes the peer to direct UDP.
                 if !peer.candidate_endpoints.is_empty()
                     && peer
                         .last_handshake_attempt
@@ -612,24 +612,26 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         }
                     }
                 }
-                if !peer.engine.has_pending_handshake()
-                    && peer
-                        .established_at
-                        .is_some_and(|t| now.duration_since(t) >= self.rekey_interval)
-                {
-                    peer.last_handshake_attempt = Some(now);
-                    peer.last_tx = Some(now);
-                    for pkt in peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng) {
-                        relay_outbound.push((node_id, pkt));
-                    }
-                }
-                if peer
-                    .last_tx
-                    .is_none_or(|t| now.duration_since(t) >= self.keepalive_interval)
-                {
-                    if let Ok(ka) = peer.engine.make_keepalive() {
+                if has_relay {
+                    if !peer.engine.has_pending_handshake()
+                        && peer
+                            .established_at
+                            .is_some_and(|t| now.duration_since(t) >= self.rekey_interval)
+                    {
+                        peer.last_handshake_attempt = Some(now);
                         peer.last_tx = Some(now);
-                        relay_outbound.push((node_id, ka));
+                        for pkt in peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng) {
+                            relay_outbound.push((node_id, pkt));
+                        }
+                    }
+                    if peer
+                        .last_tx
+                        .is_none_or(|t| now.duration_since(t) >= self.keepalive_interval)
+                    {
+                        if let Ok(ka) = peer.engine.make_keepalive() {
+                            peer.last_tx = Some(now);
+                            relay_outbound.push((node_id, ka));
+                        }
                     }
                 }
             }
