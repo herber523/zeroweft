@@ -64,3 +64,4 @@ Current measures (no third-party audit yet):
   ```
 
 - **Known gaps:** No independent cryptographic audit, no formal verification of the handshake, no reproducible-build guarantee, and no paid bug bounty. These are tracked as future work; do not treat zeroweft as audited security software.
+- **Tracked upstream advisories:** `RUSTSEC-2026-0387` (transitive via `k256 0.13.4`, ephemeral NIP-01 Nostr signing only) and `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.4`, no upstream 4.x patch yet) are temporarily ignored in `.cargo/audit.toml` and CI until 2027-03-31, tracked in [Issue #6](https://github.com/herber523/zeroweft/issues/6).
