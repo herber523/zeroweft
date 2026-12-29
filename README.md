@@ -52,7 +52,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p zw-cli
 ```
 
-CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, Windows (and macOS on `main` pushes), plus `cargo audit`, a 15-case 5-netns Linux NAT Matrix (including `UDP Blocked → Unblocked` ICE upgrade, mapping loss, relay death, and zero-server auto Peer-Relay), and 10s-per-target libFuzzer smoke tests (`fuzz_wire_parse`, `fuzz_discovery_parse`, `fuzz_blocklist_parse`, `fuzz_cert_parse`, `fuzz_roster_parse`).
+CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, Windows (and macOS on `main` pushes), plus `cargo audit`, `cargo-deny` (`deny.toml`), Python Wire v2 vector verification (`scripts/verify_vectors.py`), a 15-case 5-netns Linux NAT Matrix (including `UDP Blocked → Unblocked` ICE upgrade, mapping loss, relay death, and zero-server auto Peer-Relay), and 10s-per-target libFuzzer smoke tests across 8 fuzz targets (with 60s nightly runs in `fuzz-nightly.yml` and an OSS-Fuzz template under `fuzz/oss-fuzz/`). All four workspace crates compile with `#![forbid(unsafe_code)]`, secret zeroization on drop, and redacted `Debug` output.
 
 ## Quickstart (Zero-Config)
 
