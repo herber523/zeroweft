@@ -37,9 +37,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-audit
       - name: Run cargo audit
+        # Ignored advisories (keep in sync with .cargo/audit.toml):
+        # - RUSTSEC-2026-0387: transitive via k256 0.13.4 (ephemeral NIP-01 Nostr signing only;
+        #   no patched crypto-bigint 0.5.x release yet).
+        # - RUSTSEC-2026-0620: curve25519-dalek 4.1.4 (latest 4.x release; no upstream 4.x patch yet).
+        # Review by 2027-03-31.
         run: cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
   fuzz:
+    # 10s per target is a CI smoke test to catch obvious parser panics on every PR.
     name: Fuzz Smoke
     runs-on: ubuntu-latest
     steps:

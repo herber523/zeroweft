@@ -1,6 +1,8 @@
 //! Minimal zero-dependency best-effort UPnP IGD UDP port mapping helper.
 //!
-//! Strictly non-fatal: returns `None` on timeout or when no UPnP gateway responds.
+//! Validates SSDP `LOCATION` URLs against the responder's LAN IPv4 address
+//! to prevent LAN SSRF, verifies HTTP `200 OK` without SOAP faults, and supports
+//! best-effort `DeletePortMapping` cleanup on shutdown.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -19,9 +21,59 @@ MAN: \"ssdp:discover\"\r\n\
 MX: 1\r\n\
 ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
 
+/// Active best-effort UPnP IGD UDP port mapping lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpnpLease {
+    pub external_addr: SocketAddr,
+    pub gateway_host: String,
+    pub control_path: String,
+    pub internal_port: u16,
+}
+
+/// Validates an SSDP `LOCATION` URL against the SSDP responder's source IP.
+///
+/// Only accepts `http://<literal-private-ipv4>[:port]/<path>` where the host IP
+/// matches `ssdp_src`, preventing LAN SSRF and DNS rebinding.
+pub fn validate_ssdp_location(location: &str, ssdp_src: IpAddr) -> Option<(String, String)> {
+    let rest = location.trim().strip_prefix("http://")?;
+    let (authority, path_rest) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host_str, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 80u16),
+    };
+    let host_ip: Ipv4Addr = host_str.parse().ok()?;
+    if IpAddr::V4(host_ip) != ssdp_src {
+        return None;
+    }
+    if !host_ip.is_private()
+        || host_ip.is_loopback()
+        || host_ip.is_link_local()
+        || host_ip.is_unspecified()
+    {
+        return None;
+    }
+    Some((format!("{host_ip}:{port}"), path_rest))
+}
+
+/// Returns `true` only when the HTTP response is `200 OK` with no SOAP/UPnP fault.
+pub fn is_upnp_mapping_ok(http_resp: &str) -> bool {
+    let Some(status_line) = http_resp.lines().next() else {
+        return false;
+    };
+    let ok_status = status_line.starts_with("HTTP/1.") && status_line.contains(" 200 ");
+    if !ok_status {
+        return false;
+    }
+    let lower = http_resp.to_ascii_lowercase();
+    !lower.contains(":fault") && !lower.contains("<fault") && !lower.contains("upnperror")
+}
+
 /// Attempts to discover a UPnP IGD gateway, query its external IPv4 address,
 /// and request a best-effort UDP port mapping for `port`.
-pub async fn try_upnp_port_mapping(port: u16, timeout: Duration) -> Option<SocketAddr> {
+pub async fn try_upnp_port_mapping(port: u16, timeout: Duration) -> Option<UpnpLease> {
     if port == 0 {
         return None;
     }
@@ -31,18 +83,47 @@ pub async fn try_upnp_port_mapping(port: u16, timeout: Duration) -> Option<Socke
         .flatten()
 }
 
-async fn discover_and_map(port: u16) -> Option<SocketAddr> {
+/// Best-effort `DeletePortMapping` cleanup called on clean tunnel shutdown.
+pub async fn delete_port_mapping(lease: &UpnpLease, timeout: Duration) {
+    let soap_del = format!(
+        "<?xml version=\"1.0\"?>\
+<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+<s:Body><u:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+<NewRemoteHost></NewRemoteHost>\
+<NewExternalPort>{}</NewExternalPort>\
+<NewProtocol>UDP</NewProtocol>\
+</u:DeletePortMapping></s:Body></s:Envelope>",
+        lease.external_addr.port()
+    );
+    let _ = tokio::time::timeout(
+        timeout,
+        http_request(
+            &lease.gateway_host,
+            "POST",
+            &lease.control_path,
+            Some("urn:schemas-upnp-org:service:WANIPConnection:1#DeletePortMapping"),
+            &soap_del,
+        ),
+    )
+    .await;
+}
+
+async fn discover_and_map(port: u16) -> Option<UpnpLease> {
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let target: SocketAddr = SSDP_MULTICAST.parse().ok()?;
     sock.send_to(MSEARCH_REQ.as_bytes(), target).await.ok()?;
 
     let mut buf = [0u8; 2048];
-    let (n, _) = sock.recv_from(&mut buf).await.ok()?;
+    let (n, ssdp_src) = sock.recv_from(&mut buf).await.ok()?;
     let resp = std::str::from_utf8(&buf[..n]).ok()?;
     let location = extract_header(resp, "location")?;
-    let (host, path) = parse_http_url(&location)?;
+    let (gateway_host, desc_path) = validate_ssdp_location(&location, ssdp_src.ip())?;
 
-    let desc = http_request(&host, "GET", &path, None, "").await?;
+    let (desc, local_ip) = http_request(&gateway_host, "GET", &desc_path, None, "").await?;
+    let IpAddr::V4(internal_client) = local_ip else {
+        return None;
+    };
     let control_path = extract_xml_tag(&desc, "controlURL")?;
     let ctrl_path = if control_path.starts_with('/') {
         control_path
@@ -56,14 +137,17 @@ async fn discover_and_map(port: u16) -> Option<SocketAddr> {
 s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
 <s:Body><u:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/>\
 </s:Body></s:Envelope>";
-    let ip_resp = http_request(
-        &host,
+    let (ip_resp, _) = http_request(
+        &gateway_host,
         "POST",
         &ctrl_path,
         Some("urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress"),
         soap_ip,
     )
     .await?;
+    if !is_upnp_mapping_ok(&ip_resp) {
+        return None;
+    }
     let ext_ip: Ipv4Addr = extract_xml_tag(&ip_resp, "NewExternalIPAddress")?
         .trim()
         .parse()
@@ -81,22 +165,30 @@ s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
 <NewExternalPort>{port}</NewExternalPort>\
 <NewProtocol>UDP</NewProtocol>\
 <NewInternalPort>{port}</NewInternalPort>\
-<NewInternalClient></NewInternalClient>\
+<NewInternalClient>{internal_client}</NewInternalClient>\
 <NewEnabled>1</NewEnabled>\
 <NewPortMappingDescription>zeroweft</NewPortMappingDescription>\
 <NewLeaseDuration>3600</NewLeaseDuration>\
 </u:AddPortMapping></s:Body></s:Envelope>"
     );
-    let _ = http_request(
-        &host,
+    let (map_resp, _) = http_request(
+        &gateway_host,
         "POST",
         &ctrl_path,
         Some("urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping"),
         &soap_map,
     )
-    .await;
+    .await?;
+    if !is_upnp_mapping_ok(&map_resp) {
+        return None;
+    }
 
-    Some(SocketAddr::new(IpAddr::V4(ext_ip), port))
+    Some(UpnpLease {
+        external_addr: SocketAddr::new(IpAddr::V4(ext_ip), port),
+        gateway_host,
+        control_path: ctrl_path,
+        internal_port: port,
+    })
 }
 
 fn extract_header(resp: &str, name: &str) -> Option<String> {
@@ -108,12 +200,6 @@ fn extract_header(resp: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn parse_http_url(url: &str) -> Option<(String, String)> {
-    let rest = url.strip_prefix("http://")?;
-    let (host, path) = rest.split_once('/')?;
-    Some((host.to_string(), format!("/{path}")))
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -130,8 +216,9 @@ async fn http_request(
     path: &str,
     soap_action: Option<&str>,
     body: &str,
-) -> Option<String> {
+) -> Option<(String, IpAddr)> {
     let mut stream = TcpStream::connect(host).await.ok()?;
+    let local_ip = stream.local_addr().ok()?.ip();
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
@@ -147,5 +234,5 @@ async fn http_request(
 
     let mut resp = Vec::new();
     let _ = stream.read_to_end(&mut resp).await;
-    String::from_utf8(resp).ok()
+    Some((String::from_utf8(resp).ok()?, local_ip))
 }

@@ -51,9 +51,9 @@ Offset  Size   Field
 ```
 
 - **Signature payload:** `BLAKE3("zeroweft-v1-hs-init-sig" || responder_node_id || HS_INIT[0..1293])`.
-  Binds both static `NodeID`s, `sender_index`, `ephemeral_x25519`, `mlkem_ek`, and `timestamp_ms`.
+  Binds both static `NodeID`s, `sender_index`, `ephemeral_x25519`, `mlkem_ek`, and `timestamp_ns`.
 - **MAC1:** `BLAKE3_keyed(key = BLAKE3("zeroweft-v1-mac1" || responder_node_id), msg = HS_INIT[0..1357])[0..16]`.
-- **Replay protection:** After MAC1, identity, and signature verification succeed, the responder requires `timestamp_ms > last_hs_ts` for that peer.
+- **Replay protection:** After MAC1 and peer identity checks pass, the responder rejects `timestamp_ns <= last_hs_ts` before Ed25519 verification, and updates `last_hs_ts = timestamp_ns` only after Ed25519 verification succeeds.
 
 ### `HS_RESP` (`msg_type = 0x02`, total = `1241 B`)
 

@@ -26,7 +26,7 @@ use crate::relay::RelayClient;
 use crate::stun::{
     discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
 };
-use crate::upnp::{try_upnp_port_mapping, DEFAULT_UPNP_TIMEOUT};
+use crate::upnp::{delete_port_mapping, try_upnp_port_mapping, UpnpLease, DEFAULT_UPNP_TIMEOUT};
 
 /// Default keepalive interval for idle established sessions.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -192,6 +192,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     enable_stun: bool,
     reflexive_addr: Option<SocketAddr>,
     upnp_addr: Option<SocketAddr>,
+    upnp_lease: Option<UpnpLease>,
     last_publish: Option<Instant>,
     last_published_ts: u64,
     discovery_interval: Duration,
@@ -251,7 +252,16 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        let peers = PeerTable::new(&config.identity, config.peers);
+        let mut peers = PeerTable::new(&config.identity, config.peers);
+        // Restore persisted monotonic HS_INIT timestamp floor per peer to prevent
+        // replaying pre-restart handshakes.
+        for node_id in peers.peer_ids() {
+            if let Some(ts) = cache.get_last_hs_ts(&node_id) {
+                if let Some(peer) = peers.get_mut(&node_id) {
+                    peer.engine.set_last_hs_ts(ts);
+                }
+            }
+        }
         Self {
             identity: config.identity,
             tun,
@@ -262,6 +272,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             enable_stun: config.enable_stun,
             reflexive_addr: None,
             upnp_addr: None,
+            upnp_lease: None,
             last_publish: None,
             last_published_ts: 0,
             discovery_interval: config.discovery_interval,
@@ -357,9 +368,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 println!("stun: no reflexive endpoint discovered (offline or blocked)");
             }
             if let Ok(local) = self.socket.local_addr() {
-                if let Some(ep) = try_upnp_port_mapping(local.port(), DEFAULT_UPNP_TIMEOUT).await {
-                    println!("upnp: mapped external endpoint {ep}");
-                    self.upnp_addr = Some(ep);
+                if let Some(lease) = try_upnp_port_mapping(local.port(), DEFAULT_UPNP_TIMEOUT).await
+                {
+                    println!("upnp: mapped external endpoint {}", lease.external_addr);
+                    self.upnp_addr = Some(lease.external_addr);
+                    self.upnp_lease = Some(lease);
                 }
             }
         }
@@ -370,6 +383,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
+                    if let Some(ref lease) = self.upnp_lease {
+                        delete_port_mapping(lease, DEFAULT_UPNP_TIMEOUT).await;
+                    }
                     if let Some(ref path) = self.endpoint_cache_path {
                         let _ = self.endpoint_cache.save(path);
                     }
@@ -585,6 +601,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     peer.candidate_endpoints.clear();
+                    if let Some(ts) = peer.engine.last_hs_ts() {
+                        self.endpoint_cache.set_last_hs_ts(node_id, ts);
+                    }
                 }
                 if !outcome.outbound.is_empty() {
                     peer.last_tx = Some(now);

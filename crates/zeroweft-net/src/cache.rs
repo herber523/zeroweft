@@ -1,4 +1,4 @@
-//! Lightweight persistent endpoint cache (`NodeID -> SocketAddr`).
+//! Lightweight persistent endpoint & handshake timestamp cache.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,10 +8,12 @@ use std::path::Path;
 
 use zeroweft_core::NodeId;
 
-/// Persists the last known working UDP endpoint for each peer NodeID across restarts.
+/// Persists the last known working UDP endpoint and monotonic `HS_INIT` timestamp
+/// per peer `NodeId` across restarts (backwards-compatible with 2-column files).
 #[derive(Debug, Default, Clone)]
 pub struct EndpointCache {
     entries: BTreeMap<NodeId, SocketAddr>,
+    last_hs_ts: BTreeMap<NodeId, u64>,
 }
 
 impl EndpointCache {
@@ -19,7 +21,7 @@ impl EndpointCache {
         Self::default()
     }
 
-    /// Loads cached endpoints from `path`. Missing files return an empty cache.
+    /// Loads cached endpoints and replay-guard timestamps from `path`.
     pub fn load(path: &Path) -> io::Result<Self> {
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
@@ -28,28 +30,38 @@ impl EndpointCache {
         };
 
         let mut entries = BTreeMap::new();
+        let mut last_hs_ts = BTreeMap::new();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((hex_id, addr_str)) = line.split_once(' ') else {
+            let mut parts = line.split_whitespace();
+            let (Some(hex_id), Some(addr_str)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            let Ok(raw_id) = hex::decode(hex_id.trim()) else {
+            let Ok(raw_id) = hex::decode(hex_id) else {
                 continue;
             };
             let Ok(node_id): Result<NodeId, _> = raw_id.try_into() else {
                 continue;
             };
-            if let Ok(addr) = addr_str.trim().parse::<SocketAddr>() {
+            if let Ok(addr) = addr_str.parse::<SocketAddr>() {
                 entries.insert(node_id, addr);
             }
+            if let Some(ts_str) = parts.next() {
+                if let Ok(ts) = ts_str.parse::<u64>() {
+                    last_hs_ts.insert(node_id, ts);
+                }
+            }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            last_hs_ts,
+        })
     }
 
-    /// Atomically saves cached endpoints to `path`.
+    /// Atomically saves cached endpoints and timestamps to `path`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -57,11 +69,16 @@ impl EndpointCache {
             }
         }
 
-        let mut buf = String::from("# zeroweft endpoint cache (node_id socket_addr)\n");
+        let mut buf =
+            String::from("# zeroweft endpoint cache (node_id socket_addr [last_hs_ts])\n");
         for (node_id, addr) in &self.entries {
             buf.push_str(&hex::encode(node_id));
             buf.push(' ');
             buf.push_str(&addr.to_string());
+            if let Some(ts) = self.last_hs_ts.get(node_id) {
+                buf.push(' ');
+                buf.push_str(&ts.to_string());
+            }
             buf.push('\n');
         }
 
@@ -76,6 +93,17 @@ impl EndpointCache {
 
     pub fn set(&mut self, node_id: NodeId, addr: SocketAddr) {
         self.entries.insert(node_id, addr);
+    }
+
+    pub fn get_last_hs_ts(&self, node_id: &NodeId) -> Option<u64> {
+        self.last_hs_ts.get(node_id).copied()
+    }
+
+    pub fn set_last_hs_ts(&mut self, node_id: NodeId, ts: u64) {
+        let entry = self.last_hs_ts.entry(node_id).or_insert(0);
+        if ts > *entry {
+            *entry = ts;
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &SocketAddr)> {

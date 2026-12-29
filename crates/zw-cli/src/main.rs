@@ -72,9 +72,9 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Join a peer using a zw://v1/<node_id>/<network_secret>/<epoch> invite URI
+    /// Join a peer using a zw://v1/<node_id>/<network_secret>/<epoch> invite URI (or `-` for stdin)
     Join {
-        /// Invite URI produced by `zw invite`
+        /// Invite URI produced by `zw invite`, or `-` to read from stdin
         uri: String,
         /// Optional friendly peer alias
         #[arg(short, long)]
@@ -315,6 +315,9 @@ fn cmd_invite(config: Option<PathBuf>) -> Result<(), String> {
     let secret = parse_network_secret(&cfg.discovery)?
         .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
     let epoch = cfg.discovery.network_epoch;
+    eprintln!(
+        "warning: this invite URI contains network_secret; avoid shell history, logs, or screenshots (bump network_epoch to rotate)."
+    );
     println!(
         "zw://v1/{}/{}/{}",
         hex::encode(identity.node_id()),
@@ -325,7 +328,16 @@ fn cmd_invite(config: Option<PathBuf>) -> Result<(), String> {
 }
 
 fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> Result<(), String> {
-    let rest = uri.trim().strip_prefix("zw://v1/").ok_or_else(|| {
+    let raw_uri = if uri == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(|e| format!("failed to read invite URI from stdin: {e}"))?;
+        buf
+    } else {
+        uri
+    };
+    let rest = raw_uri.trim().strip_prefix("zw://v1/").ok_or_else(|| {
         "invalid invite URI: expected zw://v1/<node_id>/<secret>/<epoch>".to_string()
     })?;
     let mut parts = rest.split('/');

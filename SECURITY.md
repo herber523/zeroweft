@@ -16,6 +16,8 @@ Please report suspected vulnerabilities privately via GitHub Security Advisories
 - **Stateless UDP DoS & replay attacks:** Handshake messages require a valid WireGuard-style BLAKE3 `MAC1` keyed by the recipient's `NodeID`; invalid messages are dropped silently. Data frames enforce a 64-bit sliding anti-replay window checked before AEAD decryption and committed only after authentication succeeds.
 - **Revoked or stolen peer keys:** Peers listed in a verified `SignedBlocklist` are blocked from handshaking (even when a cached Tier 0 endpoint exists), and active sessions are immediately torn down when a newer blocklist is applied.
 - **Local multi-user key leakage:** On Unix systems, `zw-cli` writes `node.toml` with mode `0600` and refuses to load configs with group/other permission bits (`mode & 0o077 != 0`).
+- **Invite URI handling:** `zw invite` prints a warning to `stderr` because the URI embeds `network_secret`; pass `zw join -` to read the URI from `stdin` and keep it out of shell history.
+- **Cross-restart handshake replay protection:** `last_hs_ts` is persisted per peer in the endpoint cache file so restarting a node does not allow replaying pre-restart `HS_INIT` packets.
 
 ### Out-of-Scope Threats
 
