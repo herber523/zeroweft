@@ -562,8 +562,14 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>) -> Result<(), String>
         .collect();
     if let Some(pos) = lines.iter().position(|l| l.trim() == "[discovery]") {
         let fields = [
-            format!("delegation_path = \"{}\"", delegation_path.display()),
-            format!("node_cert_path = \"{}\"", cert_path.display()),
+            format!(
+                "delegation_path = {}",
+                toml::Value::String(delegation_path.to_string_lossy().into_owned())
+            ),
+            format!(
+                "node_cert_path = {}",
+                toml::Value::String(cert_path.to_string_lossy().into_owned())
+            ),
             format!("admin_pubkey = \"{}\"", hex::encode(admin_id)),
             format!("network_epoch = {epoch}"),
             format!("network_secret = \"{}\"", hex::encode(secret)),
