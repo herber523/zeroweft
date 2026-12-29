@@ -15,30 +15,32 @@ crates/
 │                    # - Single Ed25519 identity -> derived X25519 + deterministic v4/v6 IPs
 │                    # - Hybrid KEM: X25519 + ML-KEM-768 (FIPS 203 algorithm)
 │                    # - Data plane AEAD: ChaCha20Poly1305
-│                    # - KDF / MAC1 / MAC2 CookieReply (0x04, 37 B, 0.027x amplification)
+│                    # - Wire v2 HS_INIT (suite_id 0x01 + mac2 stateless CookieReply 0x04 retry)
 │                    # - Pre-signature monotonic timestamp_ns replay guard (persisted to disk)
 │                    # - 64-bit sliding replay window + zero-drop in-band rekey
-│                    # - SignedBlocklist (versioned, anti-rollback, paginated gossip)
-│                    # - NodeCert + paged SignedRoster (BEP 44 <= 950 B, anti-rollback)
+│                    # - SignedBlocklist (versioned, anti-rollback, paginated gossip <= 64 pages)
+│                    # - NodeCert, DelegationCert & paged SignedRoster (BEP 44 <= 950 B)
 ├── zeroweft-tun/    # Async L3 TUN abstraction (tun-rs, default MTU 1280)
 │                    # - AsyncTun trait (RealTun dual-stack IPv4+IPv6 w/ v4 fallback + MockTun)
 ├── zeroweft-net/    # Dual-stack UDP transport, discovery, NAT traversal & self-healing
-│                    # - PeerTable (longest-prefix allowed_ips, auto fd7a::/128, cert/roster sync)
-│                    # - EndpointCache (persistent Tier 0 endpoint + last_hs_ts + roster version)
+│                    # - PeerTable (cryptokey routing src/dst check, random u32 session indices)
+│                    # - EndpointCache (persistent endpoint + last_hs_ts + roster ver + claims)
 │                    # - MultiDiscovery: Mainline DHT (BEP 44) + Nostr WSS (kind 30078)
 │                    # - AEAD-encrypted PeerAnnouncement + blinded d/t tags + network_epoch
 │                    # - Candidate priority: host -> explicit -> STUN reflexive -> UPnP IGD
 │                    # - Simultaneous UDP probing, authenticated roaming & Relay -> Direct upgrade
-│                    # - Peer-as-Relay (0x06) zero-knowledge forwarding + WebSocket blind relay
-│                    # - Live telemetry over 0600 Unix domain IPC socket (SUDO_UID/GID aware)
-└── zw-cli/          # `zw` binary (init, id, add, invite, join, up, status, top, keygen, relay, blocklist, cert)
+│                    # - Peer-as-Relay (0x06, 1-hop + quota) + Ed25519-authed WebSocket blind relay
+│                    # - Dynamic Roster/Blocklist/Claim gossip + stateless IPv4/IPv6 Port ACL
+│                    # - Live telemetry over 0600 Unix domain IPC socket + JSONL event log
+└── zw-cli/          # `zw` binary (init, id, add, invite, join, up, status, top, stats, doctor,
+                     #  hosts, share, party, keygen, relay, blocklist, cert)
 ```
 
 ## Install
 
 ### Prebuilt Binaries
 
-Download release archives and `SHA256SUMS.txt` for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases).
+Download release archives, `SHA256SUMS.txt`, and Sigstore keyless `.bundle` signatures (`cosign verify-blob`) for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases). Service templates (`systemd`, `launchd`), `Dockerfile`, and a Homebrew formula live under [`packaging/`](packaging/).
 
 ### Build from Source
 
@@ -48,7 +50,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p zw-cli
 ```
 
-CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, macOS, and Windows, plus `cargo audit` and 10s-per-target libFuzzer smoke tests (`fuzz_wire_parse`, `fuzz_discovery_parse`, `fuzz_blocklist_parse`).
+CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, macOS, and Windows, plus `cargo audit`, a 5-netns Linux NAT Matrix (`Cone↔Cone`, `Cone↔Symmetric`, `Symmetric↔Symmetric`, and `UDP Blocked → Unblocked` ICE upgrade), and 10s-per-target libFuzzer smoke tests (`fuzz_wire_parse`, `fuzz_discovery_parse`, `fuzz_blocklist_parse`, `fuzz_cert_parse`, `fuzz_roster_parse`).
 
 ## Quickstart (Zero-Config)
 
@@ -90,14 +92,14 @@ Admin creates a one-claim enrollment blob for a named member and sends it privat
 zw invite --enroll bob
 ```
 
-The new member pastes it once — identity, self-signed certificate (7 days, name pre-bound by admin), trust anchor, and `network_secret` are installed automatically, no config editing and no need to send a NodeID back:
+The new member pipes the compact `zw://e/<base64url>` (~260 chars) URI via stdin — identity, self-signed certificate (7 days, name pre-bound by admin), trust anchor, and `network_secret` are installed automatically, no config editing and no need to send a NodeID back:
 
 ```sh
-zw join <enrollment-blob>
+echo '<zw://e/...>' | zw join -
 sudo zw up
 ```
 
-Nodes that trust the admin pubkey admit the member dynamically when the certificate chain (admin → delegation → node) is presented during handshake; a gossip first-claim registry ensures only the first identity using a delegation is accepted network-wide.
+Nodes that trust the admin pubkey admit the member dynamically (over both direct UDP and relay paths) only after cryptographic proof-of-possession in `HS_INIT`; a persisted gossip first-claim registry ensures only the first identity using a delegation is accepted network-wide.
 
 ### 3. Bring up the tunnel
 
@@ -105,6 +107,10 @@ Nodes that trust the admin pubkey admit the member dynamically when the certific
 sudo zw up
 zw status     # live telemetry table via local 0600 IPC socket (static fallback when offline)
 zw top        # refreshes live topology/RTT/TX/RX view every 1s until Ctrl-C
+zw doctor     # diagnose 0600 perms, NAT type (Cone/Symmetric), Nostr latency, UPnP & IPC
+zw hosts sync # manage `# BEGIN ZEROWEFT` block in /etc/hosts (`ping bob.zw.internal`)
+zw share ./file.zip   # or `zw share :3000` — share over your mesh IP only (never 0.0.0.0)
+zw party host --name guest --udp-port 4445  # LAN game beacon forwarder + timed invite
 sudo zw up --event-log events.jsonl   # optional dogfooding state-transition log (metadata only)
 zw stats      # summarize events.jsonl: counts, discovery success rate, handshake RTT p95
 ```

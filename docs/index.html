@@ -559,7 +559,7 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
       <div class="stats">
         <div class="stat">
           <div class="stat-label">Handshake Size</div>
-          <div class="stat-value">1,373 B / 2 UDP chunks</div>
+          <div class="stat-value">1,390 B / 2 UDP chunks</div>
         </div>
         <div class="stat">
           <div class="stat-label">Data Frame Overhead</div>
@@ -616,8 +616,8 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
             <button class="copy-btn" type="button" data-copy="zw init">Copy</button>
           </div>
           <div class="cmd-row">
-            <code>zw join &lt;enrollment-blob&gt;</code>
-            <button class="copy-btn" type="button" data-copy="zw join <enrollment-blob>">Copy</button>
+            <code>echo '&lt;zw://e/...&gt;' | zw join -</code>
+            <button class="copy-btn" type="button" data-copy="echo '<zw://e/...>' | zw join -">Copy</button>
           </div>
           <div class="cmd-row">
             <code>sudo zw up</code>
@@ -625,7 +625,7 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
           </div>
         </div>
       </div>
-      <p class="sec-sub" style="margin-bottom:0;font-size:0.9rem;">Admin runs <code>zw invite --enroll bob</code> and sends the one-claim blob (valid 15 minutes) to the new member, who pastes it into <code>zw join</code> &mdash; identity, certificate, trust anchor and secret are installed in one step, no config editing, no back-and-forth. Then inspect links with <code>zw status</code> / <code>zw top</code>, or record dogfooding events with <code>zw up --event-log events.jsonl</code> and summarize via <code>zw stats</code>.</p>
+      <p class="sec-sub" style="margin-bottom:0;font-size:0.9rem;">Admin runs <code>zw invite --enroll bob</code> and sends the compact <code>zw://e/...</code> (~260 chars, valid 15 min) URI to the new member, who pipes it into <code>zw join -</code> &mdash; identity, certificate, trust anchor and secret are installed in one step, no config editing. Then run <code>zw status</code> / <code>zw top</code> / <code>zw doctor</code>, resolve peers via <code>.zw.internal</code>, or share files/ports with <code>zw share</code>.</p>
     </section>
 
     <section id="not">
@@ -655,20 +655,20 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
           </ul>
         </div>
         <div class="rm-card">
-          <div class="rm-ver rm-cur">v0.3 &mdash; Current</div>
+          <div class="rm-ver rm-cur">v0.3.1 &mdash; Current</div>
           <ul>
-            <li>Live <code>zw status</code> &amp; <code>zw top</code> IPC telemetry</li>
-            <li>Dual-stack IPv6 ULA (<code>fd7a::/16</code>) TUN</li>
-            <li>Peer-as-Relay (<code>0x06</code>) zero-knowledge forwarding</li>
-            <li><code>NodeCert</code>, paged <code>SignedRoster</code> &amp; paginated <code>BlocklistGossip</code></li>
+            <li>Wire v2 (<code>suite_id</code> + <code>mac2</code> Cookie retry) &amp; cryptokey routing</li>
+            <li>Dynamic Roster/Blocklist gossip &amp; relay <code>CertPresent</code></li>
+            <li><code>zw doctor</code>, <code>.zw.internal</code> hosts, Subnet/ACL, <code>zw share</code> &amp; <code>zw party</code></li>
+            <li>5-netns NAT Matrix CI &amp; Sigstore keyless release signing</li>
           </ul>
         </div>
         <div class="rm-card">
           <div class="rm-ver rm-next">v0.4 &mdash; Planned</div>
           <ul>
-            <li>MagicDNS local peer name resolution</li>
-            <li>Subnet routing / LAN exit nodes</li>
-            <li>OS packages (Homebrew, deb/rpm, Winget)</li>
+            <li>Core refactor (split <code>tunnel</code> &amp; <code>cli</code>, <code>toml_edit</code>)</li>
+            <li>Multi-network real-world dogfooding metrics</li>
+            <li>Published Homebrew Tap, apt repo &amp; mobile FFI</li>
           </ul>
         </div>
       </div>
