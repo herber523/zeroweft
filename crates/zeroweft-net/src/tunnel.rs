@@ -38,6 +38,15 @@ pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Default discovery publish/lookup interval.
 pub const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Default timeout after which a peer with no authenticated RX is treated as stale (~3 keepalives).
+pub const DEFAULT_STALE_PEER_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Default interval to re-probe STUN and re-publish announcements to keep DHT/Nostr fresh.
+pub const DEFAULT_PERIODIC_REPUBLISH_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Default cooldown rate-limiting STUN/publish bursts when multiple peers go stale.
+pub const DEFAULT_REPUBLISH_COOLDOWN: Duration = Duration::from_secs(30);
+
 const MAX_REASSEMBLERS: usize = 256;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
@@ -52,6 +61,9 @@ pub struct TunnelConfig {
     pub handshake_retry_interval: Duration,
     pub tick_interval: Duration,
     pub discovery_interval: Duration,
+    pub stale_peer_timeout: Duration,
+    pub periodic_republish_interval: Duration,
+    pub republish_cooldown: Duration,
     pub announce_addrs: Vec<SocketAddr>,
     pub enable_stun: bool,
     pub endpoint_cache_path: Option<PathBuf>,
@@ -70,6 +82,9 @@ impl TunnelConfig {
             handshake_retry_interval: DEFAULT_HANDSHAKE_RETRY_INTERVAL,
             tick_interval: DEFAULT_TICK_INTERVAL,
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
+            stale_peer_timeout: DEFAULT_STALE_PEER_TIMEOUT,
+            periodic_republish_interval: DEFAULT_PERIODIC_REPUBLISH_INTERVAL,
+            republish_cooldown: DEFAULT_REPUBLISH_COOLDOWN,
             announce_addrs: Vec::new(),
             enable_stun: false,
             endpoint_cache_path: None,
@@ -144,6 +159,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     reflexive_addr: Option<SocketAddr>,
     last_publish: Option<Instant>,
     discovery_interval: Duration,
+    stale_peer_timeout: Duration,
+    periodic_republish_interval: Duration,
+    republish_cooldown: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
     relay: Option<RelayClient>,
@@ -202,6 +220,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             reflexive_addr: None,
             last_publish: None,
             discovery_interval: config.discovery_interval,
+            stale_peer_timeout: config.stale_peer_timeout,
+            periodic_republish_interval: config.periodic_republish_interval,
+            republish_cooldown: config.republish_cooldown,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
             relay: None,
@@ -472,6 +493,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 peer.last_rx = Some(now);
+                peer.last_authenticated_rx = Some(now);
                 // First authenticated packet locks in the active path and updates EndpointCache.
                 if peer.endpoint != Some(src) {
                     peer.endpoint = Some(src);
@@ -506,11 +528,51 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             r.pending_count() > 0
         });
 
-        // Publish our own candidate endpoints periodically.
-        if self
+        let ids = self.peers.peer_ids();
+        let mut stale_detected = false;
+
+        // Detect stale peers (no authenticated RX beyond stale_peer_timeout) and reset them
+        // so STUN re-probe, announcement republish, discovery lookup, and fresh handshake fire.
+        for &node_id in &ids {
+            if self.is_revoked(&node_id) {
+                continue;
+            }
+            let is_stale = self.peers.get(&node_id).is_some_and(|p| {
+                p.last_authenticated_rx
+                    .is_some_and(|t| now.duration_since(t) > self.stale_peer_timeout)
+            });
+            if is_stale {
+                println!(
+                    "peer {} stale; re-probing STUN and re-running discovery",
+                    hex::encode(&node_id[..4])
+                );
+                self.peers.revoke_peer(node_id);
+                stale_detected = true;
+            }
+        }
+
+        // Publish our own candidate endpoints on startup, periodically, or when a peer goes stale
+        // (rate-limited by republish_cooldown).
+        let due_periodic = self
             .last_publish
-            .is_none_or(|t| now.duration_since(t) >= self.discovery_interval)
-        {
+            .is_none_or(|t| now.duration_since(t) >= self.periodic_republish_interval);
+        let due_stale_republish = stale_detected
+            && self
+                .last_publish
+                .is_none_or(|t| now.duration_since(t) >= self.republish_cooldown);
+        if due_periodic || due_stale_republish {
+            if self.enable_stun && self.announce_addrs.is_empty() && self.last_publish.is_some() {
+                if let Some(ep) = discover_reflexive_addr(
+                    &self.socket,
+                    DEFAULT_STUN_SERVERS,
+                    DEFAULT_STUN_TIMEOUT,
+                )
+                .await
+                {
+                    println!("stun: discovered reflexive endpoint {ep}");
+                    self.reflexive_addr = Some(ep);
+                }
+            }
             let mut addrs = Vec::new();
             if let Some(ref_ep) = self.reflexive_addr {
                 addrs.push(ref_ep);
@@ -540,7 +602,6 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             self.last_publish = Some(now);
         }
 
-        let ids = self.peers.peer_ids();
         let mut outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut relay_outbound: Vec<(NodeId, Vec<u8>)> = Vec::new();
         let has_relay = self.relay.is_some();
@@ -715,6 +776,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&src_node_id) {
                 peer.last_rx = Some(now);
+                peer.last_authenticated_rx = Some(now);
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                 }
