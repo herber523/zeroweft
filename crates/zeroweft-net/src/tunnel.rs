@@ -98,6 +98,43 @@ const MAX_RATE_LIMIT_IPS: usize = 512;
 const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum interval between path-recovery attempts for a suspect direct path.
+const PATH_RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long an established direct path may have unanswered TX before it is
+/// treated as suspect (e.g. NAT mapping destroyed / WAN address changed).
+/// Scaled from the stale timeout so tests with short timeouts still exercise
+/// recovery, capped at 8s so real recovery starts well before stale teardown.
+fn path_suspect_after(stale_peer_timeout: Duration) -> Duration {
+    (stale_peer_timeout / 8).clamp(Duration::from_millis(200), Duration::from_secs(8))
+}
+
+/// How long a suspect path may stay unanswered before downgrading to relay
+/// (when a relay is available). Direct probing continues after downgrade.
+fn path_downgrade_after(stale_peer_timeout: Duration) -> Duration {
+    (stale_peer_timeout / 6).clamp(Duration::from_millis(300), Duration::from_secs(12))
+}
+
+/// A direct path is suspect when we have sent traffic after the last
+/// authenticated RX and none of it was answered within `suspect_after`.
+/// Idle peers (no unanswered TX) never trigger this: keepalive cadence is
+/// slower than the suspect window and must not cause recovery churn.
+fn direct_path_suspect(
+    established: bool,
+    has_endpoint: bool,
+    last_authenticated_rx: Option<Instant>,
+    last_tx: Option<Instant>,
+    now: Instant,
+    suspect_after: Duration,
+) -> bool {
+    if !established || !has_endpoint {
+        return false;
+    }
+    let (Some(rx), Some(tx)) = (last_authenticated_rx, last_tx) else {
+        return false;
+    };
+    tx > rx && now.duration_since(rx) > suspect_after
+}
 /// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
 const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
 const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
@@ -1081,6 +1118,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
+                peer.path_suspect_since = None;
                 // First authenticated packet locks in the active path and updates EndpointCache.
                 if peer.endpoint != Some(src) {
                     peer.endpoint = Some(src);
@@ -1322,6 +1360,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         let ids = self.peers.peer_ids();
         let mut stale_detected = false;
+        let mut suspect_detected = false;
+        let suspect_after = path_suspect_after(self.stale_peer_timeout);
 
         // Detect stale peers (no authenticated RX beyond stale_peer_timeout) and reset them
         // so STUN re-probe, announcement republish, discovery lookup, and fresh handshake fire.
@@ -1349,6 +1389,53 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
                 self.peers.revoke_peer(node_id);
                 stale_detected = true;
+                continue;
+            }
+            // Two-stage recovery, stage 1: an established direct path with
+            // unanswered TX is suspect long before the stale teardown (75s).
+            // A destroyed NAT mapping / changed WAN address looks exactly
+            // like this, and the peer's NAT drops our packets from the new
+            // source address, so endpoint roaming never sees them. Trigger
+            // STUN re-probe + announcement republish (so the peer learns our
+            // new reflexive address), discovery re-lookup (so we learn
+            // theirs), and candidate handshake probing below.
+            let suspect = self.peers.get(&node_id).is_some_and(|p| {
+                direct_path_suspect(
+                    p.engine.is_established(),
+                    p.endpoint.is_some(),
+                    p.last_authenticated_rx,
+                    p.last_tx,
+                    now,
+                    suspect_after,
+                )
+            });
+            if suspect {
+                let attempt_due = self.peers.get(&node_id).is_some_and(|p| {
+                    p.last_path_recovery_attempt
+                        .is_none_or(|t| now.duration_since(t) >= PATH_RECOVERY_INTERVAL)
+                });
+                if attempt_due {
+                    println!(
+                        "peer {} direct path suspect; re-probing STUN, republishing, re-running discovery",
+                        hex::encode(&node_id[..4])
+                    );
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "peer_path_suspect",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
+                    if let Some(peer) = self.peers.get_mut(&node_id) {
+                        if peer.path_suspect_since.is_none() {
+                            peer.path_suspect_since = Some(now);
+                        }
+                        peer.last_path_recovery_attempt = Some(now);
+                        peer.last_discovery_lookup = None;
+                        peer.lookup_failures = 0;
+                        peer.candidate_endpoints.clear();
+                    }
+                    suspect_detected = true;
+                }
             }
         }
 
@@ -1393,7 +1480,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             && self
                 .last_publish
                 .is_none_or(|t| now.duration_since(t) >= self.republish_cooldown);
-        if due_periodic || due_stale_republish || stun_recovered {
+        let due_suspect_republish = suspect_detected
+            && self
+                .last_publish
+                .is_none_or(|t| now.duration_since(t) >= PATH_RECOVERY_INTERVAL);
+        if due_periodic || due_stale_republish || due_suspect_republish || stun_recovered {
             if self.enable_stun
                 && self.announce_addrs.is_empty()
                 && self.last_publish.is_some()
@@ -1460,7 +1551,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 } else {
                     lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval)
                 };
-                let needs_direct = !p.engine.is_established() || on_relay;
+                let suspect = p.path_suspect_since.is_some();
+                let needs_direct = !p.engine.is_established() || on_relay || suspect;
                 needs_direct
                     && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
                     && p.last_discovery_lookup
@@ -1477,10 +1569,17 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         now_secs,
                         self.max_announcement_age.as_secs(),
                     );
-                    let newer = self
-                        .peers
-                        .get(&node_id)
-                        .is_some_and(|p| p.last_announcement_ts.is_none_or(|t| ann.timestamp > t));
+                    let newer = self.peers.get(&node_id).is_some_and(|p| {
+                        p.last_announcement_ts.is_none_or(|t| ann.timestamp > t)
+                            // While the path is suspect, also accept a signed
+                            // announcement with the same timestamp if it carries
+                            // different candidates (peer republished within the
+                            // same second its address changed).
+                            || (p.path_suspect_since.is_some()
+                                && p.last_announcement_ts == Some(ann.timestamp)
+                                && ann.addrs != p.candidate_endpoints
+                                && !ann.addrs.is_empty())
+                    });
                     if ann.verify(&node_id) && fresh && newer {
                         println!(
                             "discovery: lookup {} found {} candidate(s): {:?}",
@@ -1559,6 +1658,52 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     }
                 }
             } else if let Some(endpoint) = peer.endpoint {
+                // Stage 1 probing: handshake (elicits a response, unlike a
+                // keepalive) to every candidate the re-lookup found, plus the
+                // current endpoint. A response from a new source address
+                // promotes it via endpoint roaming in apply_outcome.
+                if peer.path_suspect_since.is_some()
+                    && !peer.candidate_endpoints.is_empty()
+                    && peer
+                        .last_handshake_attempt
+                        .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
+                {
+                    peer.last_handshake_attempt = Some(now);
+                    peer.last_tx = Some(now);
+                    let chunks = peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng);
+                    let mut targets = peer.candidate_endpoints.clone();
+                    if !targets.contains(&endpoint) {
+                        targets.push(endpoint);
+                    }
+                    for addr in targets {
+                        if let Some(frame) = &cert_frame {
+                            outbound.push((addr, frame.clone()));
+                        }
+                        for pkt in &chunks {
+                            outbound.push((addr, pkt.clone()));
+                        }
+                    }
+                }
+                // Stage 2: suspect path still unanswered and a relay exists:
+                // downgrade so data flows via relay; the relayed branch keeps
+                // probing candidates for direct upgrade.
+                if has_relay
+                    && peer.path_suspect_since.is_some_and(|t| {
+                        now.duration_since(t) >= path_downgrade_after(self.stale_peer_timeout)
+                    })
+                {
+                    println!(
+                        "peer {} direct path still suspect; downgrading to relay",
+                        hex::encode(&node_id[..4])
+                    );
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "peer_path_downgrade_relay",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
+                    peer.endpoint = None;
+                }
                 if !peer.engine.has_pending_handshake()
                     && peer
                         .established_at
@@ -1914,6 +2059,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
+                peer.path_suspect_since = None;
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     handshake_completed = true;
@@ -2038,6 +2184,68 @@ mod tests {
     use ipnet::IpNet;
     use zeroweft_core::derive_node_ipv4;
     use zeroweft_tun::MockTun;
+
+    #[test]
+    fn direct_path_suspect_requires_unanswered_tx() {
+        let now = Instant::now();
+        let rx = now - Duration::from_secs(20);
+        let after = Duration::from_secs(8);
+        // Unanswered TX after last RX, past the suspect window: suspect.
+        assert!(direct_path_suspect(
+            true,
+            true,
+            Some(rx),
+            Some(rx + Duration::from_secs(1)),
+            now,
+            after
+        ));
+        // Idle peer: last TX before last RX (nothing unanswered): not suspect,
+        // even though RX is old. Keepalive cadence must not trigger recovery.
+        assert!(!direct_path_suspect(
+            true,
+            true,
+            Some(rx),
+            Some(rx - Duration::from_secs(1)),
+            now,
+            after
+        ));
+        // Within the suspect window: not yet.
+        assert!(!direct_path_suspect(
+            true,
+            true,
+            Some(now - Duration::from_secs(5)),
+            Some(now - Duration::from_secs(4)),
+            now,
+            after
+        ));
+        // Relayed / unestablished peers are handled by other paths.
+        assert!(!direct_path_suspect(
+            true,
+            false,
+            Some(rx),
+            Some(now),
+            now,
+            after
+        ));
+        assert!(!direct_path_suspect(
+            false,
+            true,
+            Some(rx),
+            Some(now),
+            now,
+            after
+        ));
+        // Suspect window scales with stale timeout but caps at 8s so recovery
+        // starts well before the 75s stale teardown.
+        assert_eq!(
+            path_suspect_after(DEFAULT_STALE_PEER_TIMEOUT),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            path_suspect_after(Duration::from_millis(400)),
+            Duration::from_millis(200)
+        );
+    }
 
     fn make_claim(id: [u8; 16], claimant: NodeId) -> Vec<u8> {
         let mut p = b"ZWCLAIM1".to_vec();
