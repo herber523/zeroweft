@@ -232,6 +232,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
     relay_rates: HashMap<NodeId, (Instant, u32, u64)>,
     event_log: Option<crate::event_log::EventLog>,
+    admin_pubkey: Option<NodeId>,
+    node_cert: Option<NodeCert>,
+    pending_certs: HashMap<NodeId, (NodeCert, Instant)>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
@@ -374,6 +377,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     .map_err(|e| tracing::warn!(error = %e, "event log disabled"))
                     .ok()
             }),
+            admin_pubkey: config.admin_pubkey,
+            node_cert: config.node_cert.clone(),
+            pending_certs: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
             enable_peer_relay: config.enable_peer_relay,
@@ -672,6 +678,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     let chunks = peer.engine.initiate_handshake(now_ns, &mut OsRng);
                     if !targets.is_empty() {
                         for addr in targets {
+                            if let Some(frame) = self.cert_frame() {
+                                to_send.push((addr, frame));
+                            }
                             for pkt in &chunks {
                                 to_send.push((addr, pkt.clone()));
                             }
@@ -714,8 +723,46 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             Some(PacketType::PeerRelay) => {
                 self.handle_peer_relay_packet(packet, src).await;
             }
+            Some(PacketType::CertPresent) => {
+                self.handle_cert_present(packet, src, now);
+            }
             Some(PacketType::CookieReply) | None => {}
         }
+    }
+
+    /// Verify an admin-signed NodeCert presentation and remember it briefly so
+    /// the following HS_INIT from an unknown peer can be admitted dynamically.
+    fn handle_cert_present(&mut self, packet: &[u8], _src: SocketAddr, now: Instant) {
+        let Some(admin_pk) = self.admin_pubkey else {
+            return;
+        };
+        let Ok(cert) = NodeCert::decode(&packet[1..]) else {
+            return;
+        };
+        if cert.node_id == self.identity.node_id() || self.is_revoked(&cert.node_id) {
+            return;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if !PeerTable::verify_peer_cert(&cert, &admin_pk, &cert.node_id, now_secs) {
+            return;
+        }
+        self.pending_certs
+            .retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(180));
+        if self.pending_certs.len() >= 64 && !self.pending_certs.contains_key(&cert.node_id) {
+            return;
+        }
+        self.pending_certs.insert(cert.node_id, (cert, now));
+    }
+
+    fn cert_frame(&self) -> Option<Vec<u8>> {
+        self.node_cert.as_ref().map(|c| {
+            let mut frame = vec![PacketType::CertPresent as u8];
+            frame.extend_from_slice(&c.encode());
+            frame
+        })
     }
 
     async fn handle_handshake_chunk(
@@ -746,7 +793,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
 
-        let Some(node_id) = self.resolve_handshake_peer(&raw) else {
+        let Some(node_id) = self.resolve_handshake_peer(&raw, src) else {
             return;
         };
         if self.is_revoked(&node_id) {
@@ -1051,6 +1098,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
             }
 
+            let cert_frame = self.cert_frame();
             let Some(peer) = self.peers.get_mut(&node_id) else {
                 continue;
             };
@@ -1069,6 +1117,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     if !targets.is_empty() {
                         // Probe all candidate endpoints simultaneously with the same HS_INIT.
                         for addr in targets {
+                            if let Some(frame) = &cert_frame {
+                                outbound.push((addr, frame.clone()));
+                            }
                             for pkt in &chunks {
                                 outbound.push((addr, pkt.clone()));
                             }
@@ -1148,11 +1199,29 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
     }
 
-    fn resolve_handshake_peer(&self, raw: &[u8]) -> Option<NodeId> {
+    fn resolve_handshake_peer(&mut self, raw: &[u8], src: SocketAddr) -> Option<NodeId> {
         match raw.first().copied() {
             Some(HS_MSG_INIT) if raw.len() >= 37 => {
                 let node_id: NodeId = raw[5..37].try_into().ok()?;
-                self.peers.get(&node_id).map(|_| node_id)
+                if self.peers.get(&node_id).is_some() {
+                    return Some(node_id);
+                }
+                // Unknown peer: admit only with a fresh verified NodeCert.
+                let fresh = self.pending_certs.get(&node_id).is_some_and(|(_, t)| {
+                    Instant::now().duration_since(*t) < Duration::from_secs(180)
+                });
+                if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, Some(src))
+                {
+                    tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "cert_admitted",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
+                    return Some(node_id);
+                }
+                None
             }
             Some(HS_MSG_RESP) if raw.len() >= 9 => {
                 let receiver_index = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]);
@@ -1307,7 +1376,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.receive_packet(packet, now_ms, &mut OsRng)
             }
-            Some(PacketType::CookieReply) | Some(PacketType::PeerRelay) | None => return,
+            Some(PacketType::CookieReply)
+            | Some(PacketType::PeerRelay)
+            | Some(PacketType::CertPresent)
+            | None => return,
         };
 
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);

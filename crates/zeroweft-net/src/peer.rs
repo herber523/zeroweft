@@ -224,6 +224,26 @@ impl PeerTable {
         self.index_map.retain(|_, id| id != node_id);
     }
 
+    /// Dynamically add a peer admitted via a verified NodeCert presentation.
+    /// Returns false if already present or the NodeId is not a valid Ed25519 key.
+    pub fn add_dynamic(&mut self, node_id: NodeId, endpoint: Option<SocketAddr>) -> bool {
+        if self.peers.contains_key(&node_id) {
+            return false;
+        }
+        let Some(x25519_public) = derive_x25519_public_from_ed25519(&node_id) else {
+            return false;
+        };
+        let spec = PeerSpec {
+            node_id,
+            x25519_public,
+            allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&node_id)))],
+            endpoint,
+        };
+        let table = PeerTable::new(&self.local_identity, vec![spec]);
+        self.peers.extend(table.peers);
+        true
+    }
+
     pub fn get(&self, node_id: &NodeId) -> Option<&PeerEntry> {
         self.peers.get(node_id)
     }
