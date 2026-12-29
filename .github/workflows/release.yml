@@ -99,19 +99,33 @@ jobs:
   update-homebrew:
     name: Update Homebrew Tap
     needs: release
-    if: ${{ vars.HOMEBREW_TAP_REPO != '' && secrets.HOMEBREW_TAP_TOKEN != '' }}
+    if: ${{ vars.HOMEBREW_TAP_REPO != '' }}
     runs-on: ubuntu-latest
     steps:
+      - name: Check HOMEBREW_TAP_TOKEN
+        id: token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.token.outputs.present == 'true'
         with:
           path: dist
           merge-multiple: true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.token.outputs.present == 'true'
         with:
           repository: ${{ vars.HOMEBREW_TAP_REPO }}
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
       - name: Update Formula/zeroweft.rb
+        if: steps.token.outputs.present == 'true'
         run: |
           cd dist
           sha256sum zw-*.tar.gz > SHA256SUMS.txt
