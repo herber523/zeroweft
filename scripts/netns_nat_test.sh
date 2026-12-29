@@ -195,6 +195,7 @@ run_case() {
     local nat_b="$3"
     local relay_url="$4"
     local expect_path="$5"
+    local strict="${6:-0}" # 1 = connectivity failure is a hard FAIL even without expect_path
 
     echo "=== Case: $name ==="
     configure_nat ns_nat_a "$nat_a"
@@ -216,7 +217,7 @@ run_case() {
         status_out="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>&1 || true)"
         echo "$status_out"
         echo "INFO/FAIL: $name did not establish connectivity"
-        if [[ -n "$expect_path" ]]; then
+        if [[ -n "$expect_path" || "$strict" == "1" ]]; then
             stop_peers
             return 1
         fi
@@ -260,5 +261,105 @@ done
 [[ "$upgraded" -eq 1 ]] || { echo "FAIL: did not upgrade back to direct after unblocking UDP" >&2; exit 1; }
 echo "PASS: UDP Blocked -> Unblocked ICE Upgrade"
 stop_peers
+
+# ---------------------------------------------------------------------------
+# Degradation layer: hostile link conditions on top of the same topology.
+# Each case must either keep connectivity (direct or relayed) or degrade
+# gracefully to the relay path. Cases whose tooling is unavailable on the
+# runner (tc/netem module, hashlimit) print SKIP instead of failing.
+# ---------------------------------------------------------------------------
+
+NETEM_OK=0
+if command -v tc >/dev/null 2>&1 \
+    && ip netns exec ns_wan tc qdisc add dev lo root netem delay 1ms 2>/dev/null; then
+    ip netns exec ns_wan tc qdisc del dev lo root 2>/dev/null || true
+    NETEM_OK=1
+else
+    echo "SKIP: tc/netem not available on this runner; netem degradation cases skipped"
+fi
+
+# Apply a netem qdisc on both NAT WAN egress interfaces.
+apply_netem() {
+    ip netns exec ns_nat_a tc qdisc replace dev veth_nata_wan root netem "$@"
+    ip netns exec ns_nat_b tc qdisc replace dev veth_natb_wan root netem "$@"
+}
+
+clear_degradation() {
+    ip netns exec ns_nat_a tc qdisc del dev veth_nata_wan root 2>/dev/null || true
+    ip netns exec ns_nat_b tc qdisc del dev veth_natb_wan root 2>/dev/null || true
+    for spec in "ns_peer_a veth_peera" "ns_peer_b veth_peerb" \
+                "ns_nat_a veth_nata_lan" "ns_nat_a veth_nata_wan" \
+                "ns_nat_b veth_natb_lan" "ns_nat_b veth_natb_wan"; do
+        ip netns exec ${spec%% *} ip link set dev ${spec##* } mtu 1500 2>/dev/null || true
+    done
+}
+
+if [[ "$NETEM_OK" -eq 1 ]]; then
+    # Case 5: 80ms delay + 30ms jitter each way. Direct hole punch and
+    # handshake must tolerate realistic WAN RTT; no relay to hide behind.
+    apply_netem delay 80ms 30ms
+    run_case "Degraded: delay 80ms jitter 30ms (NO RELAY)" cone cone "" "direct" 1
+    clear_degradation
+
+    # Case 6: 5% packet loss each way. Relay configured so the acceptable
+    # outcomes are direct-with-retransmits or graceful relay fallback;
+    # total connectivity loss is a FAIL.
+    apply_netem loss 5%
+    run_case "Degraded: loss 5% (relay fallback allowed)" cone cone \
+        "ws://203.0.113.1:51878" "" 1
+    clear_degradation
+fi
+
+# Case 7: MTU squeezed to 1280 on every link (PPPoE/tunnel-in-tunnel style).
+# Connectivity must survive; large inner packets must fragment or clamp,
+# not black-hole.
+echo "=== Case: Degraded: MTU 1280 everywhere ==="
+for spec in "ns_peer_a veth_peera" "ns_peer_b veth_peerb" \
+            "ns_nat_a veth_nata_lan" "ns_nat_a veth_nata_wan" \
+            "ns_nat_b veth_natb_lan" "ns_nat_b veth_natb_wan"; do
+    ip netns exec ${spec%% *} ip link set dev ${spec##* } mtu 1280
+done
+run_case "Degraded: MTU 1280 (NO RELAY)" cone cone "" "direct" 1
+clear_degradation
+
+# Case 8: conntrack UDP timeout cut to 2s (aggressive home-router mapping
+# expiry). Establish direct, idle past the timeout, then ping again:
+# keepalives must hold the mapping or the path must re-establish.
+echo "=== Case: Degraded: conntrack UDP timeout 2s + idle ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+ip netns exec ns_nat_a sysctl -qw net.netfilter.nf_conntrack_udp_timeout=2 || true
+ip netns exec ns_nat_b sysctl -qw net.netfilter.nf_conntrack_udp_timeout=2 || true
+write_peer_configs ""
+start_peers
+wait_for_ping 20 || { echo "FAIL: initial ping before idle failed" >&2; exit 1; }
+sleep 8
+wait_for_ping 15 || { echo "FAIL: connectivity lost after idle past conntrack timeout" >&2; exit 1; }
+echo "PASS: Degraded: conntrack UDP timeout 2s + idle"
+stop_peers
+
+# Case 9: UDP rate-limited at NAT A (ISP-style soft UDP throttling).
+# 20 pps is below handshake+keepalive bursts; acceptable outcomes are a
+# throttled direct path or fallback to the TCP/WebSocket relay.
+echo "=== Case: Degraded: UDP rate limit 20pps at NAT A ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+if ip netns exec ns_nat_a iptables -A FORWARD -p udp \
+        -m hashlimit --hashlimit-above 20/sec --hashlimit-burst 40 \
+        --hashlimit-mode srcip --hashlimit-name zw_udp_limit -j DROP 2>/dev/null; then
+    write_peer_configs "ws://203.0.113.1:51878"
+    start_peers
+    if wait_for_ping 30; then
+        "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" || true
+        echo "PASS: Degraded: UDP rate limit 20pps at NAT A"
+    else
+        echo "FAIL: no connectivity under UDP rate limit (relay fallback expected)" >&2
+        stop_peers
+        exit 1
+    fi
+    stop_peers
+else
+    echo "SKIP: iptables hashlimit not available on this runner"
+fi
 
 echo "All NAT matrix cases completed."
