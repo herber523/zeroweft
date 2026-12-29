@@ -20,6 +20,10 @@ fn zero_config_cli_init_id_add_status_flow() {
     let content = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(content.contains("private_key ="));
     assert!(content.contains("dht = true"));
+    assert!(content.contains("wss://relay.damus.io"));
+    assert!(content.contains("wss://nos.lol"));
+    assert!(content.contains("wss://relay.primal.net"));
+    assert!(content.contains("network_secret ="));
     assert!(!content.contains("x25519_private_key"));
 
     // 2. zw id
