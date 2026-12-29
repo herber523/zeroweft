@@ -405,7 +405,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         let now = Instant::now();
-        let now_ms = self.now_ms(now);
+        let now_ns = unix_now_ns();
         let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut to_relay: Vec<Vec<u8>> = Vec::new();
         let has_relay = self.relay.is_some();
@@ -428,7 +428,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    let chunks = peer.engine.initiate_handshake(now_ms, &mut OsRng);
+                    let chunks = peer.engine.initiate_handshake(now_ns, &mut OsRng);
                     if !targets.is_empty() {
                         for addr in targets {
                             for pkt in &chunks {
@@ -753,7 +753,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    let chunks = peer.engine.initiate_handshake(now_ms, &mut OsRng);
+                    let chunks = peer.engine.initiate_handshake(unix_now_ns(), &mut OsRng);
                     if !targets.is_empty() {
                         // Probe all candidate endpoints simultaneously with the same HS_INIT.
                         for addr in targets {
@@ -776,7 +776,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    for pkt in peer.engine.initiate_rekey(now_ms, &mut OsRng) {
+                    for pkt in peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng) {
                         outbound.push((endpoint, pkt));
                     }
                 }
@@ -811,7 +811,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    for pkt in peer.engine.initiate_rekey(now_ms, &mut OsRng) {
+                    for pkt in peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng) {
                         relay_outbound.push((node_id, pkt));
                     }
                 }
@@ -921,6 +921,14 @@ async fn recv_relay(relay: &mut Option<RelayClient>) -> Option<(NodeId, Vec<u8>)
         Some(client) => client.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// Returns Unix timestamp in nanoseconds (`u64`, valid until year 2554).
+fn unix_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
 }
 
 fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec<SocketAddr> {

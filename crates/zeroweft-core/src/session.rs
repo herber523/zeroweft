@@ -86,6 +86,7 @@ pub struct SessionEngine {
     pending: Option<PendingHandshake>,
     reassembler: ChunkReassembler,
     last_hs_ts: Option<u64>,
+    last_sent_hs_ts: u64,
     next_msg_id: u16,
     next_index: u32,
 }
@@ -100,6 +101,7 @@ impl SessionEngine {
             pending: None,
             reassembler: ChunkReassembler::default(),
             last_hs_ts: None,
+            last_sent_hs_ts: 0,
             next_msg_id: 1,
             next_index: 1,
         }
@@ -170,13 +172,16 @@ impl SessionEngine {
         let mut mlkem_ek_bytes = [0u8; MLKEM768_EK_LEN];
         mlkem_ek_bytes.copy_from_slice(mlkem_ek_encoded.as_slice());
 
+        let ts = now_ms.max(self.last_sent_hs_ts.saturating_add(1));
+        self.last_sent_hs_ts = ts;
+
         let unsigned = HsInit::encode_unsigned(
             local_index,
             &self.identity.node_id(),
             &self.identity.x25519_public(),
             &ephemeral_pub,
             &mlkem_ek_bytes,
-            now_ms,
+            ts,
         );
         let sig_input = init_signature_payload(&unsigned, &self.peer.node_id);
         let signature = self.identity.sign(&sig_input);

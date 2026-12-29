@@ -11,7 +11,7 @@ fn new_pair() -> (SessionEngine, SessionEngine, Identity, Identity) {
 
 #[test]
 fn replayed_hs_init_same_or_older_timestamp_rejected() {
-    let (mut init, mut resp, _, _) = new_pair();
+    let (mut init, mut resp, init_id, resp_id) = new_pair();
 
     let init_100 = init.initiate_handshake(100, &mut OsRng);
     let mut got_resp = false;
@@ -30,8 +30,9 @@ fn replayed_hs_init_same_or_older_timestamp_rejected() {
         assert!(out.outbound.is_empty());
     }
 
-    // Older HS_INIT (ts=99) must also be silently rejected.
-    let init_99 = init.initiate_handshake(99, &mut OsRng);
+    // Older HS_INIT (ts=99) from an earlier instance with the same identity must also be rejected.
+    let mut older_init = SessionEngine::new(init_id, resp_id.public_config());
+    let init_99 = older_init.initiate_handshake(99, &mut OsRng);
     for pkt in &init_99 {
         let out = resp.receive_packet(pkt, 102, &mut OsRng);
         assert_eq!(out.event, ReceiveEvent::None);
