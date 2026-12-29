@@ -1,703 +1,523 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>zeroweft — Post-Quantum L3 Mesh VPN</title>
-  <meta name="description" content="For small groups who don't want a central controller — and want traffic that stays secret in the quantum era. Pure Rust, hybrid X25519 + ML-KEM-768 (FIPS 203), no coordination server.">
-  <meta property="og:title" content="zeroweft — Post-Quantum L3 Mesh VPN">
-  <meta property="og:description" content="For small groups who don't want a central controller — and want traffic that stays secret in the quantum era.">
-  <meta property="og:type" content="website">
-  <meta property="og:url" content="https://herber523.github.io/zeroweft/">
-  <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="zeroweft — Post-Quantum L3 Mesh VPN">
-  <meta name="twitter:description" content="For small groups who don't want a central controller — and want traffic that stays secret in the quantum era.">
-  <style>
-    :root {
-      --bg: #07090d;
-      --surface: #0e131b;
-      --surface-2: #141b26;
-      --border: #1e2836;
-      --text: #e6edf5;
-      --muted: #8b9bb0;
-      --accent: #38bdf8;
-      --accent-2: #2dd4bf;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --rose: #fb7185;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; }
-
-    body {
-      font-family: var(--sans);
-      background:
-        radial-gradient(900px 420px at 15% -5%, rgba(56, 189, 248, 0.14), transparent 65%),
-        radial-gradient(760px 380px at 85% 0%, rgba(45, 212, 191, 0.11), transparent 60%),
-        var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    a { color: var(--accent); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-
-    .container {
-      max-width: 1080px;
-      margin: 0 auto;
-      padding: 0 24px;
-    }
-
-    header {
-      border-bottom: 1px solid var(--border);
-      backdrop-filter: blur(10px);
-      background: rgba(7, 9, 13, 0.72);
-      position: sticky;
-      top: 0;
-      z-index: 10;
-    }
-
-    nav {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      height: 64px;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-family: var(--mono);
-      font-weight: 700;
-      font-size: 1.05rem;
-      color: var(--text);
-    }
-
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: linear-gradient(135deg, var(--accent), var(--accent-2));
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.8);
-    }
-
-    .nav-links {
-      display: flex;
-      align-items: center;
-      gap: 22px;
-      font-size: 0.92rem;
-    }
-
-    .nav-links a { color: var(--muted); }
-    .nav-links a:hover { color: var(--text); text-decoration: none; }
-
-    .hero {
-      padding: 72px 0 52px;
-      display: grid;
-      grid-template-columns: 1.04fr 0.96fr;
-      gap: 44px;
-      align-items: center;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-family: var(--mono);
-      font-size: 0.75rem;
-      color: var(--accent-2);
-      background: rgba(45, 212, 191, 0.08);
-      border: 1px solid rgba(45, 212, 191, 0.25);
-      padding: 5px 11px;
-      border-radius: 999px;
-      margin-bottom: 18px;
-    }
-
-    h1 {
-      font-size: clamp(2.15rem, 4.2vw, 3.1rem);
-      line-height: 1.12;
-      letter-spacing: -0.03em;
-      margin-bottom: 16px;
-    }
-
-    .gradient {
-      background: linear-gradient(90deg, var(--accent), var(--accent-2));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-    }
-
-    .lead {
-      color: var(--muted);
-      font-size: 1.06rem;
-      margin-bottom: 24px;
-      max-width: 540px;
-    }
-
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 12px;
-    }
-
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 10px 18px;
-      border-radius: 8px;
-      font-size: 0.92rem;
-      font-weight: 600;
-      border: 1px solid transparent;
-      transition: transform 0.12s ease, opacity 0.12s ease;
-    }
-
-    .btn:hover { text-decoration: none; transform: translateY(-1px); opacity: 0.95; }
-
-    .btn-primary {
-      background: linear-gradient(135deg, var(--accent), var(--accent-2));
-      color: #061018;
-    }
-
-    .btn-secondary {
-      background: var(--surface-2);
-      border-color: var(--border);
-      color: var(--text);
-    }
-
-    .text-link {
-      font-size: 0.88rem;
-      color: var(--muted);
-      margin-left: 4px;
-    }
-
-    .terminal {
-      background: #0b0f16;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-    }
-
-    .term-bar {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      padding: 10px 14px;
-      background: #101620;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .term-dot { width: 10px; height: 10px; border-radius: 50%; }
-    .d-red { background: #ef4444; }
-    .d-yel { background: #f59e0b; }
-    .d-grn { background: #10b981; }
-
-    .term-title {
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      color: var(--muted);
-      margin-left: 8px;
-    }
-
-    .term-body {
-      padding: 16px 18px;
-      font-family: var(--mono);
-      font-size: 0.77rem;
-      line-height: 1.62;
-      color: #cbd5e1;
-      overflow-x: auto;
-      white-space: pre;
-    }
-
-    .prompt { color: var(--accent); }
-    .ok { color: var(--green); }
-    .hi { color: var(--accent-2); }
-    .dim { color: #64748b; }
-
-    section { padding: 48px 0; }
-
-    h2 {
-      font-size: 1.55rem;
-      letter-spacing: -0.02em;
-      margin-bottom: 8px;
-    }
-
-    .sec-sub {
-      color: var(--muted);
-      margin-bottom: 24px;
-      max-width: 680px;
-    }
-
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 16px;
-      margin-bottom: 14px;
-    }
-
-    .stat {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 18px 20px;
-    }
-
-    .stat-label {
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--muted);
-      margin-bottom: 6px;
-    }
-
-    .stat-value {
-      font-family: var(--mono);
-      font-size: 1.25rem;
-      font-weight: 700;
-      color: var(--accent-2);
-    }
-
-    .grid-2 {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 20px;
-    }
-
-    .card h3 {
-      font-size: 1.02rem;
-      margin-bottom: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .tag {
-      font-family: var(--mono);
-      font-size: 0.7rem;
-      color: var(--accent);
-      background: rgba(56, 189, 248, 0.09);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      padding: 2px 7px;
-      border-radius: 6px;
-      white-space: nowrap;
-    }
-
-    .card p { color: var(--muted); font-size: 0.92rem; }
-
-    .table-wrap {
-      overflow-x: auto;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      background: var(--surface);
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.9rem;
-    }
-
-    th, td {
-      text-align: left;
-      padding: 13px 16px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    tr:last-child td { border-bottom: none; }
-
-    th {
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--muted);
-      background: #101620;
-    }
-
-    td code {
-      font-family: var(--mono);
-      font-size: 0.83rem;
-      color: var(--accent-2);
-    }
-
-    .node-cols {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-      margin-bottom: 14px;
-    }
-
-    .node-box {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 18px 20px;
-    }
-
-    .node-box h3 {
-      font-family: var(--mono);
-      font-size: 0.86rem;
-      color: var(--accent);
-      margin-bottom: 12px;
-      letter-spacing: 0.03em;
-    }
-
-    .cmd-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      background: #0b0f16;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      margin-bottom: 10px;
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      color: var(--text);
-      overflow-x: auto;
-    }
-
-    .cmd-row:last-child { margin-bottom: 0; }
-
-    .copy-btn {
-      flex-shrink: 0;
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      color: var(--muted);
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      padding: 4px 8px;
-      border-radius: 6px;
-      cursor: pointer;
-    }
-
-    .copy-btn:hover { color: var(--text); border-color: var(--accent); }
-    .copy-btn.copied { color: var(--green); border-color: var(--green); }
-
-    .note-box {
-      background: rgba(251, 113, 133, 0.06);
-      border: 1px solid rgba(251, 113, 133, 0.25);
-      border-radius: 10px;
-      padding: 18px 20px;
-    }
-
-    .note-box ul {
-      list-style: none;
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 10px 24px;
-      color: var(--muted);
-      font-size: 0.92rem;
-    }
-
-    .note-box strong { color: var(--text); }
-
-    .roadmap {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 16px;
-    }
-
-    .rm-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 18px 20px;
-    }
-
-    .rm-ver {
-      font-family: var(--mono);
-      font-size: 0.8rem;
-      font-weight: 700;
-      margin-bottom: 8px;
-    }
-
-    .rm-done { color: var(--green); }
-    .rm-cur { color: var(--accent); }
-    .rm-next { color: var(--amber); }
-
-    .rm-card ul {
-      padding-left: 18px;
-      color: var(--muted);
-      font-size: 0.88rem;
-    }
-
-    footer {
-      border-top: 1px solid var(--border);
-      margin-top: 32px;
-      padding: 28px 0 40px;
-      color: var(--muted);
-      font-size: 0.88rem;
-      display: flex;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-
-    @media (max-width: 860px) {
-      .hero, .grid-2, .node-cols, .stats, .roadmap, .note-box ul {
-        grid-template-columns: 1fr;
-      }
-      .hero { padding-top: 44px; }
-      .nav-links { gap: 14px; font-size: 0.85rem; }
-    }
-  </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>zeroweft — Post-Quantum L3 Mesh VPN</title>
+<meta name="description" content="No company sits in the middle of your network. Traffic recorded today stays secret in the quantum era.">
+<style>
+:root{--bg:#07090d;--surface:#0e131b;--surface2:#141b26;--border:#223044;--text:#e8eff7;--muted:#a3b3c6;--faint:#8496ac;--accent:#38bdf8;--accent2:#2dd4bf;--rose:#fb7185;--amber:#fbbf24;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,"Segoe UI",Inter,Roboto,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;--radius:16px}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth;scroll-padding-top:84px}
+body{font-family:var(--sans);font-size:16.5px;background:radial-gradient(900px 420px at 15% -5%,rgba(56,189,248,.12),transparent 65%),radial-gradient(760px 380px at 85% 0%,rgba(45,212,191,.09),transparent 60%),var(--bg);color:var(--text);line-height:1.7;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--accent2);outline-offset:3px;border-radius:6px}
+.container{max-width:1100px;margin:0 auto;padding:0 28px}
+header{border-bottom:1px solid var(--border);background:rgba(7,9,13,.82);backdrop-filter:blur(12px);position:sticky;top:0;z-index:10}
+nav{display:flex;align-items:center;justify-content:space-between;height:64px;gap:16px}
+.brand{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-weight:700;font-size:1.05rem;color:var(--text);letter-spacing:.01em}
+.brand:hover{text-decoration:none}
+.brand-dot{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent2));box-shadow:0 0 12px rgba(56,189,248,.8);flex:none}
+.nav-right{display:flex;align-items:center;gap:22px;font-size:.93rem;white-space:nowrap}
+.nav-right a{color:var(--muted);padding:6px 2px}.nav-right a:hover{color:var(--text);text-decoration:none}
+.lang-btn{background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:999px;padding:6px 15px;min-height:34px;font-size:.86rem;cursor:pointer;font-family:var(--sans);transition:border-color .15s,color .15s}
+.lang-btn:hover{color:var(--accent2);border-color:var(--accent2)}
+section{padding:88px 0}
+section:first-child{padding-top:72px}
+section+section{border-top:1px solid var(--border)}
+h1{font-size:clamp(2rem,4.4vw,2.85rem);line-height:1.16;letter-spacing:-.015em;font-weight:750;margin-bottom:20px;text-wrap:balance}
+h2{font-size:clamp(1.55rem,3vw,2rem);line-height:1.28;letter-spacing:-.01em;font-weight:720;margin-bottom:16px;text-wrap:balance}
+.center{text-align:center}
+.gradient{background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{color:var(--muted);font-size:1.09rem;line-height:1.72;margin-bottom:30px;max-width:35em}
+.sec-sub{color:var(--muted);font-size:1.02rem;line-height:1.7;margin-bottom:40px;max-width:46em}
+.sec-sub.center{margin-left:auto;margin-right:auto}
+.badge{display:inline-flex;font-family:var(--mono);font-size:.71rem;letter-spacing:.07em;color:var(--accent2);background:rgba(45,212,191,.08);border:1px solid rgba(45,212,191,.28);padding:6px 12px;border-radius:999px;margin-bottom:22px}
+.actions{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:11px 24px;border-radius:11px;font-weight:650;font-size:.96rem;transition:filter .15s,border-color .15s}
+.btn-primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#03222e}
+.btn-primary:hover{text-decoration:none;filter:brightness(1.1)}
+.btn-secondary{background:var(--surface2);color:var(--text);border:1px solid var(--border)}
+.btn-secondary:hover{text-decoration:none;border-color:var(--accent)}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}
+.split.reverse>.split-text{order:2}
+.split.reverse>.split-media{order:1}
+.spacer{height:72px}
+.media-card{background:linear-gradient(180deg,rgba(255,255,255,.015),transparent),var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:28px 28px 20px;box-shadow:0 18px 44px rgba(0,0,0,.28)}
+.media-card svg,.media-card canvas{width:100%;height:auto;display:block}
+.caption{margin-top:16px;padding-top:15px;border-top:1px solid var(--border);color:var(--muted);font-size:.95rem;line-height:1.6;text-align:center;min-height:2.7em;display:flex;align-items:center;justify-content:center}
+.points{display:grid;gap:26px;margin-top:6px}
+.point h3{font-size:1.09rem;line-height:1.4;margin-bottom:5px;font-weight:680}
+.point p{color:var(--muted);line-height:1.68;max-width:36em}
+.point .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--accent2);box-shadow:0 0 9px rgba(45,212,191,.8);margin-right:10px;vertical-align:1px}
+.table-wrap{max-width:940px;margin:0 auto;overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 18px 44px rgba(0,0,0,.22);-webkit-overflow-scrolling:touch}
+table{width:100%;min-width:680px;border-collapse:collapse;font-size:.96rem;line-height:1.58}
+th,td{padding:15px 20px;text-align:left;vertical-align:top;border-bottom:1px solid var(--border)}
+tbody tr{transition:background .15s}
+tbody tr:hover{background:rgba(56,189,248,.035)}
+tr:last-child td{border-bottom:none}
+th{color:var(--faint);font-weight:650;font-size:.8rem;letter-spacing:.07em;text-transform:uppercase;background:rgba(255,255,255,.018)}
+td:first-child{width:24%}
+td strong{color:var(--text);font-weight:650}
+td{color:var(--muted)}
+td.hl{color:var(--accent2)}
+.note{max-width:940px;margin:20px auto 0;color:var(--muted);font-size:.94rem;line-height:1.65}
+.note strong{color:var(--amber)}
+.note.center{text-align:center}
+.code-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;max-width:940px;margin:0 auto}
+.code-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;box-shadow:0 18px 44px rgba(0,0,0,.22)}
+.code-head{display:flex;justify-content:space-between;align-items:center;padding:12px 18px;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:.79rem;color:var(--faint);letter-spacing:.07em}
+.copy-btn{background:var(--surface2);border:1px solid var(--border);color:var(--muted);border-radius:8px;padding:5px 12px;min-height:30px;cursor:pointer;font-size:.79rem;font-family:var(--sans)}
+.copy-btn:hover{color:var(--accent2);border-color:var(--accent2)}
+pre{padding:20px;overflow-x:auto;font-family:var(--mono);font-size:.9rem;line-height:1.75;color:var(--text)}
+pre .cm{color:var(--faint)}
+pre .ok{color:var(--accent2)}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:start}
+ul.plain{list-style:none;display:grid;gap:16px;color:var(--muted);line-height:1.68}
+ul.plain li{padding-left:22px;position:relative}
+ul.plain li::before{content:"";position:absolute;left:1px;top:.64em;width:8px;height:8px;border-radius:50%;background:var(--surface2);border:1.5px solid var(--accent)}
+ul.plain strong{color:var(--text)}
+footer{border-top:1px solid var(--border);padding:38px 0 44px;color:var(--faint);font-size:.9rem;display:flex;justify-content:space-between;flex-wrap:wrap;gap:14px}
+footer a{color:var(--muted)}footer a:hover{color:var(--text)}
+code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
+@keyframes nodepulse{0%,100%{opacity:.45}50%{opacity:1}}
+.nodepulse{animation:nodepulse 2.8s ease-in-out infinite}
+@media(max-width:860px){
+ .container{padding:0 20px}
+ section{padding:64px 0}section:first-child{padding-top:48px}
+ .split,.code-grid,.two-col{grid-template-columns:1fr;gap:36px}
+ .split.reverse>.split-text{order:1}.split.reverse>.split-media{order:2}
+ .spacer{height:52px}
+ .nav-right{gap:14px}.nav-right a[href^="#"]{display:none}
+ .media-card{padding:20px 16px 14px}
+ .lead{font-size:1.04rem}
+ .caption{min-height:0}
+}
+@media (prefers-reduced-motion:reduce){.nodepulse{animation:none}html{scroll-behavior:auto}}
+/* path acts: inactive paths dim to .14; labels fade fully out before the next fades in */
+@keyframes pathcycle{0%{opacity:1}28%{opacity:1}36%{opacity:.14}92%{opacity:.14}100%{opacity:1}}
+.pathcycle{animation:pathcycle 9s ease-in-out infinite}
+.pathcycle.d2{animation-delay:-6s}
+.pathcycle.d3{animation-delay:-3s}
+/* stage labels: exactly one visible at a time, no overlap */
+@keyframes stagelabel{0%{opacity:0}4%{opacity:1}29%{opacity:1}33.33%{opacity:0}100%{opacity:0}}
+.stagelabel{opacity:0;animation:stagelabel 9s ease-in-out infinite}
+.stagelabel.d2{animation-delay:-6s}
+.stagelabel.d3{animation-delay:-3s}
+/* connection diagram: 4 acts, 12s (direct / friend / blind / upgrade back to direct) */
+@keyframes p-direct{0%{opacity:1}21%{opacity:1}26%{opacity:.14}73%{opacity:.14}82%{opacity:1}100%{opacity:1}}
+@keyframes p-friend{0%{opacity:.14}21%{opacity:.14}26%{opacity:1}46%{opacity:1}51%{opacity:.14}73%{opacity:.14}76%{opacity:1}84%{opacity:1}92%{opacity:.14}100%{opacity:.14}}
+@keyframes p-blind{0%{opacity:.14}46%{opacity:.14}51%{opacity:1}71%{opacity:1}76%{opacity:.14}100%{opacity:.14}}
+.p-direct{animation:p-direct 12s ease-in-out infinite}
+.p-friend{animation:p-friend 12s ease-in-out infinite}
+.p-blind{animation:p-blind 12s ease-in-out infinite}
+@keyframes stagelabel4{0%{opacity:0}3%{opacity:1}21%{opacity:1}25%{opacity:0}100%{opacity:0}}
+.stagelabel4{opacity:0;animation:stagelabel4 12s ease-in-out infinite}
+.stagelabel4.d2{animation-delay:-9s}
+.stagelabel4.d3{animation-delay:-6s}
+.stagelabel4.d4{animation-delay:-3s}
+@media (prefers-reduced-motion:reduce){.pathcycle,.stagelabel,.stagelabel4,.p-direct,.p-friend,.p-blind{animation:none}.stagelabel,.stagelabel4{opacity:0}.stagelabel.first,.stagelabel4.first{opacity:1}}
+</style>
 </head>
 <body>
-  <header>
-    <div class="container">
-      <nav>
-        <div class="brand">
-          <span class="brand-dot" aria-hidden="true"></span>
-          <span>zeroweft</span>
-        </div>
-        <div class="nav-links">
-          <a href="#trust-model">Trust Model</a>
-          <a href="#architecture">Architecture</a>
-          <a href="#quickstart">Quickstart</a>
-          <a href="#roadmap">Roadmap</a>
-          <a href="https://github.com/herber523/zeroweft/blob/main/SPEC.md" rel="noopener">SPEC</a>
-          <a href="https://github.com/herber523/zeroweft/blob/main/SECURITY.md" rel="noopener">Security</a>
-          <a href="https://github.com/herber523/zeroweft" rel="noopener">GitHub</a>
-        </div>
-      </nav>
-    </div>
-  </header>
+<header><div class="container"><nav>
+<a class="brand" href="#"><span class="brand-dot"></span>zeroweft</a>
+<div class="nav-right">
+<a href="#how" data-en="How it works" data-zh="怎麼連">How it works</a>
+<a href="#trust" data-en="Trust" data-zh="誰看得到什麼">Trust</a>
+<a href="#quickstart" data-en="Quickstart" data-zh="馬上開始">Quickstart</a>
+<a href="https://github.com/herber523/zeroweft" rel="noopener">GitHub</a>
+<button class="lang-btn" id="langBtn" type="button">繁中</button>
+</div>
+</nav></div></header>
 
-  <main class="container">
-    <section class="hero">
-      <div>
-        <div class="badge">PURE RUST &bull; ML-KEM-768 (FIPS 203) &bull; NO COORDINATION SERVER</div>
-        <h1>For small groups who don't want a central controller — and want traffic that stays secret in the <span class="gradient">quantum era</span>.</h1>
-        <p class="lead">
-          zeroweft builds hybrid <code>X25519 + ML-KEM-768</code> L3 tunnels directly between peers using a <code>0600</code> local config, AEAD-encrypted discovery announcements (Mainline DHT + Nostr), STUN/UPnP traversal, and Peer-as-Relay fallback.
-        </p>
-        <div class="actions">
-          <a class="btn btn-primary" href="https://github.com/herber523/zeroweft/releases/latest" rel="noopener">Download Release</a>
-          <a class="btn btn-secondary" href="#quickstart">Quickstart</a>
-          <a class="text-link" href="https://github.com/herber523/zeroweft#build-from-source" rel="noopener">Build from source &rarr;</a>
-        </div>
-      </div>
+<main class="container">
 
-      <div class="terminal" aria-label="zeroweft live zw status telemetry demo">
-        <div class="term-bar">
-          <span class="term-dot d-red"></span>
-          <span class="term-dot d-yel"></span>
-          <span class="term-dot d-grn"></span>
-          <span class="term-title">zw &mdash; live telemetry</span>
-        </div>
-        <div class="term-body"><span class="prompt">$</span> zw init
-<span class="ok">initialized</span> ~/.config/zeroweft/node.toml <span class="dim">(mode 0600)</span>
-node_id: <span class="hi">a7c4e19b…8f20d3</span>
-ipv4:    <span class="ok">100.91.42.17/10</span>  ipv6: <span class="ok">fd7a:19c8:…:4b21/16</span>
+<!-- 1 HERO -->
+<section>
+<div class="split">
+<div class="split-text">
+<div class="badge" data-en="PURE RUST · POST-QUANTUM · NO COORDINATION SERVER" data-zh="純 Rust · 後量子加密 · 沒有中央伺服器">PURE RUST · POST-QUANTUM · NO COORDINATION SERVER</div>
+<h1><span data-en="The decentralized network is here." data-zh="去中心化網路來了">The decentralized network is here.</span><br>
+<span class="gradient" data-en="Recorded today. Secret forever." data-zh="側錄了，也解不開。">Recorded today. Secret forever.</span></h1>
+<p class="lead" data-en="zeroweft is a mesh VPN for small groups. Peers find each other and connect directly — there is no control server to go down, get pressured, or decide who may join. Encryption is hybrid X25519 + ML-KEM-768, so captured traffic stays noise even against a future quantum computer." data-zh="zeroweft 是給小群組用的 mesh VPN。節點自己找到彼此、直接連上，中間沒有控制伺服器——不會當機、不會被施壓，也不會決定誰能加入。加密用 X25519 + ML-KEM-768，就算有人把流量錄下來存著，以後的量子電腦也解不開。">zeroweft is a mesh VPN for small groups. Peers find each other and connect directly — there is no control server to go down, get pressured, or decide who may join. Encryption is hybrid X25519 + ML-KEM-768, so captured traffic stays noise even against a future quantum computer.</p>
+<div class="actions">
+<a class="btn btn-primary" href="https://github.com/herber523/zeroweft/releases/latest" rel="noopener" data-en="Download release" data-zh="下載">Download release</a>
+<a class="btn btn-secondary" href="#quickstart" data-en="Quickstart" data-zh="馬上開始">Quickstart</a>
+</div>
+</div>
+<div class="split-media"><div class="media-card">
+<canvas id="heroCanvas" width="640" height="300"></canvas>
+<div class="caption" id="heroCap"></div>
+</div></div>
+</div>
+</section>
 
-<span class="prompt">$</span> zw status
-zeroweft up  node=a7c4e19b8f20  listen=[::]:51820  uptime=412s
-PEER              VIRTUAL IP       PATH                    RTT     RATE (TX/RX)
-gcp-vm (3f82c1d0) 100.78.115.4/32  direct &#8644; 203.0.113.44  <span class="ok">12.9ms</span>  4.2KiB/s/3.8KiB/s
-nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi">28.4ms</span>  512B/s/480B/s
+<!-- 2 SOLUTION -->
+<section>
+<div class="split reverse">
+<div class="split-text">
+<h2 data-en="No center. One whole mesh." data-zh="沒有中心。整張網。">No center. One whole mesh.</h2>
+<div class="points">
+<div class="point"><h3><span class="dot"></span><span data-en="No center to fail" data-zh="沒有單點。沒有全倒。">No center to fail</span></h3>
+<p data-en="Peers discover each other over the Mainline DHT and Nostr, with announcements sealed so observers learn nothing. If any single machine disappears, the rest keep talking." data-zh="節點靠 Mainline DHT 和 Nostr 找到彼此，公告都是加密的，旁邊的人什麼都看不到。少了任何一台，其他人照樣連得上。">Peers discover each other over the Mainline DHT and Nostr, with announcements sealed so observers learn nothing. If any single machine disappears, the rest keep talking.</p></div>
+<div class="point"><h3><span class="dot"></span><span data-en="Post-quantum by default" data-zh="天生後量子">Post-quantum by default</span></h3>
+<p data-en="Every handshake mixes X25519 with ML-KEM-768 (FIPS 203). There is no weaker mode to fall back to, and no setting to get wrong." data-zh="每次握手都把 X25519 和 ML-KEM-768（FIPS 203）混在一起用。沒有比較弱的模式，也沒有需要你自己調的選項。">Every handshake mixes X25519 with ML-KEM-768 (FIPS 203). There is no weaker mode to fall back to, and no setting to get wrong.</p></div>
+<div class="point"><h3><span class="dot"></span><span data-en="One link to join" data-zh="一貼就加入">One link to join</span></h3>
+<p data-en="The admin sends one short-lived link. The new member pastes it once and is in — no config editing, no back-and-forth, and the admin can be offline." data-zh="管理員傳一個短效連結過來，新成員貼上就進來了。不用改設定、不用來回問，管理員甚至不用在線上。">The admin sends one short-lived link. The new member pastes it once and is in — no config editing, no back-and-forth, and the admin can be offline.</p></div>
+</div>
+</div>
+<div class="split-media"><div class="media-card">
+<svg viewBox="0 0 640 360" role="img" aria-label="mesh">
+<defs><radialGradient id="glow"><stop offset="0%" stop-color="#2dd4bf" stop-opacity=".55"/><stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient></defs>
+<g stroke="#38bdf8" stroke-width="1.5" opacity=".55"><line x1="320" y1="55" x2="493" y2="118"/><line x1="320" y1="55" x2="493" y2="242"/><line x1="320" y1="55" x2="147" y2="242"/><line x1="320" y1="55" x2="147" y2="117"/><line x1="493" y1="118" x2="493" y2="242"/><line x1="493" y1="118" x2="320" y2="305"/><line x1="493" y1="118" x2="147" y2="117"/><line x1="493" y1="242" x2="320" y2="305"/><line x1="493" y1="242" x2="147" y2="242"/><line x1="320" y1="305" x2="147" y2="242"/><line x1="320" y1="305" x2="147" y2="117"/><line x1="147" y1="242" x2="147" y2="117"/></g>
+<circle r="4.5" fill="#2dd4bf"><animateMotion dur="2.6s" begin="0s" repeatCount="indefinite" path="M320 55 L493 242"/></circle><circle r="4.5" fill="#2dd4bf"><animateMotion dur="3.1s" begin="0.7s" repeatCount="indefinite" path="M493 242 L147 242"/></circle><circle r="4.5" fill="#2dd4bf"><animateMotion dur="2.8s" begin="1.3s" repeatCount="indefinite" path="M147 242 L493 118"/></circle><circle r="4.5" fill="#2dd4bf"><animateMotion dur="2.4s" begin="0.4s" repeatCount="indefinite" path="M147 117 L320 55"/></circle><circle r="4.5" fill="#2dd4bf"><animateMotion dur="3.3s" begin="1.8s" repeatCount="indefinite" path="M493 118 L320 305"/></circle>
+<g><circle class="nodepulse" style="animation-delay:0.0s" cx="320" cy="55" r="36" fill="url(#glow)"/><circle class="nodepulse" style="animation-delay:0.45s" cx="493" cy="118" r="36" fill="url(#glow)"/><circle class="nodepulse" style="animation-delay:0.9s" cx="493" cy="242" r="36" fill="url(#glow)"/><circle class="nodepulse" style="animation-delay:1.35s" cx="320" cy="305" r="36" fill="url(#glow)"/><circle class="nodepulse" style="animation-delay:1.8s" cx="147" cy="242" r="36" fill="url(#glow)"/><circle class="nodepulse" style="animation-delay:2.25s" cx="147" cy="117" r="36" fill="url(#glow)"/></g>
+<g fill="#0e2a33" stroke="#2dd4bf" stroke-width="1.6"><circle cx="320" cy="55" r="15"/><circle cx="493" cy="118" r="15"/><circle cx="493" cy="242" r="15"/><circle cx="320" cy="305" r="15"/><circle cx="147" cy="242" r="15"/><circle cx="147" cy="117" r="15"/></g>
+<text x="493" y="156" fill="#a3b3c6" font-size="12" text-anchor="middle" font-family="ui-monospace,monospace" data-en="peer" data-zh="節點">peer</text><text x="147" y="280" fill="#a3b3c6" font-size="12" text-anchor="middle" font-family="ui-monospace,monospace" data-en="peer" data-zh="節點">peer</text>
+</svg>
+<div class="caption" data-en="Every peer can reach every other peer. Nobody relays by default, nobody decides for you." data-zh="每個節點都能直接連到其他節點。預設不經過任何人轉發，也沒人替你決定。">Every peer can reach every other peer. Nobody relays by default, nobody decides for you.</div>
+</div></div>
+</div>
+</section>
 
-<span class="prompt">$</span> ping -c 2 100.78.115.4
-64 bytes from 100.78.115.4: icmp_seq=0 ttl=64 time=<span class="ok">13.1 ms</span>
-64 bytes from 100.78.115.4: icmp_seq=1 ttl=64 time=<span class="ok">12.8 ms</span></div>
-      </div>
-    </section>
+<!-- 3 HOW -->
+<section id="how">
+<h2 data-en="Direct if possible. Around if needed." data-zh="直連不行，就繞路。">Direct if possible. Around if needed.</h2>
+<p class="sec-sub" data-en="Home routers and carrier NATs sometimes block direct paths. zeroweft tries three routes in order, and upgrades back to direct the moment the path opens." data-zh="家裡的路由器、電信商的 NAT，有時候會擋住直連。zeroweft 會依序試三條路，路一通，馬上切回直連。">Home routers and carrier NATs sometimes block direct paths. zeroweft tries three routes in order, and upgrades back to direct the moment the path opens.</p>
+<div class="split">
+<div class="split-media"><div class="media-card">
+<svg viewBox="0 0 640 380" role="img" aria-label="connection paths">
+<defs><radialGradient id="glow2"><stop offset="0%" stop-color="#2dd4bf" stop-opacity=".55"/><stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient></defs>
+<!-- background mesh -->
+<g stroke="#38bdf8" stroke-width="1.2" opacity=".22">
+<line x1="110" y1="190" x2="175" y2="70"/><line x1="175" y1="70" x2="320" y2="80"/><line x1="320" y1="80" x2="465" y2="70"/>
+<line x1="465" y1="70" x2="530" y2="190"/><line x1="110" y1="190" x2="175" y2="305"/><line x1="175" y1="305" x2="320" y2="300"/>
+<line x1="320" y1="300" x2="465" y2="310"/><line x1="465" y1="310" x2="530" y2="190"/><line x1="175" y1="70" x2="175" y2="305"/>
+<line x1="465" y1="70" x2="465" y2="310"/>
+</g>
+<!-- path 1 direct -->
+<g class="p-direct">
+<path d="M110 190 L530 190" fill="none" stroke="#2dd4bf" stroke-width="2.4"/>
+<circle r="5" fill="#2dd4bf"><animateMotion dur="1.4s" repeatCount="indefinite" path="M110 190 L530 190"/></circle>
+</g>
+<!-- path 2 peer relay -->
+<g class="p-friend">
+<path d="M110 190 L320 80 L530 190" fill="none" stroke="#38bdf8" stroke-width="2.2"/>
+<circle r="5" fill="#38bdf8"><animateMotion dur="2s" repeatCount="indefinite" path="M110 190 L320 80 L530 190"/></circle>
+</g>
+<!-- path 3 blind relay -->
+<g class="p-blind">
+<path d="M110 190 L320 300 L530 190" fill="none" stroke="#a3b3c6" stroke-width="2.2" stroke-dasharray="6 6"/>
+<circle r="5" fill="#a3b3c6"><animateMotion dur="2.8s" repeatCount="indefinite" path="M110 190 L320 300 L530 190"/></circle>
+</g>
+<!-- stage labels: one at a time -->
+<g font-family="ui-monospace,monospace" font-size="14" text-anchor="middle">
+<text class="stagelabel4 first" x="320" y="172" fill="#2dd4bf" data-en="1 · direct" data-zh="1 · 直連">1 · direct</text>
+<text class="stagelabel4 d2" x="320" y="42" fill="#38bdf8" data-en="2 · via a friend's node" data-zh="2 · 借朋友的節點轉發">2 · via a friend's node</text>
+<text class="stagelabel4 d3" x="320" y="374" fill="#a3b3c6" data-en="3 · via a blind relay" data-zh="3 · 經盲轉發站">3 · via a blind relay</text>
+<text class="stagelabel4 d4" x="320" y="172" fill="#2dd4bf" data-en="4 · upgrades back to direct" data-zh="4 · 路通了，切回直連">4 · upgrades back to direct</text>
+</g>
+<!-- nodes -->
+<g>
+<circle cx="110" cy="190" r="36" fill="url(#glow2)"/><circle cx="530" cy="190" r="36" fill="url(#glow2)"/>
+<circle cx="320" cy="80" r="30" fill="url(#glow2)"/><circle cx="320" cy="300" r="30" fill="url(#glow2)"/>
+</g>
+<g fill="#0e2a33" stroke-width="1.6">
+<circle cx="175" cy="70" r="9" stroke="#38bdf8" opacity=".6"/><circle cx="465" cy="70" r="9" stroke="#38bdf8" opacity=".6"/>
+<circle cx="175" cy="305" r="9" stroke="#38bdf8" opacity=".6"/><circle cx="465" cy="310" r="9" stroke="#38bdf8" opacity=".6"/>
+<circle cx="110" cy="190" r="16" stroke="#2dd4bf"/><circle cx="530" cy="190" r="16" stroke="#2dd4bf"/>
+<circle cx="320" cy="80" r="14" stroke="#38bdf8"/><circle cx="320" cy="300" r="14" stroke="#a3b3c6"/>
+</g>
+<g font-family="ui-monospace,monospace" font-size="13" text-anchor="middle">
+<text x="110" y="232" fill="#e6edf5" data-en="you" data-zh="你">you</text>
+<text x="530" y="232" fill="#e6edf5" data-en="your peer" data-zh="對方">your peer</text>
+<text x="320" y="112" fill="#38bdf8" data-en="friend" data-zh="朋友">friend</text>
+<text x="320" y="342" fill="#a3b3c6" data-en="blind relay" data-zh="盲轉發站">blind relay</text>
+</g>
+</svg>
+<div class="caption" data-en="Direct first. Relay when needed. Back to direct when the path opens." data-zh="先直連，不行就繞路，路通了再切回來。">Direct first. Relay when needed. Back to direct when the path opens.</div>
+</div></div>
+<div class="split-text"><div class="points">
+<div class="point"><h3><span class="dot"></span><span data-en="1 · Direct hole punch — fastest, free" data-zh="1 · 直連，最快">1 · Direct hole punch — fastest, free</span></h3>
+<p data-en="Peers punch through NAT and talk straight to each other. This is the normal case." data-zh="穿過 NAT 直接講話。大多數時候都是這樣。">Peers punch through NAT and talk straight to each other. This is the normal case.</p></div>
+<div class="point"><h3><span class="dot"></span><span data-en="2 · Peer relay — a friend forwards for you" data-zh="2 · 朋友幫轉">2 · Peer relay — a friend forwards for you</span></h3>
+<p data-en="If direct fails, a peer with a reachable address forwards encrypted packets. Still no server involved." data-zh="直連不行，就請一台連得到的節點幫忙轉交加密封包。還是沒有伺服器的事。">If direct fails, a peer with a reachable address forwards encrypted packets. Still no server involved.</p></div>
+<div class="point"><h3><span class="dot"></span><span data-en="3 · Blind relay — last resort, always works" data-zh="3 · 盲轉發，保底">3 · Blind relay — last resort, always works</span></h3>
+<p data-en="A relay anyone can run forwards packets it cannot read, over a connection firewalls rarely block." data-zh="任何人都能架的轉發站，只轉交它讀不懂的封包，走的又是防火牆很少擋的通道。幾乎一定通。">A relay anyone can run forwards packets it cannot read, over a connection firewalls rarely block.</p></div>
+</div></div>
+</div>
 
-    <section id="trust-model">
-      <h2>Trust Model</h2>
-      <p class="sec-sub">No single server holds your membership list or session keys. Here is exactly what each layer can observe.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Layer</th>
-              <th>What it sees</th>
-              <th>What it cannot see</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>DHT / Nostr Relays</strong></td>
-              <td>Blinded 32-hex tags, AEAD-encrypted announcement blobs, ephemeral outer key &amp; connection metadata</td>
-              <td>Plaintext IP/port candidates, real <code>NodeID</code>s, member list, or tunnel traffic</td>
-            </tr>
-            <tr>
-              <td><strong>Blind Relay / Peer-Relay (<code>0x06</code>)</strong></td>
-              <td>Outer source/destination <code>NodeID</code> routing header, packet timing and sizes</td>
-              <td>Handshake secrets, <code>X25519 + ML-KEM-768</code> keys, or decrypted L3 IP payloads</td>
-            </tr>
-            <tr>
-              <td><strong>Control Plane Servers</strong></td>
-              <td><em>None exist</em> &mdash; zeroweft has zero coordination servers</td>
-              <td>Zero central member list, zero session keys, zero telemetry phoning home</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+<div class="spacer"></div>
 
-    <section id="architecture">
-      <h2>Core Architecture</h2>
-      <p class="sec-sub">Four crisp layers built in a pure Rust workspace. Full binary framing and transcript binding live in <a href="https://github.com/herber523/zeroweft/blob/main/SPEC.md" rel="noopener">SPEC.md</a>.</p>
-      <div class="stats">
-        <div class="stat">
-          <div class="stat-label">Handshake Size</div>
-          <div class="stat-value">1,373 B / 2 UDP chunks</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Data Frame Overhead</div>
-          <div class="stat-value">29 B</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Default Tunnel MTU</div>
-          <div class="stat-value">1280</div>
-        </div>
-      </div>
-      <div class="grid-2">
-        <article class="card">
-          <h3>Post-Quantum L3 Tunnel <span class="tag">X25519 + ML-KEM-768</span></h3>
-          <p>Hybrid key exchange with Ed25519 authentication, ChaCha20Poly1305 AEAD, dual-stack IPv4 (<code>100.64/10</code>) + IPv6 ULA (<code>fd7a::/16</code>) TUN routing, zero-drop in-band rekeying, and persisted monotonic replay protection.</p>
-        </article>
-        <article class="card">
-          <h3>No-Coordination Discovery <span class="tag">DHT + Nostr</span></h3>
-          <p>Publishes AEAD-encrypted peer announcements with blinded <code>d</code>/<code>t</code> tags scoped to <code>network_epoch</code> across Mainline DHT (BEP 44) and Nostr relays (kind 30078 over WSS/443), backed by a <code>0600</code> local config.</p>
-        </article>
-        <article class="card">
-          <h3>Peer-as-Relay &amp; ICE Upgrade <span class="tag">0x06</span></h3>
-          <p>Prioritizes <code>host &rarr; explicit &rarr; STUN &rarr; UPnP IGD</code> candidates simultaneously. Dual-symmetric NAT peers traverse via any public mesh peer (<code>enable_peer_relay = true</code>) or <code>zw relay</code> and promote back to direct UDP when reachable.</p>
-        </article>
-        <article class="card">
-          <h3>Cryptographic Revocation &amp; Telemetry <span class="tag">zw top</span></h3>
-          <p>One-claim enrollment blobs (<code>zw invite --enroll bob</code> &rarr; paste into <code>zw join</code>), admin-signed <code>NodeCert</code> presentation with dynamic peer admission, paged <code>SignedRoster</code> sync with anti-rollback, paginated <code>BlocklistGossip</code> (<code>&le; 1100 B</code>), and live <code>zw status</code> / <code>zw top</code> views over a <code>0600</code> Unix IPC socket.</p>
-        </article>
-      </div>
-    </section>
+<div class="split">
+<div class="split-text">
+<h2 data-en="One link. You're in." data-zh="一個連結。直接加入。">One link. You're in.</h2>
+<p class="sec-sub" style="margin-bottom:0" data-en="The admin pre-signs a 15-minute invitation for a named member. Whoever claims it first becomes that member — later claimants are rejected by the whole network. The admin never needs to be online when the new member joins." data-zh="管理員先簽好一張邀請，15 分鐘內有效，名字已經綁好了。誰先領，誰就是那個成員；後面想冒領的，整個網路都會擋下來。新成員加入的時候，管理員不用在線上。">The admin pre-signs a 15-minute invitation for a named member. Whoever claims it first becomes that member — later claimants are rejected by the whole network. The admin never needs to be online when the new member joins.</p>
+</div>
+<div class="split-media"><div class="media-card">
+<svg viewBox="0 0 640 228" role="img" aria-label="enroll flow">
+<defs><radialGradient id="glow3"><stop offset="0%" stop-color="#2dd4bf" stop-opacity=".55"/><stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient>
+<radialGradient id="glowA"><stop offset="0%" stop-color="#fbbf24" stop-opacity=".55"/><stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/></radialGradient></defs>
+<line x1="110" y1="110" x2="320" y2="110" stroke="#38bdf8" stroke-width="1.6" opacity=".8"/>
+<line x1="320" y1="110" x2="530" y2="110" stroke="#2dd4bf" stroke-width="2"/>
+<circle r="4.5" fill="#fbbf24"><animateMotion dur="2.8s" repeatCount="indefinite" path="M110 110 L320 110 L530 110"/></circle>
+<circle cx="110" cy="110" r="34" fill="url(#glow3)"/><circle cx="320" cy="110" r="30" fill="url(#glowA)"/><circle class="nodepulse" cx="530" cy="110" r="38" fill="url(#glow3)"/>
+<g fill="#0e2a33" stroke-width="1.6">
+<circle cx="110" cy="110" r="16" stroke="#2dd4bf"/>
+<circle cx="320" cy="110" r="14" stroke="#fbbf24"/>
+<circle cx="530" cy="110" r="16" stroke="#2dd4bf"/>
+</g>
+<g font-family="ui-monospace,monospace" font-size="13" text-anchor="middle">
+<text x="110" y="160" fill="#e6edf5">admin</text>
+<text x="320" y="160" fill="#fbbf24">zw://e/…</text>
+<text x="530" y="160" fill="#e6edf5">bob</text>
+<text x="110" y="205" fill="#a3b3c6" font-size="12">zw invite --enroll bob</text>
+<text x="320" y="205" fill="#a3b3c6" font-size="12" data-en="valid 15 min" data-zh="15 分鐘內有效">valid 15 min</text>
+<text x="530" y="205" fill="#a3b3c6" font-size="12">zw join zw://e/…</text>
+</g>
+</svg>
+<div class="caption" data-en="No config editing. No back-and-forth. The admin can be offline." data-zh="不用改設定，不用來回問，管理員可以離線。">No config editing. No back-and-forth. The admin can be offline.</div>
+</div></div>
+</div>
+</section>
 
-    <section id="quickstart">
-      <h2>Quickstart</h2>
-      <p class="sec-sub">Download a prebuilt binary from <a href="https://github.com/herber523/zeroweft/releases/latest" rel="noopener">Releases</a> (or run <code>cargo build --release -p zw-cli</code>), then pair two nodes:</p>
-      <div class="node-cols">
-        <div class="node-box">
-          <h3>NODE A</h3>
-          <div class="cmd-row">
-            <code>zw init</code>
-            <button class="copy-btn" type="button" data-copy="zw init">Copy</button>
-          </div>
-          <div class="cmd-row">
-            <code>zw invite --enroll bob</code>
-            <button class="copy-btn" type="button" data-copy="zw invite --enroll bob">Copy</button>
-          </div>
-          <div class="cmd-row">
-            <code>sudo zw up</code>
-            <button class="copy-btn" type="button" data-copy="sudo zw up">Copy</button>
-          </div>
-        </div>
-        <div class="node-box">
-          <h3>NODE B</h3>
-          <div class="cmd-row">
-            <code>zw init</code>
-            <button class="copy-btn" type="button" data-copy="zw init">Copy</button>
-          </div>
-          <div class="cmd-row">
-            <code>zw join &lt;enrollment-blob&gt;</code>
-            <button class="copy-btn" type="button" data-copy="zw join <enrollment-blob>">Copy</button>
-          </div>
-          <div class="cmd-row">
-            <code>sudo zw up</code>
-            <button class="copy-btn" type="button" data-copy="sudo zw up">Copy</button>
-          </div>
-        </div>
-      </div>
-      <p class="sec-sub" style="margin-bottom:0;font-size:0.9rem;">Admin runs <code>zw invite --enroll bob</code> and sends the one-claim blob (valid 15 minutes) to the new member, who pastes it into <code>zw join</code> &mdash; identity, certificate, trust anchor and secret are installed in one step, no config editing, no back-and-forth. Then inspect links with <code>zw status</code> / <code>zw top</code>, or record dogfooding events with <code>zw up --event-log events.jsonl</code> and summarize via <code>zw stats</code>.</p>
-    </section>
 
-    <section id="not">
-      <h2>What zeroweft is not</h2>
-      <p class="sec-sub">Straight talk on scope and maturity so you can decide if it fits your network.</p>
-      <div class="note-box">
-        <ul>
-          <li><strong>Not L2 Ethernet bridging</strong> &mdash; routes L3 IPv4/IPv6 packets only.</li>
-          <li><strong>Not enterprise fleet management</strong> &mdash; built for small, self-managed groups without a central control plane.</li>
-          <li><strong>Not third-party audited yet</strong> &mdash; relies on upstream pure-Rust crypto crates; no external audit or FIPS 140-3 cert.</li>
-          <li><strong>Experimental</strong> &mdash; expect protocol and CLI refinement as real-world deployments grow.</li>
-        </ul>
-      </div>
-    </section>
+<!-- 3b DISCOVERY -->
+<section id="discovery">
+<div class="split reverse">
+<div class="split-text">
+<h2 data-en="Find each other in public. Leak nothing." data-zh="公開找人。什麼都不漏。">Find each other in public. Leak nothing.</h2>
+<p class="sec-sub" style="margin-bottom:0" data-en="Each node posts a sealed announcement to the DHT and Nostr — where it can be reached, encrypted so only members can open it. Anyone watching sees a meaningless tag and a blob of noise. Your peer looks up the tag, opens the announcement, and connects directly." data-zh="每個節點都會把一則加密公告放上 DHT 和 Nostr，寫著「我在哪裡」，但只有成員打得開。旁邊的人只看得到一個沒意義的標籤，和一團亂碼。對方用標籤找到公告、解開，然後直接連上你。">Each node posts a sealed announcement to the DHT and Nostr — where it can be reached, encrypted so only members can open it. Anyone watching sees a meaningless tag and a blob of noise. Your peer looks up the tag, opens the announcement, and connects directly.</p>
+</div>
+<div class="split-media"><div class="media-card">
+<svg viewBox="0 0 640 330" role="img" aria-label="discovery">
+<defs><radialGradient id="glow4"><stop offset="0%" stop-color="#2dd4bf" stop-opacity=".55"/><stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient></defs>
+<!-- DHT cluster: even ring -->
+<g stroke="#38bdf8" stroke-width="1.2" opacity=".35"><line x1="400" y1="175" x2="360" y2="244"/><line x1="360" y1="244" x2="280" y2="244"/><line x1="280" y1="244" x2="240" y2="175"/><line x1="240" y1="175" x2="280" y2="106"/><line x1="280" y1="106" x2="360" y2="106"/><line x1="360" y1="106" x2="400" y2="175"/></g>
+<circle cx="320" cy="175" r="80" fill="none" stroke="#38bdf8" stroke-width="1" opacity=".15"/>
+<!-- step 1: you post sealed announcement -->
+<g class="pathcycle">
+<path d="M95 180 L240 175" fill="none" stroke="#fbbf24" stroke-width="2.2"/>
+<circle r="5" fill="#fbbf24"><animateMotion dur="1.6s" repeatCount="indefinite" path="M95 180 L240 175"/></circle>
+</g>
+<!-- step 2: peer looks up blinded tag -->
+<g class="pathcycle d2">
+<path d="M545 180 L400 175" fill="none" stroke="#38bdf8" stroke-width="2.2"/>
+<circle r="5" fill="#38bdf8"><animateMotion dur="1.6s" repeatCount="indefinite" path="M545 180 L400 175 L545 180"/></circle>
+</g>
+<!-- step 3: direct connect -->
+<g class="pathcycle d3">
+<path d="M95 180 Q320 315 545 180" fill="none" stroke="#2dd4bf" stroke-width="2.4"/>
+<circle r="5" fill="#2dd4bf"><animateMotion dur="1.8s" repeatCount="indefinite" path="M95 180 Q320 315 545 180"/></circle>
+</g>
+<!-- stage labels: one at a time -->
+<g font-family="ui-monospace,monospace" font-size="14" text-anchor="middle">
+<text class="stagelabel first" x="320" y="52" fill="#fbbf24" data-en="1 · you post a sealed announcement" data-zh="1 · 你把加密公告放上去">1 · you post a sealed announcement</text>
+<text class="stagelabel d2" x="320" y="52" fill="#38bdf8" data-en="2 · your peer finds it by a blinded tag" data-zh="2 · 對方用盲化標籤找到它">2 · your peer finds it by a blinded tag</text>
+<text class="stagelabel d3" x="320" y="52" fill="#2dd4bf" data-en="3 · then you connect directly" data-zh="3 · 然後你們直接連上">3 · then you connect directly</text>
+</g>
+<g>
+<circle cx="95" cy="180" r="36" fill="url(#glow4)"/><circle cx="545" cy="180" r="36" fill="url(#glow4)"/>
+</g>
+<g fill="#0e2a33" stroke-width="1.6">
+<circle cx="400" cy="175" r="10" stroke="#38bdf8"/><circle cx="360" cy="244" r="10" stroke="#38bdf8"/><circle cx="280" cy="244" r="10" stroke="#38bdf8"/><circle cx="240" cy="175" r="10" stroke="#38bdf8"/><circle cx="280" cy="106" r="10" stroke="#38bdf8"/><circle cx="360" cy="106" r="10" stroke="#38bdf8"/>
+<circle cx="95" cy="180" r="16" stroke="#2dd4bf"/><circle cx="545" cy="180" r="16" stroke="#2dd4bf"/>
+</g>
+<g font-family="ui-monospace,monospace" font-size="13" text-anchor="middle">
+<text x="95" y="222" fill="#e6edf5" data-en="you" data-zh="你">you</text>
+<text x="545" y="222" fill="#e6edf5" data-en="your peer" data-zh="對方">your peer</text>
+<text x="320" y="180" fill="#38bdf8">DHT / Nostr</text>
+<text x="320" y="305" fill="#a3b3c6" font-size="12" data-en="watchers see only noise" data-zh="旁邊的人只看到亂碼">watchers see only noise</text>
+</g>
+</svg>
+<div class="caption" data-en="The announcement is sealed. The tag reveals nothing. No directory server holds your member list." data-zh="公告是加密的，標籤也什麼都不透露。沒有哪台目錄伺服器握著你的成員名單。">The announcement is sealed. The tag reveals nothing. No directory server holds your member list.</div>
+</div></div>
+</div>
+</section>
 
-    <section id="roadmap">
-      <h2>Status &amp; Roadmap</h2>
-      <p class="sec-sub">Current progress across Linux, macOS, and Windows.</p>
-      <div class="roadmap">
-        <div class="rm-card">
-          <div class="rm-ver rm-done">v0.2 &mdash; Shipped</div>
-          <ul>
-            <li>Hybrid X25519 + ML-KEM-768 L3 tunnel</li>
-            <li>AEAD-encrypted DHT + Nostr discovery</li>
-            <li>STUN, UPnP IGD &amp; blind WebSocket relay</li>
-            <li>Signed blocklist &amp; cross-restart replay guard</li>
-          </ul>
-        </div>
-        <div class="rm-card">
-          <div class="rm-ver rm-cur">v0.3 &mdash; Current</div>
-          <ul>
-            <li>Live <code>zw status</code> &amp; <code>zw top</code> IPC telemetry</li>
-            <li>Dual-stack IPv6 ULA (<code>fd7a::/16</code>) TUN</li>
-            <li>Peer-as-Relay (<code>0x06</code>) zero-knowledge forwarding</li>
-            <li><code>NodeCert</code>, paged <code>SignedRoster</code> &amp; paginated <code>BlocklistGossip</code></li>
-          </ul>
-        </div>
-        <div class="rm-card">
-          <div class="rm-ver rm-next">v0.4 &mdash; Planned</div>
-          <ul>
-            <li>MagicDNS local peer name resolution</li>
-            <li>Subnet routing / LAN exit nodes</li>
-            <li>OS packages (Homebrew, deb/rpm, Winget)</li>
-          </ul>
-        </div>
-      </div>
-    </section>
+<!-- 4 TRUST -->
+<section id="trust">
+<h2 class="center" data-en="Nobody can read it." data-zh="誰都讀不到。">Nobody can read it.</h2>
+<p class="sec-sub center" data-en="Here is exactly what each party can and cannot see. No fine print." data-zh="誰看得到什麼、看不到什麼，全部攤開來講。沒有小字。">Here is exactly what each party can and cannot see. No fine print.</p>
+<div class="table-wrap"><table>
+<thead><tr>
+<th data-en="Who" data-zh="誰">Who</th>
+<th data-en="Can see" data-zh="看得到">Can see</th>
+<th data-en="Cannot see" data-zh="看不到">Cannot see</th>
+</tr></thead>
+<tbody>
+<tr><td><strong data-en="Discovery (DHT / Nostr)" data-zh="找人通道（DHT / Nostr）">Discovery (DHT / Nostr)</strong></td>
+<td data-en="Encrypted announcement blobs and connection metadata" data-zh="加密過的公告，還有連線的中繼資料">Encrypted announcement blobs and connection metadata</td>
+<td data-en="Your addresses, member list, or any traffic" data-zh="你的位址、成員名單、流量內容">Your addresses, member list, or any traffic</td></tr>
+<tr><td><strong data-en="Relays (peer or blind)" data-zh="幫忙轉發的人">Relays (peer or blind)</strong></td>
+<td data-en="That two nodes are talking, and packet sizes and timing" data-zh="有兩個節點在講話，封包多大、什麼時候送">That two nodes are talking, and packet sizes and timing</td>
+<td data-en="Keys, handshake secrets, or decrypted payloads" data-zh="金鑰、握手的秘密、解密後的內容">Keys, handshake secrets, or decrypted payloads</td></tr>
+<tr><td><strong data-en="The admin" data-zh="管理員">The admin</strong></td>
+<td data-en="Who they invited; they can revoke a member" data-zh="自己邀請過誰，也可以把人踢掉">Who they invited; they can revoke a member</td>
+<td data-en="Your traffic — the admin key never touches session keys" data-zh="你的流量。管理金鑰碰不到連線金鑰">Your traffic — the admin key never touches session keys</td></tr>
+<tr><td><strong data-en="A control server" data-zh="控制伺服器">A control server</strong></td>
+<td class="hl" data-en="Does not exist" data-zh="不存在">Does not exist</td>
+<td class="hl" data-en="There is no central member list, no session keys, no telemetry phoning home" data-zh="沒有中央成員名單，沒有連線金鑰，也沒有偷偷回傳的使用數據">There is no central member list, no session keys, no telemetry phoning home</td></tr>
+</tbody></table></div>
+<p class="note"><strong data-en="Honest limit:" data-zh="先講清楚：">Honest limit:</strong>
+<span data-en=" zeroweft has not had an independent third-party security audit yet. The protocol spec and test vectors are public so anyone can check our work — but do not treat it as audited software." data-zh=" zeroweft 還沒經過獨立的第三方安全審計。規格和測試向量都是公開的，誰都能查——但別把它當成已經審計過的軟體。"> zeroweft has not had an independent third-party security audit yet. The protocol spec and test vectors are public so anyone can check our work — but do not treat it as audited software.</span></p>
+</section>
 
-    <footer>
-      <div>zeroweft &mdash; Dual-licensed under MIT / Apache-2.0 &bull; <a href="https://github.com/herber523/zeroweft/blob/main/SPEC.md" rel="noopener">SPEC.md</a> &bull; <a href="https://github.com/herber523/zeroweft/blob/main/SECURITY.md" rel="noopener">SECURITY.md</a></div>
-      <div><a href="https://github.com/herber523/zeroweft" rel="noopener">github.com/herber523/zeroweft</a></div>
-    </footer>
-  </main>
+<!-- 5 COMPARE -->
+<section>
+<h2 class="center" data-en="Different. On purpose." data-zh="不一樣，就是不一樣。">Different. On purpose.</h2>
+<p class="sec-sub center" data-en="Mature products win on polish and infrastructure. zeroweft wins where architecture matters." data-zh="成熟的產品贏在打磨和基礎設施。zeroweft 贏在架構的選擇。">Mature products win on polish and infrastructure. zeroweft wins where architecture matters.</p>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th>zeroweft</th><th>Tailscale</th><th>ZeroTier</th><th>Nebula</th></tr></thead>
+<tbody>
+<tr><td><strong data-en="Central control" data-zh="中央控制">Central control</strong></td>
+<td class="hl" data-en="None" data-zh="沒有">None</td><td data-en="Vendor cloud" data-zh="廠商的雲端">Vendor cloud</td><td data-en="Vendor controller" data-zh="廠商的控制器">Vendor controller</td><td data-en="Self-hosted lighthouse" data-zh="自己架的 lighthouse">Self-hosted lighthouse</td></tr>
+<tr><td><strong data-en="Post-quantum encryption" data-zh="後量子加密">Post-quantum encryption</strong></td>
+<td class="hl" data-en="Yes, by default" data-zh="有，預設就開">Yes, by default</td><td data-en="No" data-zh="沒有">No</td><td data-en="No" data-zh="沒有">No</td><td data-en="No" data-zh="沒有">No</td></tr>
+<tr><td><strong data-en="Servers you must run" data-zh="你要自己架幾台伺服器">Servers you must run</strong></td>
+<td class="hl" data-en="Zero" data-zh="零台">Zero</td><td data-en="Zero (vendor runs them)" data-zh="零台，廠商幫你管">Zero (vendor runs them)</td><td data-en="Zero (vendor runs them)" data-zh="零台，廠商幫你管">Zero (vendor runs them)</td><td data-en="At least one lighthouse" data-zh="至少一台 lighthouse">At least one lighthouse</td></tr>
+<tr><td><strong data-en="Best for" data-zh="適合誰">Best for</strong></td>
+<td data-en="Small groups who distrust central control" data-zh="不想把控制權交出去的小群組">Small groups who distrust central control</td>
+<td data-en="Teams wanting zero-effort setup" data-zh="想要什麼都不用管的團隊">Teams wanting zero-effort setup</td>
+<td data-en="LAN-style virtual networks" data-zh="需要區網感覺的人">LAN-style virtual networks</td>
+<td data-en="Self-hosters with fixed infrastructure" data-zh="有固定基礎設施、習慣自架的人">Self-hosters with fixed infrastructure</td></tr>
+</tbody></table></div>
+</section>
 
-  <script>
-    document.querySelectorAll('.copy-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const text = btn.getAttribute('data-copy');
-        try {
-          await navigator.clipboard.writeText(text);
-          const orig = btn.textContent;
-          btn.textContent = 'Copied!';
-          btn.classList.add('copied');
-          setTimeout(() => {
-            btn.textContent = orig;
-            btn.classList.remove('copied');
-          }, 1400);
-        } catch (_) {
-          btn.textContent = 'Failed';
-        }
-      });
-    });
-  </script>
+<!-- 6 QUICKSTART -->
+<section id="quickstart">
+<h2 class="center" data-en="Two machines. Three commands." data-zh="兩台機器。三個指令。">Two machines. Three commands.</h2>
+<p class="sec-sub center" data-en="The admin creates the network and one invitation link. Bob pastes it. Then both sides are up." data-zh="管理員開好網路、產一個邀請連結，Bob 貼上，兩邊就通了。">The admin creates the network and one invitation link. Bob pastes it. Then both sides are up.</p>
+<div class="code-grid">
+<div class="code-card">
+<div class="code-head"><span data-en="NODE A · ADMIN" data-zh="節點 A · 管理員">NODE A · ADMIN</span><button class="copy-btn" type="button" data-copy="codeA" data-en="Copy" data-zh="複製">Copy</button></div>
+<pre id="codeA">zw init
+zw invite --enroll bob
+<span class="cm"># send the zw://e/… link to Bob</span>
+sudo zw up</pre>
+</div>
+<div class="code-card">
+<div class="code-head"><span data-en="NODE B · BOB" data-zh="節點 B · BOB">NODE B · BOB</span><button class="copy-btn" type="button" data-copy="codeB" data-en="Copy" data-zh="複製">Copy</button></div>
+<pre id="codeB">zw join zw://e/…
+sudo zw up
+<span class="cm"># ping the admin by name</span>
+ping admin.zw.internal</pre>
+</div>
+</div>
+<p class="note center"><span data-en="Check the connection any time with " data-zh="隨時打 ">Check the connection any time with </span><code>zw status</code><span data-en=", and diagnose NAT or discovery problems with " data-zh=" 看連線狀態，打 ">，</span><code>zw doctor</code><span data-en="." data-zh=" 查 NAT 和探索的問題。">.</span></p>
+</section>
+
+<!-- 7 NOT + ROADMAP -->
+<section>
+<div class="two-col">
+<div>
+<h2 data-en="Not these things." data-zh="不是這些東西。">Not these things.</h2>
+<ul class="plain">
+<li><strong data-en="Not a Tailscale replacement." data-zh="它不是 Tailscale 的替代品。">Not a Tailscale replacement.</strong> <span data-en="No GUI, no SSO, no enterprise console. It is a CLI for people who prefer it that way." data-zh="沒有圖形介面，沒有 SSO，沒有企業後台。這是給習慣打指令的人用的。">No GUI, no SSO, no enterprise console. It is a CLI for people who prefer it that way.</span></li>
+<li><strong data-en="Not built for huge networks." data-zh="它不是為大網路設計的。">Not built for huge networks.</strong> <span data-en="Virtual addresses are derived from identity, which suits small groups, not thousands of nodes." data-zh="虛擬位址直接從身分算出來，小群組剛剛好，上千台就不適合了。">Virtual addresses are derived from identity, which suits small groups, not thousands of nodes.</span></li>
+<li><strong data-en="Not audited yet." data-zh="它還沒被審計過。">Not audited yet.</strong> <span data-en="The handshake is custom and the spec is public. Treat it as early-stage security software." data-zh="握手是自訂的，規格公開。請把它當早期階段的安全軟體看待。">The handshake is custom and the spec is public. Treat it as early-stage security software.</span></li>
+</ul>
+</div>
+<div>
+<h2 data-en="Where it stands." data-zh="做到哪了。">Where it stands.</h2>
+<ul class="plain">
+<li><strong>v0.3</strong> <span data-en="— enrollment links, dynamic admission, peer relay, observability." data-zh="——邀請連結、動態准入、節點轉發、可觀測性。">— enrollment links, dynamic admission, peer relay, observability.</span></li>
+<li><strong data-en="Now" data-zh="現在">Now</strong> <span data-en="— dogfooding on real networks and hardening from review findings." data-zh="——在真實網路上自己天天用，照 review 的結果一項一項補。">— dogfooding on real networks and hardening from review findings.</span></li>
+<li><strong data-en="Next" data-zh="下一步">Next</strong> <span data-en="— packaging, name resolution polish, and an independent security review when the design settles." data-zh="——打包發行、把名稱解析打磨好，設計定下來之後，找人做獨立安全審查。">— packaging, name resolution polish, and an independent security review when the design settles.</span></li>
+</ul>
+</div>
+</div>
+</section>
+
+</main>
+<div class="container"><footer>
+<span>zeroweft · <span data-en="MIT OR Apache-2.0" data-zh="MIT 或 Apache-2.0 授權">MIT OR Apache-2.0</span></span>
+<span><a href="https://github.com/herber523/zeroweft" rel="noopener">GitHub</a> · <a href="https://github.com/herber523/zeroweft/blob/main/SPEC.md" rel="noopener">SPEC</a> · <a href="https://github.com/herber523/zeroweft/blob/main/SECURITY.md" rel="noopener">Security</a></span>
+</footer></div>
+
+<script>
+let lang=localStorage.getItem('zw-lang')||'en';
+const caps={
+ en:["Your traffic gets <b style='color:#fb7185'>recorded</b>. Recordings wait for a quantum computer.",
+     "<b style='color:#2dd4bf'>zeroweft</b>: no center, post-quantum encryption. Recorded = noise. Forever."],
+ zh:["你的流量會被<b style='color:#fb7185'>錄下來存著</b>。存著不會過期，它在等量子電腦。",
+     "<b style='color:#2dd4bf'>zeroweft</b>：沒有中心、後量子加密。錄到的永遠只是亂碼。"]};
+const labels={en:['you','not yours',"someone's archive",'your peer'],zh:['你','不是你的機器','某人的硬碟','對方']};
+function applyLang(){
+ document.documentElement.lang=lang==='zh'?'zh-Hant':'en';
+ document.querySelectorAll('[data-en]').forEach(el=>{el.textContent=el.dataset[lang];});
+ document.getElementById('langBtn').textContent=lang==='en'?'繁中':'EN';
+ localStorage.setItem('zw-lang',lang);
+}
+document.getElementById('langBtn').onclick=()=>{lang=lang==='en'?'zh':'en';applyLang();};
+applyLang();
+document.querySelectorAll('.copy-btn').forEach(b=>b.onclick=()=>{
+ const t=document.getElementById(b.dataset.copy).innerText;
+ navigator.clipboard&&navigator.clipboard.writeText(t);
+ b.textContent=lang==='zh'?'已複製':'Copied';
+ setTimeout(()=>b.textContent=b.dataset[lang],1400);});
+
+// hero canvas: 7s problem -> solution loop (only animated element on the page)
+const cv=document.getElementById('heroCanvas'),ctx=cv.getContext('2d'),cap=document.getElementById('heroCap');
+const A={x:110,y:140},B={x:530,y:140},MID={x:320,y:85},DISK={x:320,y:240};
+let packets=[],copies=[];
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function ease(t){return t<.5?2*t*t:1-Math.pow(-2*t+2,2)/2}
+function lerp(a,b,t){return a+(b-a)*t}
+function node(p,color,label,now,i){
+ const pulse=reduced?1:1+Math.sin(now/450+i*1.4)*.1;
+ const gr=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,32*pulse);
+ gr.addColorStop(0,color+'55');gr.addColorStop(1,color+'00');
+ ctx.fillStyle=gr;ctx.beginPath();ctx.arc(p.x,p.y,32*pulse,0,7);ctx.fill();
+ ctx.fillStyle='#0e131b';ctx.strokeStyle=color;ctx.lineWidth=1.6;
+ ctx.beginPath();ctx.arc(p.x,p.y,16*pulse,0,7);ctx.fill();ctx.stroke();
+ ctx.fillStyle='#a3b3c6';ctx.font='12px ui-monospace,monospace';ctx.textAlign='center';
+ ctx.fillText(label,p.x,p.y+38);}
+function draw(now){
+ const cycle=7000,el=reduced?4000:now%cycle,s=el<3500?0:1,lt=(el%3500)/3500;
+ cap.innerHTML=caps[lang][s];
+ cap.style.opacity=reduced?1:Math.min(1,lt*6);
+ ctx.clearRect(0,0,640,300);
+ const g=ctx.createRadialGradient(320,130,40,320,150,420);
+ g.addColorStop(0,s?'rgba(45,212,191,.10)':'rgba(251,113,133,.07)');g.addColorStop(1,'rgba(7,9,13,0)');
+ ctx.fillStyle=g;ctx.fillRect(0,0,640,300);
+ ctx.lineWidth=1.5;ctx.strokeStyle=s?'rgba(45,212,191,.6)':'rgba(251,113,133,.5)';
+ ctx.beginPath();
+ if(!s){ctx.moveTo(A.x,A.y);ctx.quadraticCurveTo(MID.x,MID.y-25,B.x,B.y);}
+ else{ctx.moveTo(A.x,A.y);ctx.quadraticCurveTo(320,60,B.x,B.y);
+      ctx.moveTo(A.x,A.y);ctx.quadraticCurveTo(320,220,B.x,B.y);}
+ ctx.stroke();
+ if(!reduced&&Math.random()<.3)packets.push({t:0,s});
+ if(reduced&&packets.length===0)packets=[{t:.3,s:1},{t:.6,s:1}];
+ packets=packets.filter(p=>p.t<1.1);
+ packets.forEach(p=>{if(!reduced)p.t+=.011;const t=Math.min(1,p.t),u=1-t;
+   const cy=p.s?60:MID.y-25;
+   const x=u*u*A.x+2*u*t*320+t*t*B.x,y=u*u*A.y+2*u*t*cy+t*t*B.y;
+   const col=p.s?'#2dd4bf':'#fbbf24';
+   const gr=ctx.createRadialGradient(x,y,0,x,y,11);
+   gr.addColorStop(0,col);gr.addColorStop(1,col+'00');
+   ctx.fillStyle=gr;ctx.beginPath();ctx.arc(x,y,11,0,7);ctx.fill();
+   if(!p.s&&t>.45&&t<.55&&Math.random()<.5)copies.push({x,y,t:0});});
+ copies=copies.filter(c=>c.t<1);
+ copies.forEach(c=>{c.t+=.03;const x=lerp(c.x,DISK.x,ease(c.t)),y=lerp(c.y,DISK.y,ease(c.t));
+   ctx.fillStyle='rgba(251,113,133,.85)';ctx.beginPath();ctx.arc(x,y,3.5,0,7);ctx.fill();});
+ if(!s){ctx.globalAlpha=Math.min(1,lt*5);
+   ctx.fillStyle='#2a141c';ctx.strokeStyle='#fb7185';ctx.lineWidth=1.5;
+   ctx.beginPath();ctx.roundRect(MID.x-42,MID.y-48,84,38,8);ctx.fill();ctx.stroke();
+   ctx.fillStyle='#fb7185';ctx.font='11px ui-monospace,monospace';ctx.textAlign='center';
+   ctx.fillText(labels[lang][1],MID.x,MID.y-25);
+   ctx.fillStyle='#141b26';ctx.strokeStyle='#8b9bb0';
+   ctx.beginPath();ctx.roundRect(DISK.x-70,DISK.y-24,140,48,9);ctx.fill();ctx.stroke();
+   ctx.fillStyle='#a3b3c6';ctx.font='12px ui-monospace,monospace';
+   ctx.fillText(labels[lang][2],DISK.x,DISK.y+4);
+   ctx.globalAlpha=1;}
+ node(A,s?'#2dd4bf':'#38bdf8',labels[lang][0],now,0);
+ node(B,s?'#2dd4bf':'#38bdf8',labels[lang][3],now,1);
+ if(!reduced)requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+setInterval(()=>{if(reduced)draw(performance.now())},600);
+</script>
 </body>
 </html>
