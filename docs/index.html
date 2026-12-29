@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>zeroweft — Post-Quantum, Zero-Server L3 Mesh VPN</title>
+  <meta name="description" content="Post-quantum, zero-server L3 mesh VPN written in pure Rust. Hybrid X25519 + ML-KEM-768, encrypted Mainline DHT + Nostr discovery, deterministic virtual IPs.">
+  <style>
+    :root {
+      --bg: #07090d;
+      --surface: #0e131b;
+      --surface-2: #141b26;
+      --border: #1e2836;
+      --text: #e6edf5;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --accent-2: #2dd4bf;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: var(--sans);
+      background:
+        radial-gradient(900px 420px at 15% -5%, rgba(56, 189, 248, 0.14), transparent 65%),
+        radial-gradient(760px 380px at 85% 0%, rgba(45, 212, 191, 0.11), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+      background: rgba(7, 9, 13, 0.72);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+
+    nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.8);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 0.92rem;
+    }
+
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+
+    .hero {
+      padding: 76px 0 56px;
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 44px;
+      align-items: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--accent-2);
+      background: rgba(45, 212, 191, 0.08);
+      border: 1px solid rgba(45, 212, 191, 0.25);
+      padding: 5px 11px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      font-size: clamp(2.2rem, 4.4vw, 3.25rem);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+      margin-bottom: 18px;
+    }
+
+    .gradient {
+      background: linear-gradient(95deg, var(--accent), var(--accent-2));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .lead {
+      font-size: 1.08rem;
+      color: var(--muted);
+      max-width: 52ch;
+      margin-bottom: 28px;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.94rem;
+      font-weight: 600;
+      padding: 11px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn:hover { transform: translateY(-1px); text-decoration: none; }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #0ea5e9, #14b8a6);
+      border-color: transparent;
+      color: #041016;
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .btn-secondary:hover { border-color: #314258; background: var(--surface-2); }
+
+    .terminal {
+      background: #0a0e15;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+
+    .term-bar {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 11px 14px;
+      background: #101620;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .term-dot { width: 10px; height: 10px; border-radius: 50%; }
+    .d-red { background: #ef4444; }
+    .d-yel { background: #f59e0b; }
+    .d-grn { background: #22c55e; }
+    .term-title {
+      margin-left: 8px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
+    .term-body {
+      padding: 16px 18px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      line-height: 1.65;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .prompt { color: var(--accent-2); }
+    .dim { color: #64748b; }
+    .ok { color: var(--green); }
+    .hi { color: var(--accent); }
+    .warn { color: var(--amber); }
+
+    section { padding: 52px 0; }
+
+    h2 {
+      font-size: 1.65rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 10px;
+    }
+
+    .sec-sub {
+      color: var(--muted);
+      margin-bottom: 28px;
+      max-width: 64ch;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+
+    .card h3 {
+      font-size: 1rem;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card p {
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+
+    .tag {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+
+    .steps {
+      display: grid;
+      gap: 14px;
+    }
+
+    .step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .step-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .step-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .step-content { min-width: 0; }
+    .step-label {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+
+    .step code {
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      color: var(--text);
+      word-break: break-all;
+    }
+
+    .copy-btn {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 6px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .copy-btn:hover { color: var(--text); border-color: #364960; }
+    .copy-btn.copied { color: var(--green); border-color: rgba(52, 211, 153, 0.5); }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+
+    th, td {
+      padding: 13px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    th {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: #101620;
+    }
+
+    td code {
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      color: var(--accent-2);
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin-top: 32px;
+      padding: 28px 0 40px;
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    @media (max-width: 860px) {
+      .hero { grid-template-columns: 1fr; padding-top: 44px; }
+      .nav-links { gap: 14px; font-size: 0.85rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container">
+      <nav>
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span>zeroweft</span>
+        </div>
+        <div class="nav-links">
+          <a href="#architecture">Architecture</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="#specs">Specs</a>
+          <a href="https://github.com/herber523/zeroweft" rel="noopener">GitHub</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div>
+        <div class="badge">PURE RUST &bull; FIPS 203 ML-KEM-768 &bull; ZERO-SERVER</div>
+        <h1>A <span class="gradient">post-quantum</span> L3 mesh VPN with no coordination server.</h1>
+        <p class="lead">
+          zeroweft establishes hybrid <code>X25519 + ML-KEM-768</code> tunnels directly between peers using encrypted Mainline DHT and Nostr discovery, deterministic virtual IPs, and zero central infrastructure.
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="#quickstart">Get Started</a>
+          <a class="btn btn-secondary" href="https://github.com/herber523/zeroweft" rel="noopener">View on GitHub &rarr;</a>
+        </div>
+      </div>
+
+      <div class="terminal" aria-label="zeroweft live terminal demo">
+        <div class="term-bar">
+          <span class="term-dot d-red"></span>
+          <span class="term-dot d-yel"></span>
+          <span class="term-dot d-grn"></span>
+          <span class="term-title">zw &mdash; macOS &harr; Linux GCP</span>
+        </div>
+        <div class="term-body"><span class="prompt">$</span> zw init
+<span class="dim">initialized ~/.config/zeroweft/node.toml</span>
+node_id:        <span class="hi">a7c4e19b…8f20d3</span>
+ipv4:           <span class="ok">100.91.42.17/10</span>
+ipv6:           <span class="ok">fd7a:19c8:…:4b21/16</span>
+network_secret: <span class="warn">c4902f…1e8a77</span>
+
+<span class="prompt">$</span> zw add 3f82c1d0…991e4a --name gcp-vm
+<span class="ok">added peer gcp-vm</span> (3f82c1d0…991e4a)
+peer_ipv4: 100.78.115.4/32
+
+<span class="prompt">$</span> sudo zw up
+zeroweft up: tun=utun5 mtu=1280 peers=1
+discovery: Mainline DHT (BEP 44) enabled
+discovery: Nostr relays enabled (3)
+stun: discovered reflexive endpoint <span class="hi">203.0.113.44:54192</span>
+discovery: published 1 candidate(s) <span class="dim">[encrypted, blinded d-tag]</span>
+discovery: lookup 3f82c1d0 found 1 candidate(s)
+
+<span class="prompt">$</span> ping -c 2 100.78.115.4
+64 bytes from 100.78.115.4: icmp_seq=0 ttl=64 time=<span class="ok">13.4 ms</span>
+64 bytes from 100.78.115.4: icmp_seq=1 ttl=64 time=<span class="ok">12.9 ms</span></div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <h2>Core Architecture</h2>
+      <p class="sec-sub">Built as a clean four-crate Rust workspace with a pure, zero-I/O cryptographic state machine at the core.</p>
+      <div class="grid">
+        <article class="card">
+          <h3>Hybrid PQ Handshake <span class="tag">X25519 + ML-KEM-768</span></h3>
+          <p>Combines classical X25519 with FIPS 203 ML-KEM-768, Ed25519 identity signatures, WireGuard-style stateless BLAKE3 MAC1 DoS protection, 64-bit replay window, and zero-drop in-band rekeying.</p>
+        </article>
+        <article class="card">
+          <h3>Encrypted Discovery <span class="tag">DHT + Nostr WSS</span></h3>
+          <p>Publishes ChaCha20Poly1305-encrypted announcements simultaneously to Mainline DHT (BEP 44) and Nostr relays (kind 30078 over TLS/443) using blinded 32-hex <code>d</code> tags and ephemeral BIP-340 Schnorr keys.</p>
+        </article>
+        <article class="card">
+          <h3>Single-Key Virtual IPs <span class="tag">100.64/10 + fd7a::/16</span></h3>
+          <p>One Ed25519 keypair derives your static X25519 key via Montgomery birational mapping and deterministic BLAKE3-hashed IPv4/IPv6 tunnel addresses—no IPAM or config drift.</p>
+        </article>
+        <article class="card">
+          <h3>STUN &amp; Hole Punching <span class="tag">RFC 5389</span></h3>
+          <p>Zero-dependency STUN probe runs on the bound dual-stack UDP socket to discover reflexive endpoints, then probes candidate IPv4/IPv6 paths simultaneously and supports authenticated roaming.</p>
+        </article>
+        <article class="card">
+          <h3>Blind Relay Fallback <span class="tag">zw relay</span></h3>
+          <p>When symmetric NAT blocks direct UDP, peers seamlessly fall back to a zero-knowledge WebSocket forwarder keyed solely by 32-byte <code>NodeID</code> without ever exposing plaintext.</p>
+        </article>
+        <article class="card">
+          <h3>Signed Blocklist <span class="tag">Anti-Rollback</span></h3>
+          <p>Ed25519 admin-signed revocation manifests enforce strict monotonic versioning, block revoked peers even with cached Tier 0 endpoints, and immediately tear down active sessions.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>3-Step Quickstart</h2>
+      <p class="sec-sub">Install with <code>cargo build --release -p zw-cli</code>, then spin up a mesh node in three commands.</p>
+      <div class="steps">
+        <div class="step">
+          <div class="step-left">
+            <span class="step-num">1</span>
+            <div class="step-content">
+              <div class="step-label">Generate single Ed25519 identity, encrypted <code>network_secret</code>, DHT + Nostr defaults</div>
+              <code>zw init &amp;&amp; zw id</code>
+            </div>
+          </div>
+          <button class="copy-btn" type="button" data-copy="zw init && zw id">Copy</button>
+        </div>
+
+        <div class="step">
+          <div class="step-left">
+            <span class="step-num">2</span>
+            <div class="step-content">
+              <div class="step-label">Add a peer by NodeID (X25519 key &amp; virtual IP derived automatically)</div>
+              <code>zw add &lt;peer-node-id&gt; --name peer1</code>
+            </div>
+          </div>
+          <button class="copy-btn" type="button" data-copy="zw add <peer-node-id> --name peer1">Copy</button>
+        </div>
+
+        <div class="step">
+          <div class="step-left">
+            <span class="step-num">3</span>
+            <div class="step-content">
+              <div class="step-label">Start the dual-stack L3 tunnel (STUN + DHT/Nostr encrypted discovery)</div>
+              <code>sudo zw up</code>
+            </div>
+          </div>
+          <button class="copy-btn" type="button" data-copy="sudo zw up">Copy</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="specs">
+      <h2>Cryptographic &amp; Wire Overhead</h2>
+      <p class="sec-sub">Explicit big-endian framing designed to avoid IP fragmentation on standard Ethernet and IPv6 minimum MTUs.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Specification</th>
+              <th>Wire Size / Overhead</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>HS_INIT</code></td>
+              <td>X25519 + ML-KEM-768 ek + Ed25519 sig + BLAKE3 MAC1</td>
+              <td><code>1,373 B</code> (2 UDP chunks: 1,005 B + 378 B)</td>
+            </tr>
+            <tr>
+              <td><code>HS_RESP</code></td>
+              <td>X25519 + ML-KEM-768 ct + Ed25519 sig + BLAKE3 MAC1</td>
+              <td><code>1,241 B</code> (2 UDP chunks: 1,005 B + 246 B)</td>
+            </tr>
+            <tr>
+              <td><code>DataFrame</code></td>
+              <td>ChaCha20Poly1305 AEAD, 13 B header + 16 B tag</td>
+              <td><code>29 B</code> overhead (1:1 with TUN L3 packets)</td>
+            </tr>
+            <tr>
+              <td><code>Keepalive</code></td>
+              <td>Type + receiver_index + counter</td>
+              <td><code>13 B</code></td>
+            </tr>
+            <tr>
+              <td><code>PeerAnnouncement</code></td>
+              <td>Max 8 candidate IPv4/IPv6 addrs + Ed25519 sig</td>
+              <td><code>&le; 226 B</code> plain / <code>&le; 256 B</code> AEAD envelope</td>
+            </tr>
+            <tr>
+              <td>Default Tunnel MTU</td>
+              <td>Matches IPv6 minimum MTU to prevent outer fragmentation</td>
+              <td><code>1280 B</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      <div>zeroweft &mdash; Dual-licensed under MIT / Apache-2.0</div>
+      <div><a href="https://github.com/herber523/zeroweft" rel="noopener">github.com/herber523/zeroweft</a></div>
+    </footer>
+  </main>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const text = btn.getAttribute('data-copy');
+        try {
+          await navigator.clipboard.writeText(text);
+          const orig = btn.textContent;
+          btn.textContent = 'Copied!';
+          btn.classList.add('copied');
+          setTimeout(() => {
+            btn.textContent = orig;
+            btn.classList.remove('copied');
+          }, 1400);
+        } catch (_) {
+          btn.textContent = 'Failed';
+        }
+      });
+    });
+  </script>
+</body>
+</html>

@@ -192,7 +192,7 @@ fn cmd_init(
     let ipv6 = derive_node_ipv6(&node_id);
 
     let content = format!(
-        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnetwork_secret = \"{secret_hex}\"\n",
+        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnostr_relays = [\"wss://relay.damus.io\", \"wss://nos.lol\", \"wss://relay.primal.net\"]\nnetwork_secret = \"{secret_hex}\"\n",
         hex::encode(identity.ed25519_secret_bytes())
     );
     fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
