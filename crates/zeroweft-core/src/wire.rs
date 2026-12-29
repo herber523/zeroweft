@@ -99,8 +99,11 @@ pub const COOKIE_LEN: usize = 16;
 /// Total wire length of a `CookieReply` packet: `type (1) + receiver_index (4) + cookie (16) + mac2 (16)`.
 pub const COOKIE_REPLY_LEN: usize = 1 + 4 + COOKIE_LEN + MAC1_LEN;
 
-/// Header length of a `PeerRelay` packet: `packet_type (1) + node_id (32)`.
-pub const PEER_RELAY_HEADER_LEN: usize = 1 + 32;
+/// Length of the session-authenticated BLAKE3 MAC tag on a `PeerRelay` (`0x06`) envelope.
+pub const PEER_RELAY_TAG_LEN: usize = MAC1_LEN;
+
+/// Header length of a `PeerRelay` packet: `packet_type (1) + node_id (32) + auth_tag (16)`.
+pub const PEER_RELAY_HEADER_LEN: usize = 1 + 32 + PEER_RELAY_TAG_LEN;
 
 /// Maximum plaintext payload bytes allowed in a `BlocklistGossip` (`0x05`) datagram
 /// so it fits inside a single safe UDP packet without IP fragmentation.

@@ -117,6 +117,10 @@ pub(super) enum MaintEvent {
     UpnpMapped {
         lease: Option<UpnpLease>,
     },
+    RelayConnected {
+        client: Option<RelayClient>,
+        url: String,
+    },
 }
 
 /// Configuration for [`Tunnel`].
@@ -286,6 +290,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) relay: Option<RelayClient>,
     pub(super) relay_url: Option<String>,
     pub(super) last_relay_reconnect: Option<Instant>,
+    pub(super) relay_connect_in_flight: bool,
     pub(super) enable_peer_relay: bool,
     pub(super) endpoint_cache: EndpointCache,
     pub(super) endpoint_cache_path: Option<PathBuf>,
@@ -469,6 +474,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             relay: None,
             relay_url: config.relay_url,
             last_relay_reconnect: None,
+            relay_connect_in_flight: false,
             enable_peer_relay: config.enable_peer_relay,
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
@@ -637,6 +643,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         let ipc_listener = crate::telemetry::bind_ipc_listener(self.ipc_socket_path.as_deref());
         #[cfg(not(unix))]
         let ipc_listener = ();
+        #[cfg(unix)]
+        let mut ipc_backoff = IPC_ACCEPT_BACKOFF_INITIAL;
+        #[cfg(unix)]
+        let mut ipc_retry_at: Option<Instant> = None;
 
         // Kick off initial publish/lookup/handshakes.
         self.run_maintenance().await;
@@ -685,10 +695,21 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         }
                     }
                 }
-                maybe_ipc = accept_ipc(&ipc_listener) => {
-                    if let Some(stream) = maybe_ipc {
-                        write_ipc_snapshot(stream, &self.snapshot()).await;
+                maybe_ipc = accept_ipc(&ipc_listener, #[cfg(unix)] ipc_retry_at) => {
+                    #[cfg(unix)]
+                    match maybe_ipc {
+                        IpcAccept::Stream(stream) => {
+                            ipc_backoff = IPC_ACCEPT_BACKOFF_INITIAL;
+                            ipc_retry_at = None;
+                            write_ipc_snapshot(stream, &self.snapshot()).await;
+                        }
+                        IpcAccept::Error => {
+                            ipc_retry_at = Some(Instant::now() + ipc_backoff);
+                            ipc_backoff = next_ipc_backoff(ipc_backoff);
+                        }
                     }
+                    #[cfg(not(unix))]
+                    let _ = maybe_ipc;
                 }
                 maybe_maint = self.maint_rx.recv() => {
                     if let Some(ev) = maybe_maint {
@@ -1019,10 +1040,38 @@ pub(super) fn unix_now_ns() -> u64 {
 }
 
 #[cfg(unix)]
-async fn accept_ipc(listener: &Option<tokio::net::UnixListener>) -> Option<tokio::net::UnixStream> {
-    match listener {
-        Some(l) => l.accept().await.ok().map(|(s, _)| s),
-        None => std::future::pending().await,
+const IPC_ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+#[cfg(unix)]
+const IPC_ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+enum IpcAccept {
+    Stream(tokio::net::UnixStream),
+    Error,
+}
+
+#[cfg(unix)]
+fn next_ipc_backoff(current: Duration) -> Duration {
+    (current * 2).min(IPC_ACCEPT_BACKOFF_MAX)
+}
+
+#[cfg(unix)]
+async fn accept_ipc(
+    listener: &Option<tokio::net::UnixListener>,
+    retry_at: Option<Instant>,
+) -> IpcAccept {
+    let Some(l) = listener else {
+        return std::future::pending().await;
+    };
+    if let Some(at) = retry_at {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+    }
+    match l.accept().await {
+        Ok((s, _)) => IpcAccept::Stream(s),
+        Err(e) => {
+            tracing::warn!(error = %e, "IPC accept error; backing off");
+            IpcAccept::Error
+        }
     }
 }
 
@@ -1039,9 +1088,6 @@ async fn write_ipc_snapshot(mut stream: tokio::net::UnixStream, snap: &TunnelSta
 async fn accept_ipc(_listener: &()) -> Option<()> {
     std::future::pending().await
 }
-
-#[cfg(not(unix))]
-async fn write_ipc_snapshot(_stream: (), _snap: &TunnelStatusSnapshot) {}
 
 pub(super) fn probe_targets(
     endpoint: Option<SocketAddr>,
@@ -1454,5 +1500,162 @@ mod tests {
             .unwrap()
             .expect("announcement must be published");
         assert!(ann.addrs.contains(&reflexive));
+    }
+
+    #[tokio::test]
+    async fn unreachable_relay_connect_does_not_block_maintenance() {
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(8);
+        let mut cfg = TunnelConfig::new(local, Vec::new());
+        cfg.enable_stun = false;
+        // TEST-NET-1 unreachable address; inline connect would stall the loop.
+        cfg.relay_url = Some("ws://192.0.2.1:51878".to_string());
+        cfg.periodic_republish_interval = Duration::from_secs(60);
+
+        let mut tunnel = Tunnel::new(tun, sock, cfg);
+        let start = Instant::now();
+        tunnel.run_maintenance().await;
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "run_maintenance blocked on unreachable relay connect"
+        );
+        assert!(tunnel.relay_connect_in_flight);
+        assert!(tunnel.relay.is_none());
+
+        // Subsequent tick while in flight does not spawn a second connect.
+        let prev_attempt = tunnel.last_relay_reconnect;
+        tunnel.run_maintenance().await;
+        assert_eq!(tunnel.last_relay_reconnect, prev_attempt);
+
+        // Failed connect clears in-flight flag cleanly.
+        tunnel
+            .handle_maint_event(MaintEvent::RelayConnected {
+                client: None,
+                url: "ws://192.0.2.1:51878".to_string(),
+            })
+            .await;
+        assert!(!tunnel.relay_connect_in_flight);
+        assert!(tunnel.relay.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_accept_backoff_doubles_caps_and_waits() {
+        assert_eq!(
+            next_ipc_backoff(IPC_ACCEPT_BACKOFF_INITIAL),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_ipc_backoff(Duration::from_millis(100)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            next_ipc_backoff(Duration::from_millis(200)),
+            Duration::from_millis(200)
+        );
+
+        // Verify accept_ipc sleeps until retry_at instead of spinning immediately.
+        let tmp = std::env::temp_dir().join(format!("zw-ipc-backoff-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let listener = Some(tokio::net::UnixListener::bind(&tmp).unwrap());
+        let retry_at = Instant::now() + Duration::from_millis(60);
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(30),
+            accept_ipc(&listener, Some(retry_at)),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "accept_ipc must sleep until retry_at instead of busy-spinning"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn forged_source_peer_relay_packet_rejected_before_quota() {
+        let id_r = Identity::generate(&mut OsRng);
+        let id_a = Identity::generate(&mut OsRng);
+        let id_b = Identity::generate(&mut OsRng);
+        let addr_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let sock_r = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun_r, _handle_r) = MockTun::pair(8);
+        let mut cfg_r = TunnelConfig::new(
+            id_r.clone(),
+            vec![
+                PeerSpec {
+                    node_id: id_a.node_id(),
+                    x25519_public: id_a.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&id_a.node_id())))],
+                    endpoint: Some(addr_a),
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+                PeerSpec {
+                    node_id: id_b.node_id(),
+                    x25519_public: id_b.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&id_b.node_id())))],
+                    endpoint: Some(addr_b),
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+            ],
+        );
+        cfg_r.enable_peer_relay = true;
+        cfg_r.enable_stun = false;
+
+        let mut tunnel_r = Tunnel::new(tun_r, sock_r, cfg_r);
+
+        // Complete real handshake between A and R so A has an established session and
+        // recent last_authenticated_rx on R.
+        let mut engine_a = zeroweft_core::SessionEngine::new(
+            id_a.clone(),
+            zeroweft_core::PeerConfig {
+                node_id: id_r.node_id(),
+                x25519_public: id_r.x25519_public(),
+            },
+        );
+        let init = engine_a.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let mut resp_chunks = Vec::new();
+        for pkt in init {
+            let chunk = zeroweft_core::HandshakeChunk::decode(&pkt).unwrap();
+            let raw = tunnel_r
+                .reassemblers
+                .entry(addr_a)
+                .or_default()
+                .insert(chunk, 1);
+            if let Some(body) = raw {
+                let outcome = tunnel_r
+                    .peers
+                    .get_mut(&id_a.node_id())
+                    .unwrap()
+                    .engine
+                    .handle_reassembled_handshake_at(&body, Some(unix_now_ns()), &mut OsRng);
+                resp_chunks = outcome.outbound;
+                tunnel_r
+                    .peers
+                    .get_mut(&id_a.node_id())
+                    .unwrap()
+                    .last_authenticated_rx = Some(Instant::now());
+            }
+        }
+        assert!(!resp_chunks.is_empty());
+
+        // Forge a 0x06 PeerRelay packet claiming to be from A's endpoint with a bogus tag.
+        let mut forged = Vec::with_capacity(zeroweft_core::PEER_RELAY_HEADER_LEN + 20);
+        forged.push(PacketType::PeerRelay as u8);
+        forged.extend_from_slice(&id_b.node_id());
+        forged.extend_from_slice(&[0xAAu8; zeroweft_core::PEER_RELAY_TAG_LEN]);
+        forged.extend_from_slice(&[PacketType::Keepalive as u8; 20]);
+
+        tunnel_r.handle_peer_relay_packet(&forged, addr_a).await;
+        assert!(
+            !tunnel_r.relay_rates.contains_key(&id_a.node_id()),
+            "forged 0x06 PeerRelay packet must be dropped before quota accounting"
+        );
     }
 }

@@ -21,7 +21,7 @@ Each node holds a single 32-byte Ed25519 signing seed:
 | `0x03` | `Keepalive` | AEAD-authenticated session liveness probe (`29 B`: `13 B` header + `16 B` tag) |
 | `0x04` | `CookieReply` | Stateless DoS cookie reply |
 | `0x05` | `BlocklistGossip` | Encrypted signed blocklist / `ZWCLAIM1` gossip |
-| `0x06` | `PeerRelay` | 1-hop blind peer-to-peer relay envelope |
+| `0x06` | `PeerRelay` | Authenticated 1-hop blind peer-to-peer relay envelope (`49 B` header: `type + node_id + 16 B session MAC`) |
 | `0x07` | `CertPresent` | NodeCert (+ optional `DelegationCert`) presentation before `HS_INIT` |
 
 ### `HandshakeChunk` (`0x01`)
@@ -231,3 +231,17 @@ Offset  Size      Field
 127     name_len  UTF-8 name
 off     64        admin_sig (Ed25519 over "zeroweft-v1-enroll-delegation" || DelegationCert fields)
 ```
+
+## 8. `PeerRelay` (`0x06`) Session Authentication
+
+Every `0x06` envelope carries a 16-byte BLAKE3 keyed MAC authenticating the sender to the relay peer (and re-tagged by the relay peer to the destination) using the established directional session key (`send_key` on transmit, `recv_key` on receive, checking both `current` and `previous` session slots for zero-drop rekeying):
+
+```text
+Offset  Size  Field
+0       1     packet_type = 0x06
+1       32    peer_node_id (dst_node_id sender->relay; src_node_id relay->dst)
+33      16    auth_tag = BLAKE3_keyed(session_key, "zeroweft-v2-peer-relay-auth" || peer_node_id || inner)[0..16]
+49      var   inner zeroweft packet (must NOT be 0x06; 1-hop rule)
+```
+
+Relays verify `auth_tag` in constant time **before** forwarding quota accounting, forwarding, or local delivery. Packets failing verification or sent from spoofed UDP source addresses are dropped silently.

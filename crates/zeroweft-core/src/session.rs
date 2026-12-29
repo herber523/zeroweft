@@ -169,6 +169,35 @@ impl SessionEngine {
         self.last_hs_ts = Some(self.last_hs_ts.map_or(ts, |prev| prev.max(ts)));
     }
 
+    /// Computes a keyed `PeerRelay` (`0x06`) authentication tag using the current session's
+    /// send key, or `None` if no session is established with this peer.
+    pub fn compute_peer_relay_tag(
+        &self,
+        peer_id: &[u8; 32],
+        inner: &[u8],
+    ) -> Option<[u8; MAC1_LEN]> {
+        self.current
+            .as_ref()
+            .map(|s| s.keys.compute_peer_relay_tag(peer_id, inner))
+    }
+
+    /// Verifies a `PeerRelay` (`0x06`) authentication tag in constant time against either
+    /// the current or previous session's receive key (preserving zero-drop rekeying).
+    pub fn verify_peer_relay_tag(
+        &self,
+        peer_id: &[u8; 32],
+        inner: &[u8],
+        tag: &[u8; MAC1_LEN],
+    ) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|s| s.keys.verify_peer_relay_tag(peer_id, inner, tag))
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|s| s.keys.verify_peer_relay_tag(peer_id, inner, tag))
+    }
+
     /// Drops active, previous, and pending session state immediately (zeroizing keys).
     pub fn reset_session(&mut self) {
         self.current = None;
