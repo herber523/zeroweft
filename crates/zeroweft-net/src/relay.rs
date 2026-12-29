@@ -202,3 +202,19 @@ impl Drop for RelayClient {
         self.task.abort();
     }
 }
+
+/// Probes WebSocket/TLS reachability and handshake latency for a relay URL (used by `zw doctor`).
+pub async fn probe_relay_latency(
+    url: &str,
+    timeout: std::time::Duration,
+) -> io::Result<std::time::Duration> {
+    crate::discovery::ensure_crypto_provider();
+    let start = std::time::Instant::now();
+    let (mut ws, _resp) = tokio::time::timeout(timeout, connect_async(url))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay probe timed out"))?
+        .map_err(|e| io::Error::other(format!("relay connect failed: {e}")))?;
+    let elapsed = start.elapsed();
+    let _ = ws.close(None).await;
+    Ok(elapsed)
+}

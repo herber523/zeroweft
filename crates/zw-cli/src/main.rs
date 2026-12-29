@@ -1,4 +1,5 @@
 mod config;
+mod hosts;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -17,8 +18,10 @@ use zeroweft_core::{
     Identity, NodeCert, NodeId, SignedBlocklist,
 };
 use zeroweft_net::{
-    bind_dual_stack, query_ipc_snapshot, DhtDiscovery, EndpointCache, MultiDiscovery,
-    NostrDiscovery, PathKind, RelayServer, Tunnel, TunnelConfig, TunnelStatusSnapshot,
+    bind_dual_stack, collect_host_candidates, delete_port_mapping, discover_reflexive_addr,
+    probe_relay_latency, query_ipc_snapshot, try_upnp_port_mapping, DhtDiscovery, EndpointCache,
+    MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel, TunnelConfig,
+    TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT, MAX_HOST_CANDIDATES,
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
@@ -117,6 +120,16 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Run connectivity, NAT type, relay, UPnP, and IPC diagnostics
+    Doctor {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Manage `.zw.internal` entries in /etc/hosts (delimited block only)
+    Hosts {
+        #[command(subcommand)]
+        action: HostsAction,
+    },
     /// Run a zero-knowledge WebSocket blind relay server keyed by 32-byte NodeID
     Relay {
         #[arg(short, long, default_value = "0.0.0.0:51878")]
@@ -131,6 +144,24 @@ enum Commands {
     Cert {
         #[command(subcommand)]
         action: CertAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsAction {
+    /// Sync named peers to `<name>.zw.internal` inside the managed hosts block
+    Sync {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Target hosts file path (defaults to /etc/hosts)
+        #[arg(long)]
+        hosts_file: Option<PathBuf>,
+    },
+    /// Remove the managed `# BEGIN ZEROWEFT` ... `# END ZEROWEFT` block
+    Clean {
+        /// Target hosts file path (defaults to /etc/hosts)
+        #[arg(long)]
+        hosts_file: Option<PathBuf>,
     },
 }
 
@@ -228,6 +259,8 @@ async fn main() {
         Commands::Stats { event_log, config } => cmd_stats(event_log, config),
         Commands::Status { config } => cmd_status(config).await,
         Commands::Top { config } => cmd_top(config).await,
+        Commands::Doctor { config } => cmd_doctor(config).await,
+        Commands::Hosts { action } => cmd_hosts(action),
         Commands::Relay { listen } => cmd_relay(listen).await,
         Commands::Blocklist { action } => cmd_blocklist(action),
         Commands::Cert { action } => cmd_cert(action),
@@ -716,6 +749,23 @@ async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(
         .local_addr()
         .map_err(|e| format!("failed to inspect socket address: {e}"))?;
 
+    // Best-effort sync of `.zw.internal` peer names (non-fatal if /etc/hosts is read-only).
+    let host_entries = build_host_entries(&cfg.peer);
+    if !host_entries.is_empty() {
+        let hosts_path = hosts::default_hosts_path();
+        match hosts::sync_hosts_block(&hosts_path, &host_entries) {
+            Ok(()) => println!(
+                "hosts: synced {} .zw.internal entries to {}",
+                host_entries.len(),
+                hosts_path.display()
+            ),
+            Err(e) => eprintln!(
+                "warning: skipping hosts sync for {} ({e})",
+                hosts_path.display()
+            ),
+        }
+    }
+
     println!(
         "zeroweft up: node_id={} tun={} listen={} mtu={} peers={}",
         hex::encode(identity.node_id()),
@@ -1144,6 +1194,208 @@ fn cmd_cert(action: CertAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn build_host_entries(peers: &[config::PeerFileConfig]) -> Vec<hosts::HostEntry> {
+    let mut entries = Vec::new();
+    for p in peers {
+        let Some(ref name) = p.name else {
+            continue;
+        };
+        if hosts::sanitize_host_label(name).is_none() {
+            continue;
+        }
+        let Ok(node_id) = decode_key32(&p.public_key, "peer.public_key") else {
+            continue;
+        };
+        entries.push(hosts::HostEntry {
+            name: name.clone(),
+            ipv4: derive_node_ipv4(&node_id),
+            ipv6: derive_node_ipv6(&node_id),
+        });
+    }
+    entries
+}
+
+fn cmd_hosts(action: HostsAction) -> Result<(), String> {
+    match action {
+        HostsAction::Sync { config, hosts_file } => {
+            let config_path = resolve_config_path(config)?;
+            let cfg = load_config(&config_path)?;
+            let entries = build_host_entries(&cfg.peer);
+            let target = hosts_file.unwrap_or_else(hosts::default_hosts_path);
+            hosts::sync_hosts_block(&target, &entries)
+                .map_err(|e| format!("failed to sync {}: {e}", target.display()))?;
+            println!(
+                "synced {} .zw.internal entries to {}",
+                entries.len(),
+                target.display()
+            );
+            Ok(())
+        }
+        HostsAction::Clean { hosts_file } => {
+            let target = hosts_file.unwrap_or_else(hosts::default_hosts_path);
+            hosts::clean_hosts_block(&target)
+                .map_err(|e| format!("failed to clean {}: {e}", target.display()))?;
+            println!("cleaned zeroweft hosts block from {}", target.display());
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
+    println!("zeroweft doctor");
+    println!("---------------");
+
+    // 1. Config file existence & Unix 0600 permission check.
+    let config_path = resolve_config_path(config)?;
+    let cfg_opt = if config_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&config_path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if mode == 0o600 {
+                println!("[ok] config: {} (mode 0600)", config_path.display());
+            } else {
+                println!(
+                    "[warn] config: {} (mode {:04o}; expected 0600)",
+                    config_path.display(),
+                    mode
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            println!("[ok] config: {}", config_path.display());
+        }
+        match load_config(&config_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                println!("[fail] config parse: {e}");
+                None
+            }
+        }
+    } else {
+        println!("[warn] config: {} not found", config_path.display());
+        None
+    };
+
+    // 2. Local dual-stack UDP bind + STUN NAT heuristic against 2 independent servers.
+    let listen_port = cfg_opt
+        .as_ref()
+        .map(|c| resolve_listen_port(&c.interface))
+        .unwrap_or(0);
+    match bind_dual_stack(listen_port).or_else(|_| bind_dual_stack(0)) {
+        Ok(socket) => {
+            let local = socket.local_addr().ok();
+            let port = local.map(|a| a.port()).unwrap_or(0);
+            println!(
+                "[ok] udp bind: {}",
+                local.map_or_else(|| "unknown".into(), |a| a.to_string())
+            );
+
+            let google = "stun.l.google.com:19302";
+            let cf = "stun.cloudflare.com:3478";
+            let r1 = discover_reflexive_addr(&socket, &[google], DEFAULT_STUN_TIMEOUT).await;
+            let r2 = discover_reflexive_addr(&socket, &[cf], DEFAULT_STUN_TIMEOUT).await;
+            match (r1, r2) {
+                (Some(a1), Some(a2)) if a1.port() == a2.port() => {
+                    println!(
+                        "[ok] stun: {google} -> {a1}, {cf} -> {a2} (Cone NAT / hole-punch friendly)"
+                    );
+                }
+                (Some(a1), Some(a2)) => {
+                    println!(
+                        "[warn] stun: {google} -> {a1}, {cf} -> {a2} (Symmetric NAT / relay recommended)"
+                    );
+                }
+                (Some(a1), None) => {
+                    println!(
+                        "[warn] stun: {google} -> {a1}, {cf} -> timeout (NAT type inconclusive)"
+                    );
+                }
+                (None, Some(a2)) => {
+                    println!(
+                        "[warn] stun: {google} -> timeout, {cf} -> {a2} (NAT type inconclusive)"
+                    );
+                }
+                (None, None) => {
+                    println!("[warn] stun: both servers timed out (UDP blocked or offline)");
+                }
+            }
+
+            // 4. Local host NIC candidates + UPnP IGD gateway presence check.
+            let candidates = collect_host_candidates(port, MAX_HOST_CANDIDATES);
+            if candidates.is_empty() {
+                println!("[warn] host candidates: none found");
+            } else {
+                println!(
+                    "[ok] host candidates ({}): {:?}",
+                    candidates.len(),
+                    candidates
+                );
+            }
+            if let Some(lease) = try_upnp_port_mapping(port, DEFAULT_UPNP_TIMEOUT).await {
+                println!("[ok] upnp igd: mapped external {}", lease.external_addr);
+                delete_port_mapping(&lease, DEFAULT_UPNP_TIMEOUT).await;
+            } else {
+                println!("[info] upnp igd: no gateway mapping available");
+            }
+        }
+        Err(e) => {
+            println!("[fail] udp bind: {e}");
+        }
+    }
+
+    // 3. Nostr relay TCP/WSS reachability & connect latency.
+    if let Some(ref cfg) = cfg_opt {
+        if cfg.discovery.nostr_relays.is_empty() {
+            println!("[info] nostr relays: none configured");
+        } else {
+            for relay in &cfg.discovery.nostr_relays {
+                match probe_relay_latency(relay, Duration::from_secs(4)).await {
+                    Ok(elapsed) => {
+                        println!(
+                            "[ok] relay {relay}: connected in {} ms",
+                            elapsed.as_millis()
+                        );
+                    }
+                    Err(e) => {
+                        println!("[warn] relay {relay}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Live IPC socket reachability and connected peer summary.
+    let sock = ipc_socket_path(&config_path);
+    match query_ipc_snapshot(&sock).await {
+        Ok(snapshot) => {
+            let established = snapshot
+                .peers
+                .iter()
+                .filter(|p| !matches!(p.path, PathKind::Offline))
+                .count();
+            println!(
+                "[ok] ipc: {} (uptime={}s, peers={}/{})",
+                sock.display(),
+                snapshot.uptime_secs,
+                established,
+                snapshot.peers.len()
+            );
+        }
+        Err(_) => {
+            println!(
+                "[info] ipc: offline (no tunnel running at {})",
+                sock.display()
+            );
+        }
+    }
+
+    Ok(())
 }
 
 fn unix_now() -> u64 {

@@ -26,7 +26,7 @@ pub use discovery::{
 };
 pub use event_log::{summarize as summarize_event_log, EventLog, EventStats};
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
-pub use relay::{RelayClient, RelayServer};
+pub use relay::{probe_relay_latency, RelayClient, RelayServer};
 pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
     DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
