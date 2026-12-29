@@ -21,6 +21,9 @@ pub struct FileConfig {
 pub struct DiscoveryConfig {
     #[serde(default)]
     pub dht: bool,
+    #[serde(default)]
+    pub nostr_relays: Vec<String>,
+    pub relay_url: Option<String>,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
 }

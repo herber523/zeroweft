@@ -340,3 +340,266 @@ impl Discovery for DhtDiscovery {
         }
     }
 }
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use futures_util::future::join_all;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+const NOSTR_KIND_APP_DATA: u64 = 30078;
+const NOSTR_D_TAG: &str = "zeroweft-endpoint";
+
+/// Nostr relay discovery backend using parameterized replaceable events (kind 30078).
+///
+/// Always verifies the inner Ed25519 [`PeerAnnouncement`] signature on lookup so
+/// untrusted relays cannot forge peer endpoints.
+#[derive(Clone)]
+pub struct NostrDiscovery {
+    relays: Vec<String>,
+    timeout: Duration,
+}
+
+impl NostrDiscovery {
+    pub fn new(relays: Vec<String>) -> Self {
+        Self {
+            relays,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+fn build_nostr_event(identity: &Identity, announcement: &PeerAnnouncement) -> Value {
+    let pubkey_hex = hex::encode(identity.node_id());
+    let content = BASE64.encode(announcement.encode());
+    let tags = json!([["d", NOSTR_D_TAG], ["t", pubkey_hex]]);
+    let created_at = announcement.timestamp;
+
+    let serialized = json!([0, pubkey_hex, created_at, NOSTR_KIND_APP_DATA, tags, content]);
+    let mut hasher = Sha256::new();
+    hasher.update(serialized.to_string().as_bytes());
+    let id_hex = hex::encode(hasher.finalize());
+    let sig_hex = hex::encode(announcement.signature);
+
+    json!({
+        "id": id_hex,
+        "pubkey": pubkey_hex,
+        "created_at": created_at,
+        "kind": NOSTR_KIND_APP_DATA,
+        "tags": tags,
+        "content": content,
+        "sig": sig_hex,
+    })
+}
+
+async fn publish_one_relay(relay_url: String, event_msg: String, timeout: Duration) {
+    let fut = async move {
+        let Ok((mut ws, _)) = connect_async(&relay_url).await else {
+            return;
+        };
+        let _ = ws.send(Message::Text(event_msg.into())).await;
+        let _ = ws.send(Message::Close(None)).await;
+    };
+    let _ = tokio::time::timeout(timeout, fut).await;
+}
+
+async fn lookup_one_relay(
+    relay_url: String,
+    target_node_id: NodeId,
+    timeout: Duration,
+) -> Option<PeerAnnouncement> {
+    let fut = async move {
+        let (mut ws, _) = connect_async(&relay_url).await.ok()?;
+        let sub_id = format!("zw-{}", hex::encode(&target_node_id[..4]));
+        let req = json!([
+            "REQ",
+            sub_id,
+            {
+                "kinds": [NOSTR_KIND_APP_DATA],
+                "#d": [NOSTR_D_TAG],
+                "#t": [hex::encode(target_node_id)],
+                "limit": 4
+            }
+        ]);
+        ws.send(Message::Text(req.to_string().into())).await.ok()?;
+
+        let mut best: Option<PeerAnnouncement> = None;
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(arr) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match arr.get(0).and_then(Value::as_str) {
+                Some("EVENT") => {
+                    let Some(content_b64) = arr
+                        .get(2)
+                        .and_then(|e| e.get("content"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let Ok(raw) = BASE64.decode(content_b64) else {
+                        continue;
+                    };
+                    let Ok(ann) = PeerAnnouncement::decode(&raw) else {
+                        continue;
+                    };
+                    if ann.verify(&target_node_id)
+                        && best
+                            .as_ref()
+                            .is_none_or(|b| ann.timestamp > b.timestamp)
+                    {
+                        best = Some(ann);
+                    }
+                }
+                Some("EOSE") => break,
+                _ => {}
+            }
+        }
+        let close = json!(["CLOSE", sub_id]);
+        let _ = ws.send(Message::Text(close.to_string().into())).await;
+        best
+    };
+
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
+}
+
+impl Discovery for NostrDiscovery {
+    async fn publish(
+        &self,
+        identity: &Identity,
+        announcement: &PeerAnnouncement,
+    ) -> io::Result<()> {
+        if self.relays.is_empty() {
+            return Ok(());
+        }
+        let event = build_nostr_event(identity, announcement);
+        let msg = json!(["EVENT", event]).to_string();
+        let futs = self
+            .relays
+            .iter()
+            .cloned()
+            .map(|url| publish_one_relay(url, msg.clone(), self.timeout));
+        join_all(futs).await;
+        Ok(())
+    }
+
+    async fn lookup(&self, node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
+        if self.relays.is_empty() {
+            return Ok(None);
+        }
+        let futs = self
+            .relays
+            .iter()
+            .cloned()
+            .map(|url| lookup_one_relay(url, *node_id, self.timeout));
+        let results = join_all(futs).await;
+        let newest = results
+            .into_iter()
+            .flatten()
+            .max_by_key(|ann| ann.timestamp);
+        Ok(newest)
+    }
+}
+
+/// Internal boxed adapter enabling [`MultiDiscovery`] to compose heterogeneous
+/// [`Discovery`] backends without changing the public trait signature.
+trait BoxedDiscovery: Send + Sync {
+    fn publish_boxed<'a>(
+        &'a self,
+        identity: &'a Identity,
+        announcement: &'a PeerAnnouncement,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn lookup_boxed<'a>(
+        &'a self,
+        node_id: &'a NodeId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Option<PeerAnnouncement>>> + Send + 'a>>;
+}
+
+impl<D: Discovery> BoxedDiscovery for D {
+    fn publish_boxed<'a>(
+        &'a self,
+        identity: &'a Identity,
+        announcement: &'a PeerAnnouncement,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(self.publish(identity, announcement))
+    }
+
+    fn lookup_boxed<'a>(
+        &'a self,
+        node_id: &'a NodeId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Option<PeerAnnouncement>>> + Send + 'a>> {
+        Box::pin(self.lookup(node_id))
+    }
+}
+
+/// Combines multiple [`Discovery`] backends in parallel.
+///
+/// Publishes to every backend concurrently and returns the newest verified
+/// [`PeerAnnouncement`] returned by any backend on lookup.
+#[derive(Default, Clone)]
+pub struct MultiDiscovery {
+    backends: Vec<Arc<dyn BoxedDiscovery>>,
+}
+
+impl MultiDiscovery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a discovery backend to the composite fan-out list.
+    pub fn push<D: Discovery + 'static>(&mut self, backend: D) {
+        self.backends.push(Arc::new(backend));
+    }
+
+    /// Builder-style helper to append a discovery backend.
+    pub fn with<D: Discovery + 'static>(mut self, backend: D) -> Self {
+        self.push(backend);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backends.is_empty()
+    }
+}
+
+impl Discovery for MultiDiscovery {
+    async fn publish(
+        &self,
+        identity: &Identity,
+        announcement: &PeerAnnouncement,
+    ) -> io::Result<()> {
+        let futs = self
+            .backends
+            .iter()
+            .map(|b| b.publish_boxed(identity, announcement));
+        join_all(futs).await;
+        Ok(())
+    }
+
+    async fn lookup(&self, node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
+        let futs = self.backends.iter().map(|b| b.lookup_boxed(node_id));
+        let results = join_all(futs).await;
+        let newest = results
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .filter(|ann| ann.verify(node_id))
+            .max_by_key(|ann| ann.timestamp);
+        Ok(newest)
+    }
+}

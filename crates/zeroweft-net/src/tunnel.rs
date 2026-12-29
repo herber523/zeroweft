@@ -20,6 +20,7 @@ use zeroweft_tun::{extract_dst_ip, AsyncTun};
 use crate::cache::EndpointCache;
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
+use crate::relay::RelayClient;
 
 /// Default keepalive interval for idle established sessions.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -54,6 +55,7 @@ pub struct TunnelConfig {
     pub endpoint_cache_path: Option<PathBuf>,
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
+    pub relay_url: Option<String>,
 }
 
 impl TunnelConfig {
@@ -70,6 +72,7 @@ impl TunnelConfig {
             endpoint_cache_path: None,
             admin_pubkey: None,
             blocklist: None,
+            relay_url: None,
         }
     }
 }
@@ -106,6 +109,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     last_publish: Option<Instant>,
     discovery_interval: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
+    relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
+    relay: Option<RelayClient>,
+    relay_url: Option<String>,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
@@ -159,6 +165,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             last_publish: None,
             discovery_interval: config.discovery_interval,
             reassemblers: HashMap::new(),
+            relay_reassemblers: HashMap::new(),
+            relay: None,
+            relay_url: config.relay_url,
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
             blocklist,
@@ -176,6 +185,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     pub fn peer_endpoint(&self, node_id: &NodeId) -> Option<SocketAddr> {
         self.peers.get(node_id).and_then(|p| p.endpoint)
+    }
+
+    /// Attaches a pre-connected [`RelayClient`] for blind relay fallback.
+    pub fn attach_relay(&mut self, relay: RelayClient) {
+        self.relay = Some(relay);
     }
 
     pub fn is_peer_established(&self, node_id: &NodeId) -> bool {
@@ -212,6 +226,15 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let mut tick = tokio::time::interval(self.tick_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Auto-connect to blind relay if configured and not already attached.
+        if self.relay.is_none() {
+            if let Some(ref url) = self.relay_url {
+                if let Ok(client) = RelayClient::connect(url, self.identity.node_id()).await {
+                    self.relay = Some(client);
+                }
+            }
+        }
+
         // Kick off initial publish/lookup/handshakes.
         self.run_maintenance().await;
 
@@ -230,6 +253,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 res = self.socket.recv_from(&mut udp_buf) => {
                     let (n, src) = res?;
                     self.handle_udp_packet(&udp_buf[..n], src).await;
+                }
+                maybe_relay = recv_relay(&mut self.relay) => {
+                    if let Some((src_node_id, pkt)) = maybe_relay {
+                        self.handle_relay_packet(src_node_id, &pkt).await;
+                    }
                 }
                 _ = tick.tick() => {
                     self.run_maintenance().await;
@@ -252,16 +280,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let now = Instant::now();
         let now_ms = self.now_ms(now);
         let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+        let mut to_relay: Vec<Vec<u8>> = Vec::new();
+        let has_relay = self.relay.is_some();
 
         if let Some(peer) = self.peers.get_mut(&node_id) {
             if let Ok(frame) = peer.engine.encrypt_data(packet) {
                 if let Some(addr) = peer.endpoint {
                     peer.last_tx = Some(now);
                     to_send.push((addr, frame));
+                } else if has_relay {
+                    peer.last_tx = Some(now);
+                    to_relay.push(frame);
                 }
             } else {
                 let targets = probe_targets(peer.endpoint, &peer.candidate_endpoints);
-                if !targets.is_empty()
+                if (!targets.is_empty() || has_relay)
                     && peer
                         .last_handshake_attempt
                         .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
@@ -269,10 +302,14 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
                     let chunks = peer.engine.initiate_handshake(now_ms, &mut OsRng);
-                    for addr in targets {
-                        for pkt in &chunks {
-                            to_send.push((addr, pkt.clone()));
+                    if !targets.is_empty() {
+                        for addr in targets {
+                            for pkt in &chunks {
+                                to_send.push((addr, pkt.clone()));
+                            }
                         }
+                    } else if has_relay {
+                        to_relay = chunks;
                     }
                 }
             }
@@ -281,6 +318,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         for (addr, pkt) in to_send {
             let _ = self.socket.send_to(&pkt, addr).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for pkt in to_relay {
+                let _ = relay.send(node_id, &pkt).await;
+            }
         }
     }
 
@@ -431,6 +473,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         let ids = self.peers.peer_ids();
         let mut outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+        let mut relay_outbound: Vec<(NodeId, Vec<u8>)> = Vec::new();
+        let has_relay = self.relay.is_some();
 
         for node_id in ids {
             if self.is_revoked(&node_id) {
@@ -463,7 +507,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
             if !peer.engine.is_established() {
                 let targets = probe_targets(peer.endpoint, &peer.candidate_endpoints);
-                if !targets.is_empty()
+                if (!targets.is_empty() || has_relay)
                     && peer
                         .last_handshake_attempt
                         .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
@@ -471,10 +515,17 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
                     let chunks = peer.engine.initiate_handshake(now_ms, &mut OsRng);
-                    // Probe all candidate endpoints simultaneously with the same HS_INIT.
-                    for addr in targets {
-                        for pkt in &chunks {
-                            outbound.push((addr, pkt.clone()));
+                    if !targets.is_empty() {
+                        // Probe all candidate endpoints simultaneously with the same HS_INIT.
+                        for addr in targets {
+                            for pkt in &chunks {
+                                outbound.push((addr, pkt.clone()));
+                            }
+                        }
+                    }
+                    if has_relay && peer.endpoint.is_none() {
+                        for pkt in chunks {
+                            relay_outbound.push((node_id, pkt));
                         }
                     }
                 }
@@ -499,12 +550,38 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         outbound.push((endpoint, ka));
                     }
                 }
+            } else if has_relay {
+                if !peer.engine.has_pending_handshake()
+                    && peer
+                        .established_at
+                        .is_some_and(|t| now.duration_since(t) >= self.rekey_interval)
+                {
+                    peer.last_handshake_attempt = Some(now);
+                    peer.last_tx = Some(now);
+                    for pkt in peer.engine.initiate_rekey(now_ms, &mut OsRng) {
+                        relay_outbound.push((node_id, pkt));
+                    }
+                }
+                if peer
+                    .last_tx
+                    .is_none_or(|t| now.duration_since(t) >= self.keepalive_interval)
+                {
+                    if let Ok(ka) = peer.engine.make_keepalive() {
+                        peer.last_tx = Some(now);
+                        relay_outbound.push((node_id, ka));
+                    }
+                }
             }
             self.peers.sync_peer_indices(node_id);
         }
 
         for (addr, pkt) in outbound {
             let _ = self.socket.send_to(&pkt, addr).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for (node_id, pkt) in relay_outbound {
+                let _ = relay.send(node_id, &pkt).await;
+            }
         }
     }
 
@@ -524,6 +601,71 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     fn now_ms(&self, now: Instant) -> u64 {
         now.duration_since(self.started_at).as_millis() as u64
+    }
+
+    async fn handle_relay_packet(&mut self, src_node_id: NodeId, packet: &[u8]) {
+        if self.is_revoked(&src_node_id) {
+            return;
+        }
+        let Some(&first) = packet.first() else {
+            return;
+        };
+        let now = Instant::now();
+        let now_ms = self.now_ms(now);
+
+        let outcome = match PacketType::from_byte(first) {
+            Some(PacketType::HandshakeChunk) => {
+                let Ok(chunk) = HandshakeChunk::decode(packet) else {
+                    return;
+                };
+                let reassembler = self.relay_reassemblers.entry(src_node_id).or_default();
+                let Some(raw) = reassembler.insert(chunk, now_ms) else {
+                    return;
+                };
+                let Some(peer) = self.peers.get_mut(&src_node_id) else {
+                    return;
+                };
+                peer.engine.handle_reassembled_handshake(&raw, &mut OsRng)
+            }
+            Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
+                let Some(peer) = self.peers.get_mut(&src_node_id) else {
+                    return;
+                };
+                peer.engine.receive_packet(packet, now_ms, &mut OsRng)
+            }
+            None => return,
+        };
+
+        let authenticated = !matches!(outcome.event, ReceiveEvent::None);
+        if authenticated {
+            if let Some(peer) = self.peers.get_mut(&src_node_id) {
+                peer.last_rx = Some(now);
+                if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
+                    peer.established_at = Some(now);
+                }
+                if !outcome.outbound.is_empty() {
+                    peer.last_tx = Some(now);
+                }
+            }
+            self.peers.sync_peer_indices(src_node_id);
+        }
+
+        if let Some(ref relay) = self.relay {
+            for pkt in outcome.outbound {
+                let _ = relay.send(src_node_id, &pkt).await;
+            }
+        }
+
+        if let ReceiveEvent::Data(plaintext) = outcome.event {
+            let _ = self.tun.write_packet(&plaintext).await;
+        }
+    }
+}
+
+async fn recv_relay(relay: &mut Option<RelayClient>) -> Option<(NodeId, Vec<u8>)> {
+    match relay {
+        Some(client) => client.recv().await,
+        None => std::future::pending().await,
     }
 }
 

@@ -5,11 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 mainline.workspace = true
 rand_core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 zeroweft-core.workspace = true
 zeroweft-tun.workspace = true
