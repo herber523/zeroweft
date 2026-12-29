@@ -453,7 +453,7 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
       <div class="grid">
         <article class="card">
           <h3>Hybrid PQ Handshake <span class="tag">X25519 + ML-KEM-768</span></h3>
-          <p>Combines X25519 with ML-KEM-768 (FIPS 203 algorithm), Ed25519 identity auth, stateless BLAKE3 MAC1 + 37 B <code>CookieReply</code> (0.027&times; amplification), pre-signature monotonic <code>timestamp_ns</code> replay guard (persisted across restarts), 64-bit replay window, and zero-drop in-band rekeying.</p>
+          <p>Combines X25519 with ML-KEM-768 (FIPS 203 algorithm), Ed25519 identity auth, stateless BLAKE3 MAC1 silent drop + per-IP handshake rate limiting, pre-signature monotonic <code>timestamp_ns</code> replay guard (persisted immediately to disk), 64-bit replay window, and zero-drop in-band rekeying.</p>
         </article>
         <article class="card">
           <h3>MultiDiscovery <span class="tag">DHT + Nostr WSS</span></h3>
@@ -547,7 +547,7 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
             </tr>
             <tr>
               <td><code>CookieReply</code></td>
-              <td>Stateless rotating-secret DoS challenge (0.027&times; vs HS_INIT)</td>
+              <td>Reserved stateless wire primitive (0.027&times; vs HS_INIT)</td>
               <td><code>37 B</code></td>
             </tr>
             <tr>

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::wire::HandshakeChunk;
 
 /// Maximum number of concurrent in-flight handshake messages buffered.
-pub const MAX_PENDING_MESSAGES: usize = 16;
+pub const MAX_PENDING_MESSAGES: usize = 64;
 
 /// Maximum number of chunks allowed per reassembled message.
 pub const MAX_CHUNKS_PER_MSG: usize = 8;
