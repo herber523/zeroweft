@@ -98,12 +98,22 @@ setup_topology() {
 configure_nat() {
     local ns="$1"
     local mode="$2" # cone | symmetric
+    local wan_if
+    if [[ "$ns" == "ns_nat_a" ]]; then
+        wan_if="veth_nata_wan"
+    else
+        wan_if="veth_natb_wan"
+    fi
     ip netns exec "$ns" iptables -t nat -F
     ip netns exec "$ns" iptables -F
+    # Drop unsolicited inbound WAN packets silently like a real home router.
+    ip netns exec "$ns" iptables -A INPUT -i "$wan_if" -m conntrack --ctstate NEW -j DROP
+    # Shorten unreplied UDP conntrack timeout so inbound collision does not poison hole punching for 30s.
+    ip netns exec "$ns" sysctl -qw net.netfilter.nf_conntrack_udp_timeout=5 || true
     if [[ "$mode" == "symmetric" ]]; then
-        ip netns exec "$ns" iptables -t nat -A POSTROUTING -o "veth_${ns#ns_}_wan" -j MASQUERADE --random-fully
+        ip netns exec "$ns" iptables -t nat -A POSTROUTING -o "$wan_if" -j MASQUERADE --random-fully
     else
-        ip netns exec "$ns" iptables -t nat -A POSTROUTING -o "veth_${ns#ns_}_wan" -j MASQUERADE
+        ip netns exec "$ns" iptables -t nat -A POSTROUTING -o "$wan_if" -j MASQUERADE
     fi
 }
 
@@ -171,7 +181,7 @@ stop_peers() {
 wait_for_ping() {
     local tries="${1:-20}"
     for _ in $(seq 1 "$tries"); do
-        if ip netns exec ns_peer_a ping -c 3 -W 1 "$IP_B" >/dev/null 2>&1; then
+        if ip netns exec ns_peer_a ping -c 1 -W 1 "$IP_B" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -192,9 +202,9 @@ run_case() {
     write_peer_configs "$relay_url"
     start_peers
 
+    local status_out
     if wait_for_ping 20; then
-        local status_out
-        status_out="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" || true)"
+        status_out="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>&1 || true)"
         echo "$status_out"
         if [[ -n "$expect_path" ]] && ! echo "$status_out" | grep -q "$expect_path"; then
             echo "FAIL: $name expected path '$expect_path'" >&2
@@ -203,6 +213,8 @@ run_case() {
         fi
         echo "PASS: $name"
     else
+        status_out="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>&1 || true)"
+        echo "$status_out"
         echo "INFO/FAIL: $name did not establish connectivity"
         if [[ -n "$expect_path" ]]; then
             stop_peers

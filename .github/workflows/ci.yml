@@ -59,3 +59,21 @@ jobs:
         run: cargo fuzz run fuzz_discovery_parse --fuzz-dir fuzz -- -max_total_time=10
       - name: Fuzz blocklist parser
         run: cargo fuzz run fuzz_blocklist_parse --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz cert parser
+        run: cargo fuzz run fuzz_cert_parse --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz roster parser
+        run: cargo fuzz run fuzz_roster_parse --fuzz-dir fuzz -- -max_total_time=10
+
+  nat-matrix:
+    name: NAT Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install iptables
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends iptables iputils-ping
+      - name: Build zw-cli
+        run: cargo build -p zw-cli
+      - name: Run 5-netns NAT matrix
+        run: sudo ZW_BIN=./target/debug/zw bash scripts/netns_nat_test.sh
