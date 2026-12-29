@@ -11,9 +11,9 @@ pub mod tunnel;
 
 pub use cache::EndpointCache;
 pub use discovery::{
-    ensure_crypto_provider, DhtDiscovery, Discovery, MockDiscovery, MultiDiscovery, NoDiscovery,
-    NostrDiscovery, PeerAnnouncement, ANNOUNCEMENT_VERSION, MAX_ANNOUNCEMENT_ADDRS,
-    MAX_ANNOUNCEMENT_BYTES,
+    blinded_d_tag, ensure_crypto_provider, open_announcement, seal_announcement, DhtDiscovery,
+    Discovery, MockDiscovery, MultiDiscovery, NoDiscovery, NostrDiscovery, PeerAnnouncement,
+    ANNOUNCEMENT_VERSION, MAX_ANNOUNCEMENT_ADDRS, MAX_ANNOUNCEMENT_BYTES,
 };
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{RelayClient, RelayServer};

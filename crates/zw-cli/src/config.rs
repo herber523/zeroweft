@@ -26,6 +26,7 @@ pub struct DiscoveryConfig {
     pub dht: bool,
     #[serde(default)]
     pub nostr_relays: Vec<String>,
+    pub network_secret: Option<String>,
     pub relay_url: Option<String>,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
@@ -153,6 +154,13 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
 pub fn parse_admin_pubkey(cfg: &DiscoveryConfig) -> Result<Option<NodeId>, String> {
     match cfg.admin_pubkey {
         Some(ref hex_key) => Ok(Some(decode_key32(hex_key, "discovery.admin_pubkey")?)),
+        None => Ok(None),
+    }
+}
+
+pub fn parse_network_secret(cfg: &DiscoveryConfig) -> Result<Option<[u8; 32]>, String> {
+    match cfg.network_secret {
+        Some(ref hex_key) => Ok(Some(decode_key32(hex_key, "discovery.network_secret")?)),
         None => Ok(None),
     }
 }
