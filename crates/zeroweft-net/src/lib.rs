@@ -3,13 +3,18 @@
 //! and tunnel event loop.
 
 pub mod cache;
+pub mod candidates;
 pub mod discovery;
 pub mod peer;
 pub mod relay;
 pub mod stun;
 pub mod tunnel;
+pub mod upnp;
 
 pub use cache::EndpointCache;
+pub use candidates::{
+    collect_host_candidates, is_usable_host_ip, merge_candidates, MAX_HOST_CANDIDATES,
+};
 pub use discovery::{
     blinded_d_tag, blinded_d_tag_with_epoch, derive_epoch_secret, ensure_crypto_provider,
     open_announcement, open_announcement_with_epoch, seal_announcement,
@@ -31,3 +36,4 @@ pub use tunnel::{
     DEFAULT_STALE_PEER_TIMEOUT, DEFAULT_TICK_INTERVAL, LOOKUP_BACKOFF_MAX, LOOKUP_BACKOFF_MIN,
     MAX_ANNOUNCEMENT_FUTURE_SKEW,
 };
+pub use upnp::{try_upnp_port_mapping, DEFAULT_UPNP_TIMEOUT};
