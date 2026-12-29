@@ -55,6 +55,8 @@ pub enum ReceiveEvent {
     Data(Vec<u8>),
     /// Valid `Keepalive` frame received for an active or previous session.
     Keepalive,
+    /// Authenticated P2P `SignedBlocklist` gossip payload (encoded bytes).
+    BlocklistGossip(Vec<u8>),
 }
 
 /// Output of [`SessionEngine::receive_packet`].
@@ -227,6 +229,19 @@ impl SessionEngine {
             .encrypt_with_header(DataFrameHeader::encode, plaintext)
     }
 
+    /// Encrypts an encoded `SignedBlocklist` inside a `BlocklistGossip` (`0x05`) frame.
+    pub fn encrypt_blocklist_gossip(
+        &mut self,
+        list: &crate::blocklist::SignedBlocklist,
+    ) -> Result<Vec<u8>, CoreError> {
+        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
+        let payload = list.encode();
+        slot.keys.encrypt_with_header(
+            |idx, ctr| DataFrameHeader::encode_with_type(PacketType::BlocklistGossip, idx, ctr),
+            &payload,
+        )
+    }
+
     /// Produces a `Keepalive` packet for the active session.
     pub fn make_keepalive(&mut self) -> Result<Vec<u8>, CoreError> {
         let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
@@ -251,7 +266,9 @@ impl SessionEngine {
         };
         match PacketType::from_byte(first) {
             Some(PacketType::HandshakeChunk) => self.handle_chunk(packet, now_ms, rng),
-            Some(PacketType::DataFrame) => self.handle_data(packet),
+            Some(PacketType::DataFrame) | Some(PacketType::BlocklistGossip) => {
+                self.handle_data(packet)
+            }
             Some(PacketType::Keepalive) => self.handle_keepalive(packet),
             Some(PacketType::CookieReply) | None => ReceiveOutcome::silent(),
         }
@@ -455,9 +472,14 @@ impl SessionEngine {
             return ReceiveOutcome::silent();
         };
         slot.replay.accept(hdr.counter);
+        let event = if packet[0] == PacketType::BlocklistGossip as u8 {
+            ReceiveEvent::BlocklistGossip(plaintext)
+        } else {
+            ReceiveEvent::Data(plaintext)
+        };
         ReceiveOutcome {
             outbound: Vec::new(),
-            event: ReceiveEvent::Data(plaintext),
+            event,
         }
     }
 

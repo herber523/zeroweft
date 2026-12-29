@@ -55,27 +55,41 @@ pub fn collect_host_candidates(port: u16, max_host: usize) -> Vec<SocketAddr> {
 }
 
 /// Merges candidate endpoints in priority order (`host`, `explicit`, `reflexive`, `upnp`)
-/// so same-LAN peers prefer direct LAN over NAT hairpinning, deduplicating and capping
-/// at [`MAX_ANNOUNCEMENT_ADDRS`] (8).
+/// while reserving slots for `reflexive` (and distinct `upnp`) so WAN-reachable addresses
+/// are never evicted when capping at [`MAX_ANNOUNCEMENT_ADDRS`] (8).
 pub fn merge_candidates(
     reflexive: Option<SocketAddr>,
     upnp: Option<SocketAddr>,
     explicit: &[SocketAddr],
     host: &[SocketAddr],
 ) -> Vec<SocketAddr> {
+    let mut reserved: Vec<SocketAddr> = Vec::with_capacity(2);
+    if let Some(r) = reflexive {
+        reserved.push(r);
+    }
+    if let Some(u) = upnp {
+        if !reserved.contains(&u) {
+            reserved.push(u);
+        }
+    }
+
+    let max_local = MAX_ANNOUNCEMENT_ADDRS.saturating_sub(reserved.len());
     let mut out = Vec::with_capacity(MAX_ANNOUNCEMENT_ADDRS);
-    for addr in host
-        .iter()
-        .copied()
-        .chain(explicit.iter().copied())
-        .chain(reflexive)
-        .chain(upnp)
-    {
+
+    for addr in host.iter().copied().chain(explicit.iter().copied()) {
+        if out.len() >= max_local {
+            break;
+        }
+        if !out.contains(&addr) && !reserved.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    for addr in reserved {
+        if out.len() >= MAX_ANNOUNCEMENT_ADDRS {
+            break;
+        }
         if !out.contains(&addr) {
             out.push(addr);
-            if out.len() >= MAX_ANNOUNCEMENT_ADDRS {
-                break;
-            }
         }
     }
     out

@@ -1,13 +1,16 @@
 //! Pure, zero-I/O cryptographic state machine for zeroweft.
 
 pub mod blocklist;
+pub mod cert;
 pub mod crypto;
 pub mod reassembler;
 pub mod replay;
+pub mod roster;
 pub mod session;
 pub mod wire;
 
 pub use blocklist::{BlocklistError, BlocklistState, SignedBlocklist, MAX_REVOKED_NODES};
+pub use cert::{NodeCert, MAX_CERT_FUTURE_SKEW_SECS, MAX_CERT_NAME_LEN, NODE_CERT_VERSION};
 pub use crypto::{
     compute_mac2, derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
     derive_x25519_secret_from_ed25519, verify_bytes, verify_mac1, verify_mac2, CookieGuard,
@@ -15,6 +18,10 @@ pub use crypto::{
 };
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
+pub use roster::{
+    RosterBuilder, RosterEntry, RosterError, RosterMeta, RosterPage, RosterVerifier,
+    MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES,
+};
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};
 pub use wire::{
     chunk_message, CookieReply, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive,

@@ -12,9 +12,8 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    verify_mac1, BlocklistError, BlocklistState, ChunkReassembler, CookieGuard, HandshakeChunk,
-    HsInit, Identity, NodeId, PacketType, ReceiveEvent, SignedBlocklist, HS_INIT_LEN, HS_MSG_INIT,
-    HS_MSG_RESP,
+    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType,
+    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -78,8 +77,12 @@ pub fn lookup_backoff_for_failures(failures: u32, base_interval: Duration) -> Du
     Duration::from_secs(secs.min(LOOKUP_BACKOFF_MAX.as_secs()))
 }
 
+/// Default renewal interval for UPnP IGD UDP port mappings (half of the 3600s lease).
+pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
+
 const MAX_REASSEMBLERS: usize = 256;
-const COOKIE_LOAD_THRESHOLD: usize = 8;
+const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 32;
+const MAX_RATE_LIMIT_IPS: usize = 512;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
 
@@ -193,6 +196,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     reflexive_addr: Option<SocketAddr>,
     upnp_addr: Option<SocketAddr>,
     upnp_lease: Option<UpnpLease>,
+    last_upnp_renewal: Option<Instant>,
     last_publish: Option<Instant>,
     last_published_ts: u64,
     discovery_interval: Duration,
@@ -202,12 +206,13 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     max_announcement_age: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
-    cookie_guard: CookieGuard,
+    ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
+    latest_blocklist: Option<SignedBlocklist>,
     started_at: Instant,
     keepalive_interval: Duration,
     rekey_interval: Duration,
@@ -237,8 +242,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             .unwrap_or_default();
 
         let mut blocklist = config.admin_pubkey.map(BlocklistState::new);
+        let mut latest_blocklist = None;
         if let (Some(ref mut state), Some(ref initial_list)) = (&mut blocklist, &config.blocklist) {
-            let _ = state.apply(initial_list);
+            if state.apply(initial_list).is_ok() {
+                latest_blocklist = Some(initial_list.clone());
+            }
         }
 
         for spec in &mut config.peers {
@@ -273,6 +281,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             reflexive_addr: None,
             upnp_addr: None,
             upnp_lease: None,
+            last_upnp_renewal: None,
             last_publish: None,
             last_published_ts: 0,
             discovery_interval: config.discovery_interval,
@@ -282,12 +291,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             max_announcement_age: config.max_announcement_age,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
-            cookie_guard: CookieGuard::new(&mut OsRng, 0),
+            ip_chunk_rates: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
             blocklist,
+            latest_blocklist,
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -332,10 +342,47 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             .as_mut()
             .ok_or(BlocklistError::InvalidSignature)?;
         let revoked = state.apply(list)?;
+        self.latest_blocklist = Some(list.clone());
         for node_id in &revoked {
             self.peers.revoke_peer(*node_id);
         }
         Ok(revoked)
+    }
+
+    pub fn blocklist_version(&self) -> Option<u64> {
+        self.blocklist.as_ref().and_then(|b| b.current_version())
+    }
+
+    /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
+    pub async fn gossip_blocklist(&mut self) {
+        let Some(ref list) = self.latest_blocklist.clone() else {
+            return;
+        };
+        let ids = self.peers.peer_ids();
+        let mut udp_out = Vec::new();
+        let mut relay_out = Vec::new();
+        for node_id in ids {
+            if self.is_revoked(&node_id) {
+                continue;
+            }
+            if let Some(peer) = self.peers.get_mut(&node_id) {
+                if let Ok(frame) = peer.engine.encrypt_blocklist_gossip(list) {
+                    if let Some(ep) = peer.endpoint {
+                        udp_out.push((ep, frame));
+                    } else if self.relay.is_some() {
+                        relay_out.push((node_id, frame));
+                    }
+                }
+            }
+        }
+        for (ep, frame) in udp_out {
+            let _ = send_udp(&self.socket, &frame, ep).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for (node_id, frame) in relay_out {
+                let _ = relay.send(node_id, &frame).await;
+            }
+        }
     }
 
     /// Runs the tunnel event loop until `shutdown` resolves.
@@ -373,6 +420,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     println!("upnp: mapped external endpoint {}", lease.external_addr);
                     self.upnp_addr = Some(lease.external_addr);
                     self.upnp_lease = Some(lease);
+                    self.last_upnp_renewal = Some(Instant::now());
                 }
             }
         }
@@ -493,7 +541,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             Some(PacketType::HandshakeChunk) => {
                 self.handle_handshake_chunk(packet, src, now, now_ms).await;
             }
-            Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
+            Some(PacketType::DataFrame)
+            | Some(PacketType::Keepalive)
+            | Some(PacketType::BlocklistGossip) => {
                 self.handle_indexed_packet(packet, src, now, now_ms).await;
             }
             Some(PacketType::CookieReply) | None => {}
@@ -510,6 +560,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let Ok(chunk) = HandshakeChunk::decode(packet) else {
             return;
         };
+        // Per-source-IP rate limit on unauthenticated HandshakeChunks so spoofed floods
+        // from attacker IPs cannot starve legitimate peers.
+        if !self.allow_handshake_chunk(src.ip(), now) {
+            return;
+        }
         if !self.reassemblers.contains_key(&src) && self.reassemblers.len() >= MAX_REASSEMBLERS {
             self.reassemblers.retain(|_, r| r.pending_count() > 0);
             if self.reassemblers.len() >= MAX_REASSEMBLERS {
@@ -527,26 +582,6 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
         if self.is_revoked(&node_id) {
-            return;
-        }
-
-        // Under load, send a lightweight 37-byte stateless CookieReply before running
-        // expensive Ed25519 verification or ML-KEM-768 encapsulation.
-        if raw.first().copied() == Some(HS_MSG_INIT)
-            && raw.len() == HS_INIT_LEN
-            && self.reassemblers.len() >= COOKIE_LOAD_THRESHOLD
-        {
-            self.cookie_guard.maybe_rotate(&mut OsRng, now_ms);
-            let (_, init_body, _, mac1) = HsInit::split_raw(&raw);
-            if verify_mac1(&self.identity.node_id(), init_body, mac1) {
-                let sender_index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-                let ip_bytes = match src.ip() {
-                    IpAddr::V4(v4) => v4.octets().to_vec(),
-                    IpAddr::V6(v6) => v6.octets().to_vec(),
-                };
-                let reply = self.cookie_guard.build_reply(&ip_bytes, sender_index, mac1);
-                let _ = send_udp(&self.socket, &reply.encode(), src).await;
-            }
             return;
         }
 
@@ -589,6 +624,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         outcome: zeroweft_core::ReceiveOutcome,
     ) {
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
+        let mut handshake_completed = false;
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&node_id) {
                 peer.last_rx = Some(now);
@@ -601,6 +637,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     peer.candidate_endpoints.clear();
+                    handshake_completed = true;
                     if let Some(ts) = peer.engine.last_hs_ts() {
                         self.endpoint_cache.set_last_hs_ts(node_id, ts);
                     }
@@ -612,12 +649,33 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             self.peers.sync_peer_indices(node_id);
         }
 
+        // Immediately flush last_hs_ts to disk on HandshakeComplete to close crash replay window.
+        if handshake_completed {
+            if let Some(ref path) = self.endpoint_cache_path {
+                let _ = self.endpoint_cache.save(path);
+            }
+        }
+
         for pkt in outcome.outbound {
             let _ = send_udp(&self.socket, &pkt, src).await;
         }
 
-        if let ReceiveEvent::Data(plaintext) = outcome.event {
-            let _ = self.tun.write_packet(&plaintext).await;
+        match outcome.event {
+            ReceiveEvent::Data(plaintext) => {
+                let _ = self.tun.write_packet(&plaintext).await;
+            }
+            ReceiveEvent::BlocklistGossip(bytes) => {
+                if let Ok(list) = SignedBlocklist::decode(&bytes) {
+                    if self.apply_blocklist(&list).is_ok() {
+                        self.gossip_blocklist().await;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if handshake_completed {
+            self.gossip_blocklist().await;
         }
     }
 
@@ -629,6 +687,25 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             r.evict_stale(now_ms);
             r.pending_count() > 0
         });
+        self.ip_chunk_rates.retain(|_, (window_start, _)| {
+            now.duration_since(*window_start) < Duration::from_secs(10)
+        });
+
+        // Renew active UPnP IGD port mapping every 1800s (half of the 3600s lease).
+        if self.upnp_lease.is_some()
+            && self
+                .last_upnp_renewal
+                .is_none_or(|t| now.duration_since(t) >= DEFAULT_UPNP_RENEWAL_INTERVAL)
+        {
+            if let Ok(local) = self.socket.local_addr() {
+                if let Some(lease) = try_upnp_port_mapping(local.port(), DEFAULT_UPNP_TIMEOUT).await
+                {
+                    self.upnp_addr = Some(lease.external_addr);
+                    self.upnp_lease = Some(lease);
+                }
+            }
+            self.last_upnp_renewal = Some(now);
+        }
 
         let ids = self.peers.peer_ids();
         let mut stale_detected = false;
@@ -883,6 +960,29 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         now.duration_since(self.started_at).as_millis() as u64
     }
 
+    fn allow_handshake_chunk(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if !self.ip_chunk_rates.contains_key(&ip) && self.ip_chunk_rates.len() >= MAX_RATE_LIMIT_IPS
+        {
+            self.ip_chunk_rates
+                .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(1));
+            if self.ip_chunk_rates.len() >= MAX_RATE_LIMIT_IPS {
+                if let Some(evict) = self.ip_chunk_rates.keys().next().copied() {
+                    self.ip_chunk_rates.remove(&evict);
+                }
+            }
+        }
+        let entry = self.ip_chunk_rates.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= MAX_CHUNKS_PER_IP_PER_SEC {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
     async fn handle_relay_packet(&mut self, src_node_id: NodeId, packet: &[u8]) {
         if self.is_revoked(&src_node_id) {
             return;
@@ -907,7 +1007,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.handle_reassembled_handshake(&raw, &mut OsRng)
             }
-            Some(PacketType::DataFrame) | Some(PacketType::Keepalive) => {
+            Some(PacketType::DataFrame)
+            | Some(PacketType::Keepalive)
+            | Some(PacketType::BlocklistGossip) => {
                 let Some(peer) = self.peers.get_mut(&src_node_id) else {
                     return;
                 };
@@ -937,8 +1039,18 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        if let ReceiveEvent::Data(plaintext) = outcome.event {
-            let _ = self.tun.write_packet(&plaintext).await;
+        match outcome.event {
+            ReceiveEvent::Data(plaintext) => {
+                let _ = self.tun.write_packet(&plaintext).await;
+            }
+            ReceiveEvent::BlocklistGossip(bytes) => {
+                if let Ok(list) = SignedBlocklist::decode(&bytes) {
+                    if self.apply_blocklist(&list).is_ok() {
+                        self.gossip_blocklist().await;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

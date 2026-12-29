@@ -43,11 +43,23 @@ fn merge_candidates_deduplicates_prioritizes_and_caps_at_8() {
 
     let merged = merge_candidates(Some(rflx), Some(upnp), &explicit, &host);
     assert_eq!(merged.len(), MAX_ANNOUNCEMENT_ADDRS);
-    // Priority: host (direct LAN) -> explicit -> reflexive -> upnp.
+    // Priority: host (direct LAN) -> explicit, with reflexive always reserved (duplicate upnp dropped).
     assert_eq!(merged[0], host[0]);
     assert_eq!(merged[5], host[5]);
     assert_eq!(merged[6], explicit[0]);
-    assert_eq!(merged[7], explicit[1]);
+    assert_eq!(merged[7], rflx);
+
+    // 4 host + 4 explicit + 1 reflexive: reflexive must NEVER be evicted.
+    let four_host = &host[..4];
+    let four_explicit = &explicit[..4];
+    let reserved = merge_candidates(Some(rflx), None, four_explicit, four_host);
+    assert_eq!(reserved.len(), MAX_ANNOUNCEMENT_ADDRS);
+    assert_eq!(reserved[0], host[0]);
+    assert_eq!(reserved[3], host[3]);
+    assert_eq!(reserved[4], explicit[0]);
+    assert_eq!(reserved[6], explicit[2]);
+    assert_eq!(reserved[7], rflx);
+    assert!(reserved.contains(&rflx));
 
     // When room remains, reflexive is included and duplicate upnp is dropped.
     let small = merge_candidates(Some(rflx), Some(upnp), &[], &host[..2]);
