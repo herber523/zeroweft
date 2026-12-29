@@ -93,3 +93,74 @@ fn signed_roster_multi_page_reconstruction_and_anti_rollback() {
     assert_eq!(assembled_v2.len(), 10);
     assert_eq!(verifier.current_version(), Some(2));
 }
+
+#[test]
+fn roster_verifier_rejects_empty_duplicates_future_ts_and_respects_floor() {
+    let admin = Identity::generate(&mut OsRng);
+
+    // 1. page_count == 0 rejected and must not advance version.
+    let (empty_meta, empty_pages) = RosterBuilder::build_pages(5, 1_000, &[], &admin).unwrap();
+    assert_eq!(empty_meta.page_count, 0);
+    let mut verifier = RosterVerifier::new(admin.node_id());
+    assert_eq!(
+        verifier.verify_and_assemble_at(&empty_meta, &empty_pages, 1_000),
+        Err(RosterError::EmptyRoster)
+    );
+    assert_eq!(verifier.current_version(), None);
+
+    // 2. Duplicate node_id across entries/pages rejected.
+    let dup_node = Identity::generate(&mut OsRng).node_id();
+    let mut dup_entries: Vec<RosterEntry> = (0..38)
+        .map(|i| RosterEntry {
+            node_id: Identity::generate(&mut OsRng).node_id(),
+            name: format!("node-{i:02}-prod"),
+        })
+        .collect();
+    dup_entries.push(RosterEntry {
+        node_id: dup_node,
+        name: "first".to_string(),
+    });
+    dup_entries.push(RosterEntry {
+        node_id: dup_node,
+        name: "second".to_string(),
+    });
+    let (dup_meta, dup_pages) = RosterBuilder::build_pages(1, 1_000, &dup_entries, &admin).unwrap();
+    assert_eq!(
+        verifier.verify_and_assemble_at(&dup_meta, &dup_pages, 1_000),
+        Err(RosterError::DuplicateNode(dup_node))
+    );
+    assert_eq!(verifier.current_version(), None);
+
+    // 3. Future timestamp beyond 120s skew rejected.
+    let valid_entries = vec![RosterEntry {
+        node_id: dup_node,
+        name: "ok".to_string(),
+    }];
+    let (future_meta, future_pages) =
+        RosterBuilder::build_pages(1, 1_200, &valid_entries, &admin).unwrap();
+    assert_eq!(
+        verifier.verify_and_assemble_at(&future_meta, &future_pages, 1_000),
+        Err(RosterError::FutureTimestamp {
+            issued_at: 1_200,
+            now: 1_000
+        })
+    );
+
+    // 4. with_last_version enforces persisted anti-rollback floor across restarts.
+    let mut seeded = RosterVerifier::with_last_version(admin.node_id(), 10);
+    let (v10_meta, v10_pages) =
+        RosterBuilder::build_pages(10, 1_000, &valid_entries, &admin).unwrap();
+    assert_eq!(
+        seeded.verify_and_assemble_at(&v10_meta, &v10_pages, 1_000),
+        Err(RosterError::StaleVersion {
+            current: 10,
+            incoming: 10
+        })
+    );
+    let (v11_meta, v11_pages) =
+        RosterBuilder::build_pages(11, 1_000, &valid_entries, &admin).unwrap();
+    assert!(seeded
+        .verify_and_assemble_at(&v11_meta, &v11_pages, 1_000)
+        .is_ok());
+    assert_eq!(seeded.current_version(), Some(11));
+}

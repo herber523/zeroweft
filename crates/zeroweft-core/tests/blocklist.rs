@@ -70,3 +70,48 @@ fn signed_blocklist_anti_rollback_enforcement() {
     assert_eq!(state.current_version(), Some(3));
     assert!(!state.is_revoked(&peer));
 }
+
+#[test]
+fn blocklist_gossip_rejects_oversized_payload() {
+    use zeroweft_core::{CoreError, PeerConfig, SessionEngine, MAX_GOSSIP_PAYLOAD};
+
+    let admin = Identity::generate(&mut OsRng);
+    let a = Identity::generate(&mut OsRng);
+    let b = Identity::generate(&mut OsRng);
+
+    let mut eng_a = SessionEngine::new(
+        a.clone(),
+        PeerConfig {
+            node_id: b.node_id(),
+            x25519_public: b.x25519_public(),
+        },
+    );
+    let mut eng_b = SessionEngine::new(
+        b.clone(),
+        PeerConfig {
+            node_id: a.node_id(),
+            x25519_public: a.x25519_public(),
+        },
+    );
+    let init_chunks = eng_a.initiate_handshake(100, &mut OsRng);
+    let mut resp_chunks = Vec::new();
+    for c in init_chunks {
+        resp_chunks.extend(eng_b.receive_packet(&c, 100, &mut OsRng).outbound);
+    }
+    for c in resp_chunks {
+        eng_a.receive_packet(&c, 100, &mut OsRng);
+    }
+
+    // 40 revoked NodeIDs = 1280+ bytes > MAX_GOSSIP_PAYLOAD (1100 bytes).
+    let many: Vec<_> = (0..40)
+        .map(|_| Identity::generate(&mut OsRng).node_id())
+        .collect();
+    let big = SignedBlocklist::sign(&admin, 1, 1_700_000_000, many);
+    assert!(big.encode().len() > MAX_GOSSIP_PAYLOAD);
+    assert_eq!(
+        eng_a.encrypt_blocklist_gossip(&big),
+        Err(CoreError::InvalidWire(
+            "blocklist gossip payload exceeds MAX_GOSSIP_PAYLOAD"
+        ))
+    );
+}

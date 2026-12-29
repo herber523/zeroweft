@@ -221,3 +221,19 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
     server_task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bind_ipc_listener_refuses_to_delete_regular_file() {
+    let dir = std::env::temp_dir().join(format!("zw-ipc-guard-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join("not_a_socket");
+    std::fs::write(&file_path, b"do not delete me").unwrap();
+
+    let listener = zeroweft_net::telemetry::bind_ipc_listener(Some(&file_path));
+    assert!(listener.is_none(), "must refuse to bind over regular file");
+    assert!(file_path.exists(), "regular file must not be deleted");
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"do not delete me");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

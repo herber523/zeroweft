@@ -13,7 +13,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
     BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType,
-    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP,
+    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -82,7 +82,7 @@ pub fn lookup_backoff_for_failures(failures: u32, base_interval: Duration) -> Du
 pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 
 const MAX_REASSEMBLERS: usize = 256;
-const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 32;
+const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
@@ -108,6 +108,8 @@ pub struct TunnelConfig {
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
     pub relay_url: Option<String>,
+    pub enable_peer_relay: bool,
+    pub relay_peers: HashMap<NodeId, NodeId>,
 }
 
 impl TunnelConfig {
@@ -131,6 +133,8 @@ impl TunnelConfig {
             admin_pubkey: None,
             blocklist: None,
             relay_url: None,
+            enable_peer_relay: false,
+            relay_peers: HashMap::new(),
         }
     }
 }
@@ -212,6 +216,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
+    enable_peer_relay: bool,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
     ipc_socket_path: Option<PathBuf>,
@@ -273,6 +278,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     peer.engine.set_last_hs_ts(ts);
                 }
             }
+            if let Some(&relay_id) = config.relay_peers.get(&node_id) {
+                if let Some(peer) = peers.get_mut(&node_id) {
+                    peer.relay_peer = Some(relay_id);
+                }
+            }
         }
         Self {
             identity: config.identity,
@@ -298,6 +308,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             ip_chunk_rates: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
+            enable_peer_relay: config.enable_peer_relay,
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
             ipc_socket_path: config.ipc_socket_path,
@@ -378,6 +389,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             };
             let path = if let Some(ep) = peer.endpoint {
                 PathKind::Direct(ep)
+            } else if let Some(relay_id) = peer.relay_peer.or(peer.learned_relay_peer) {
+                if peer.engine.is_established() {
+                    PathKind::Relayed(format!("peer:{}", hex::encode(&relay_id[..4])))
+                } else {
+                    PathKind::Offline
+                }
             } else if has_relay && peer.engine.is_established() {
                 PathKind::Relayed(relay_label.clone())
             } else {
@@ -488,7 +505,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         // Bind optional local Unix IPC socket (mode 0600) for live `zw status` / `zw top`.
         #[cfg(unix)]
-        let ipc_listener = bind_ipc_listener(self.ipc_socket_path.as_deref());
+        let ipc_listener = crate::telemetry::bind_ipc_listener(self.ipc_socket_path.as_deref());
         #[cfg(not(unix))]
         let ipc_listener = ();
 
@@ -558,7 +575,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let now_ns = unix_now_ns();
         let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut to_relay: Vec<Vec<u8>> = Vec::new();
-        let has_relay = self.relay.is_some();
+        let has_peer_relay = self.peer_relay_target(&node_id).is_some();
+        let has_relay = self.relay.is_some() || has_peer_relay;
 
         if let Some(peer) = self.peers.get_mut(&node_id) {
             if let Ok(frame) = peer.engine.encrypt_data(packet) {
@@ -599,10 +617,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         for (addr, pkt) in to_send {
             let _ = send_udp(&self.socket, &pkt, addr).await;
         }
-        if let Some(ref relay) = self.relay {
-            for pkt in to_relay {
-                let _ = relay.send(node_id, &pkt).await;
-            }
+        for pkt in to_relay {
+            self.send_relayed(node_id, &pkt).await;
         }
     }
 
@@ -624,6 +640,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             | Some(PacketType::Keepalive)
             | Some(PacketType::BlocklistGossip) => {
                 self.handle_indexed_packet(packet, src, now, now_ms).await;
+            }
+            Some(PacketType::PeerRelay) => {
+                self.handle_peer_relay_packet(packet, src).await;
             }
             Some(PacketType::CookieReply) | None => {}
         }
@@ -879,12 +898,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         let mut outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut relay_outbound: Vec<(NodeId, Vec<u8>)> = Vec::new();
-        let has_relay = self.relay.is_some();
 
         for node_id in ids {
             if self.is_revoked(&node_id) {
                 continue;
             }
+            let has_relay = self.relay.is_some() || self.peer_relay_target(&node_id).is_some();
 
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1028,10 +1047,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         for (addr, pkt) in outbound {
             let _ = send_udp(&self.socket, &pkt, addr).await;
         }
-        if let Some(ref relay) = self.relay {
-            for (node_id, pkt) in relay_outbound {
-                let _ = relay.send(node_id, &pkt).await;
-            }
+        for (node_id, pkt) in relay_outbound {
+            self.send_relayed(node_id, &pkt).await;
         }
     }
 
@@ -1076,6 +1093,68 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         true
     }
 
+    fn peer_relay_target(&self, node_id: &NodeId) -> Option<(NodeId, SocketAddr)> {
+        let peer = self.peers.get(node_id)?;
+        let relay_id = peer.relay_peer.or(peer.learned_relay_peer)?;
+        if self.is_revoked(&relay_id) {
+            return None;
+        }
+        let relay_ep = self.peers.get(&relay_id)?.endpoint?;
+        Some((relay_id, relay_ep))
+    }
+
+    async fn send_relayed(&self, dst_node_id: NodeId, pkt: &[u8]) {
+        if let Some((_, relay_ep)) = self.peer_relay_target(&dst_node_id) {
+            let framed = encode_peer_relay(&dst_node_id, pkt);
+            let _ = send_udp(&self.socket, &framed, relay_ep).await;
+            return;
+        }
+        if let Some(ref relay) = self.relay {
+            let _ = relay.send(dst_node_id, pkt).await;
+        }
+    }
+
+    async fn handle_peer_relay_packet(&mut self, packet: &[u8], src: SocketAddr) {
+        if packet.len() <= PEER_RELAY_HEADER_LEN || packet.len() > UDP_BUF_SIZE {
+            return;
+        }
+        let Ok(peer_id) = <[u8; 32]>::try_from(&packet[1..PEER_RELAY_HEADER_LEN]) else {
+            return;
+        };
+        let inner = &packet[PEER_RELAY_HEADER_LEN..];
+
+        let Some(sender_id) = self.peers.node_id_by_endpoint(src) else {
+            return;
+        };
+        if self.is_revoked(&sender_id) || self.is_revoked(&peer_id) || sender_id == peer_id {
+            return;
+        }
+
+        // Peer-as-Relay blind forwarding: if enabled and sender is an authenticated peer,
+        // rewrite the 32-byte header from dst_node_id to sender_id and forward opaque bytes.
+        let sender_authed = self
+            .peers
+            .get(&sender_id)
+            .is_some_and(|p| p.last_authenticated_rx.is_some());
+        if self.enable_peer_relay && sender_authed {
+            if let Some(dst_ep) = self.peers.get(&peer_id).and_then(|p| p.endpoint) {
+                let framed = encode_peer_relay(&sender_id, inner);
+                let _ = send_udp(&self.socket, &framed, dst_ep).await;
+                return;
+            }
+        }
+
+        // Local delivery from peer-relay `sender_id` on behalf of `peer_id`.
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            if peer.relay_peer.is_none() {
+                peer.learned_relay_peer = Some(sender_id);
+            }
+        } else {
+            return;
+        }
+        self.handle_relay_packet(peer_id, inner).await;
+    }
+
     async fn handle_relay_packet(&mut self, src_node_id: NodeId, packet: &[u8]) {
         if self.is_revoked(&src_node_id) {
             return;
@@ -1108,7 +1187,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 };
                 peer.engine.receive_packet(packet, now_ms, &mut OsRng)
             }
-            Some(PacketType::CookieReply) | None => return,
+            Some(PacketType::CookieReply) | Some(PacketType::PeerRelay) | None => return,
         };
 
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
@@ -1137,10 +1216,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             self.peers.sync_peer_indices(src_node_id);
         }
 
-        if let Some(ref relay) = self.relay {
-            for pkt in outcome.outbound {
-                let _ = relay.send(src_node_id, &pkt).await;
-            }
+        for pkt in outcome.outbound {
+            self.send_relayed(src_node_id, &pkt).await;
         }
 
         match outcome.event {
@@ -1175,21 +1252,6 @@ fn unix_now_ns() -> u64 {
 }
 
 #[cfg(unix)]
-fn bind_ipc_listener(path: Option<&std::path::Path>) -> Option<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = path?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
-    let _ = std::fs::remove_file(path);
-    let listener = tokio::net::UnixListener::bind(path).ok()?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Some(listener)
-}
-
-#[cfg(unix)]
 async fn accept_ipc(listener: &Option<tokio::net::UnixListener>) -> Option<tokio::net::UnixStream> {
     match listener {
         Some(l) => l.accept().await.ok().map(|(s, _)| s),
@@ -1213,6 +1275,14 @@ async fn accept_ipc(_listener: &()) -> Option<()> {
 
 #[cfg(not(unix))]
 async fn write_ipc_snapshot(_stream: (), _snap: &TunnelStatusSnapshot) {}
+
+fn encode_peer_relay(node_id: &NodeId, inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PEER_RELAY_HEADER_LEN + inner.len());
+    out.push(PacketType::PeerRelay as u8);
+    out.extend_from_slice(node_id);
+    out.extend_from_slice(inner);
+    out
+}
 
 fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut out = Vec::with_capacity(candidates.len() + usize::from(endpoint.is_some()));

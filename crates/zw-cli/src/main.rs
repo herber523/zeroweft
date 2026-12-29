@@ -22,8 +22,8 @@ use zeroweft_tun::{RealTun, TunConfig};
 
 use crate::config::{
     check_ipv4_collisions, decode_key32, endpoint_cache_path, load_blocklist, load_config,
-    parse_admin_pubkey, parse_identity, parse_network_secret, parse_peers, resolve_addresses,
-    resolve_config_path, resolve_listen_port, set_private_permissions,
+    parse_admin_pubkey, parse_identity, parse_network_secret, parse_peers, parse_relay_peers,
+    resolve_addresses, resolve_config_path, resolve_listen_port, set_private_permissions,
 };
 
 #[derive(Parser)]
@@ -502,6 +502,8 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
     tunnel_cfg.admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
+    tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;
+    tunnel_cfg.relay_peers = parse_relay_peers(&cfg.peer)?;
 
     let network_secret = parse_network_secret(&cfg.discovery)?;
     let network_epoch = cfg.discovery.network_epoch;

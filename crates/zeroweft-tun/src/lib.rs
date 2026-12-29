@@ -48,7 +48,24 @@ pub struct RealTun {
 
 impl RealTun {
     /// Creates and configures a new async TUN interface using `tun-rs`.
+    ///
+    /// When both IPv4 and IPv6 addresses are configured and the host OS rejects
+    /// IPv6 address assignment (e.g., IPv6 disabled), falls back cleanly to IPv4-only.
     pub fn create(config: &TunConfig) -> io::Result<Self> {
+        match Self::build_device(config, true) {
+            Ok(device) => Ok(Self { device }),
+            Err(err) if config.addresses.iter().any(|a| matches!(a, IpNet::V6(_))) => {
+                eprintln!(
+                    "warning: TUN dual-stack IPv6 setup failed ({err}); falling back to IPv4-only"
+                );
+                let device = Self::build_device(config, false)?;
+                Ok(Self { device })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn build_device(config: &TunConfig, include_ipv6: bool) -> io::Result<AsyncDevice> {
         let mut builder = DeviceBuilder::new().mtu(config.mtu);
         if let Some(ref name) = config.name {
             builder = builder.name(name);
@@ -59,14 +76,14 @@ impl RealTun {
                 IpNet::V4(v4) => {
                     builder = builder.ipv4(v4.addr(), v4.netmask(), None);
                 }
-                IpNet::V6(v6) => {
+                IpNet::V6(v6) if include_ipv6 => {
                     builder = builder.ipv6(v6.addr(), v6.netmask());
                 }
+                IpNet::V6(_) => {}
             }
         }
 
-        let device = builder.build_async()?;
-        Ok(Self { device })
+        builder.build_async()
     }
 
     /// Returns the OS interface name assigned to this TUN device.
