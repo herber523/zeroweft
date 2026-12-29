@@ -290,8 +290,11 @@ impl NodeCert {
     ) -> bool {
         delegation.verify_signature(admin_pubkey)
             && self.name == delegation.name
-            && self.issued_at >= delegation.issued_at
-            && self.issued_at <= delegation.expires_at
+            && self.issued_at.saturating_add(MAX_CERT_FUTURE_SKEW_SECS) >= delegation.issued_at
+            && self.issued_at
+                <= delegation
+                    .expires_at
+                    .saturating_add(MAX_CERT_FUTURE_SKEW_SECS)
             && self.expires_at
                 <= delegation
                     .issued_at

@@ -458,12 +458,16 @@ fn cmd_join_enroll(hex_blob: &str, config: Option<PathBuf>) -> Result<(), String
     let cfg = load_config(&path)?;
     let identity = parse_identity(&cfg.interface)?;
     let now = unix_now();
+    let issued_at = now.max(delegation.issued_at);
+    let expires_at = delegation
+        .issued_at
+        .saturating_add(zeroweft_core::MAX_DELEGATED_CERT_LIFETIME_SECS);
     let cert = NodeCert::sign(
         &enroll_identity,
         identity.node_id(),
         delegation.name.clone(),
-        now,
-        now + 7 * 86_400,
+        issued_at,
+        expires_at,
     )
     .map_err(|e| format!("failed to self-sign cert: {e}"))?;
     let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
