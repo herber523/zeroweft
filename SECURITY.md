@@ -52,7 +52,7 @@ Current measures (no third-party audit yet):
 - **Fuzzing:** `fuzz/` contains libFuzzer targets for wire, discovery, blocklist, cert, and roster parsers, run as smoke tests in CI on every push. Longer campaigns are run manually before releases.
 - **Specification and vectors:** `SPEC.md` documents the wire format; `crates/zeroweft-core/tests/vectors.rs` pins deterministic test vectors so independent implementations can verify compatibility.
 - **CI gates:** Three-OS test/lint, `cargo audit`, and fuzz smoke must pass before merge.
-- **Release integrity:** Release archives are published with `SHA256SUMS.txt`. Sigstore keyless signing (`.bundle` files) is prepared for the release workflow and will be enabled once merged; until then only the checksum verification applies. Verify with:
+- **Release integrity:** Release archives and `SHA256SUMS.txt` are signed in `.github/workflows/release.yml` using Sigstore keyless `cosign` (`.bundle` files). Verify with:
 
   ```sh
   sha256sum -c SHA256SUMS.txt
