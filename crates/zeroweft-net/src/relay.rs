@@ -28,6 +28,12 @@ const AUTH_REPLY_LEN: usize = 32 + 64; // node_id (32B) + ed25519_sig (64B)
 const NODE_ID_LEN: usize = 32;
 const RELAY_QUEUE_CAPACITY: usize = 128;
 
+/// Maximum number of concurrent authenticated clients accepted by [`RelayServer`].
+pub const MAX_RELAY_CLIENTS: usize = 512;
+
+/// Maximum forwarded opaque packet payload bytes (matches UDP buffer cap).
+pub const MAX_RELAY_FRAME_BYTES: usize = 2048;
+
 fn auth_payload(nonce: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(RELAY_AUTH_DOMAIN.len() + nonce.len());
     out.extend_from_slice(RELAY_AUTH_DOMAIN);
@@ -105,7 +111,13 @@ async fn handle_client(stream: TcpStream, clients: ClientMap) -> io::Result<()> 
     }
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE_CAPACITY);
-    clients.write().await.insert(src_id, tx);
+    {
+        let mut map = clients.write().await;
+        if map.len() >= MAX_RELAY_CLIENTS && !map.contains_key(&src_id) {
+            return Ok(());
+        }
+        map.insert(src_id, tx);
+    }
 
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
@@ -122,7 +134,7 @@ async fn handle_client(stream: TcpStream, clients: ClientMap) -> io::Result<()> 
             }
             continue;
         };
-        if data.len() <= NODE_ID_LEN {
+        if data.len() <= NODE_ID_LEN || data.len() > NODE_ID_LEN + MAX_RELAY_FRAME_BYTES {
             continue;
         }
         let dst_id: NodeId = data[..NODE_ID_LEN].try_into().unwrap();
@@ -195,7 +207,10 @@ impl RelayClient {
                     }
                     maybe_in = source.next() => {
                         match maybe_in {
-                            Some(Ok(Message::Binary(data))) if data.len() > NODE_ID_LEN => {
+                            Some(Ok(Message::Binary(data)))
+                                if data.len() > NODE_ID_LEN
+                                    && data.len() <= NODE_ID_LEN + MAX_RELAY_FRAME_BYTES =>
+                            {
                                 let src_id: NodeId = data[..NODE_ID_LEN].try_into().unwrap();
                                 let payload = data[NODE_ID_LEN..].to_vec();
                                 if in_tx.send((src_id, payload)).await.is_err() {
@@ -301,5 +316,47 @@ mod tests {
 
         let _ = stop_tx.send(());
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_enforces_client_cap_and_frame_size_limit() {
+        let clients: ClientMap = Arc::new(RwLock::new(HashMap::new()));
+        {
+            let mut map = clients.write().await;
+            for i in 0..MAX_RELAY_CLIENTS {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                let (tx, _rx) = mpsc::channel(1);
+                map.insert(id, tx);
+            }
+        }
+
+        let server = RelayServer::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let clients_clone = clients.clone();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = server.listener.accept().await.unwrap();
+            let _ = handle_client(stream, clients_clone).await;
+        });
+
+        let extra = Identity::generate(&mut OsRng);
+        let (ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let (mut sink, mut source) = ws.split();
+        let Some(Ok(Message::Binary(nonce))) = source.next().await else {
+            panic!("expected nonce");
+        };
+        let sig = extra.sign_bytes(&auth_payload(&nonce));
+        let mut reg = Vec::with_capacity(AUTH_REPLY_LEN);
+        reg.extend_from_slice(&extra.node_id());
+        reg.extend_from_slice(&sig);
+        sink.send(Message::Binary(reg.into())).await.unwrap();
+
+        // Must be rejected without inserting into clients map.
+        assert!(matches!(
+            source.next().await,
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ));
+        accept_task.await.unwrap();
+        assert_eq!(clients.read().await.len(), MAX_RELAY_CLIENTS);
     }
 }

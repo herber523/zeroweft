@@ -30,7 +30,7 @@ pub use roster::{
     RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, MAX_ROSTER_FUTURE_SKEW_SECS,
     MAX_ROSTER_NAME_LEN, MAX_ROSTER_PAGE_BYTES, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
-pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};
+pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine, PREVIOUS_SESSION_LIFETIME_MS};
 pub use wire::{
     chunk_message, CookieReply, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive,
     PacketType, CHUNK_HEADER_LEN, COOKIE_LEN, COOKIE_REPLY_LEN, DATA_HEADER_LEN, DATA_TAG_LEN,

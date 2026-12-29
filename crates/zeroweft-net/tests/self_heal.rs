@@ -89,6 +89,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     cfg_a.republish_cooldown = Duration::from_millis(50);
     cfg_a.periodic_republish_interval = Duration::from_secs(60);
     cfg_a.announce_addrs = vec![addr_a1];
+    cfg_a.allow_loopback_candidates = true;
 
     let mut cfg_b = TunnelConfig::new(
         id_b.clone(),
@@ -109,6 +110,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     cfg_b.republish_cooldown = Duration::from_millis(50);
     cfg_b.periodic_republish_interval = Duration::from_secs(60);
     cfg_b.announce_addrs = vec![addr_b1];
+    cfg_b.allow_loopback_candidates = true;
 
     let mut tunnel_a = Tunnel::with_discovery(tun_a, sock_a1, cfg_a, discovery.clone());
     let mut tunnel_b = Tunnel::with_discovery(tun_b, sock_b1, cfg_b, discovery.clone());

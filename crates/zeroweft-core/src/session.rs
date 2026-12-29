@@ -18,8 +18,8 @@ use crate::crypto::{
 use crate::reassembler::ChunkReassembler;
 use crate::replay::ReplayWindow;
 use crate::wire::{
-    chunk_message, DataFrameHeader, HandshakeChunk, HsInit, HsResp, Keepalive, PacketType,
-    HS_INIT_LEN, HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, MAC1_LEN, MLKEM768_EK_LEN,
+    chunk_message, DataFrameHeader, HandshakeChunk, HsInit, HsResp, PacketType, HS_INIT_LEN,
+    HS_MSG_INIT, HS_MSG_RESP, HS_RESP_LEN, MAC1_LEN, MLKEM768_EK_LEN,
     SUITE_X25519_MLKEM768_ED25519,
 };
 use crate::CoreError;
@@ -83,6 +83,9 @@ impl ReceiveOutcome {
 /// Maximum allowed future clock skew for `HS_INIT` timestamps (120 seconds in nanoseconds).
 pub const MAX_HS_FUTURE_SKEW_NS: u64 = 120_000_000_000;
 
+/// Lifetime of the retired `previous` session slot after an in-band rekey (180 seconds).
+pub const PREVIOUS_SESSION_LIFETIME_MS: u64 = 180_000;
+
 /// Pure per-peer session state machine supporting hybrid X25519 + ML-KEM-768
 /// handshakes, chunk reassembly, stateless MAC1 DoS protection, 64-bit replay
 /// protection, and zero-drop in-band rekeying.
@@ -91,6 +94,7 @@ pub struct SessionEngine {
     peer: PeerConfig,
     current: Option<SessionSlot>,
     previous: Option<SessionSlot>,
+    previous_replaced_at_ms: Option<u64>,
     pending: Option<PendingHandshake>,
     reassembler: ChunkReassembler,
     last_hs_ts: Option<u64>,
@@ -106,6 +110,7 @@ impl SessionEngine {
             peer,
             current: None,
             previous: None,
+            previous_replaced_at_ms: None,
             pending: None,
             reassembler: ChunkReassembler::default(),
             last_hs_ts: None,
@@ -158,11 +163,31 @@ impl SessionEngine {
     pub fn reset_session(&mut self) {
         self.current = None;
         self.previous = None;
+        self.previous_replaced_at_ms = None;
         self.pending = None;
     }
 
     pub fn evict_stale_chunks(&mut self, now_ms: u64) {
         self.reassembler.evict_stale(now_ms);
+        self.evict_expired_previous(now_ms);
+    }
+
+    fn evict_expired_previous(&mut self, now_ms: u64) {
+        if self.previous.is_none() {
+            return;
+        }
+        match self.previous_replaced_at_ms {
+            Some(replaced_at)
+                if now_ms.saturating_sub(replaced_at) >= PREVIOUS_SESSION_LIFETIME_MS =>
+            {
+                self.previous = None;
+                self.previous_replaced_at_ms = None;
+            }
+            Some(_) => {}
+            None => {
+                self.previous_replaced_at_ms = Some(now_ms);
+            }
+        }
     }
 
     /// Processes a pre-reassembled `HS_INIT` or `HS_RESP` message body directly.
@@ -338,15 +363,13 @@ impl SessionEngine {
         )
     }
 
-    /// Produces a `Keepalive` packet for the active session.
+    /// Produces an AEAD-authenticated `Keepalive` (`0x03`) frame for the active session.
     pub fn make_keepalive(&mut self) -> Result<Vec<u8>, CoreError> {
         let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
-        let counter = slot.keys.next_send_counter();
-        let pkt = Keepalive {
-            receiver_index: slot.keys.remote_index,
-            counter,
-        };
-        Ok(pkt.encode().to_vec())
+        slot.keys.encrypt_with_header(
+            |idx, ctr| DataFrameHeader::encode_with_type(PacketType::Keepalive, idx, ctr),
+            &[],
+        )
     }
 
     /// Processes a single incoming UDP datagram and returns any outbound datagrams
@@ -357,15 +380,15 @@ impl SessionEngine {
         now_ms: u64,
         rng: &mut impl CryptoRngCore,
     ) -> ReceiveOutcome {
+        self.evict_expired_previous(now_ms);
         let Some(&first) = packet.first() else {
             return ReceiveOutcome::silent();
         };
         match PacketType::from_byte(first) {
             Some(PacketType::HandshakeChunk) => self.handle_chunk(packet, now_ms, rng),
-            Some(PacketType::DataFrame) | Some(PacketType::BlocklistGossip) => {
-                self.handle_data(packet)
-            }
-            Some(PacketType::Keepalive) => self.handle_keepalive(packet),
+            Some(PacketType::DataFrame)
+            | Some(PacketType::BlocklistGossip)
+            | Some(PacketType::Keepalive) => self.handle_data(packet, now_ms),
             Some(PacketType::CookieReply)
             | Some(PacketType::PeerRelay)
             | Some(PacketType::CertPresent)
@@ -386,8 +409,26 @@ impl SessionEngine {
             return ReceiveOutcome::silent();
         };
         match raw.first().copied() {
-            Some(HS_MSG_INIT) => self.handle_hs_init(&raw, rng),
-            Some(HS_MSG_RESP) => self.handle_hs_resp(&raw),
+            Some(HS_MSG_INIT) => {
+                let out = self.handle_hs_init(&raw, rng);
+                if matches!(
+                    out.event,
+                    ReceiveEvent::HandshakeComplete { is_rekey: true, .. }
+                ) {
+                    self.previous_replaced_at_ms = Some(now_ms);
+                }
+                out
+            }
+            Some(HS_MSG_RESP) => {
+                let out = self.handle_hs_resp(&raw);
+                if matches!(
+                    out.event,
+                    ReceiveEvent::HandshakeComplete { is_rekey: true, .. }
+                ) {
+                    self.previous_replaced_at_ms = Some(now_ms);
+                }
+                out
+            }
             _ => ReceiveOutcome::silent(),
         }
     }
@@ -561,7 +602,8 @@ impl SessionEngine {
         }
     }
 
-    fn handle_data(&mut self, packet: &[u8]) -> ReceiveOutcome {
+    fn handle_data(&mut self, packet: &[u8], now_ms: u64) -> ReceiveOutcome {
+        self.evict_expired_previous(now_ms);
         let Ok((hdr, aad, ct)) = DataFrameHeader::decode(packet) else {
             return ReceiveOutcome::silent();
         };
@@ -593,6 +635,11 @@ impl SessionEngine {
                 return ReceiveOutcome::silent();
             }
             ReceiveEvent::BlocklistGossip(plaintext)
+        } else if packet[0] == PacketType::Keepalive as u8 {
+            if !plaintext.is_empty() {
+                return ReceiveOutcome::silent();
+            }
+            ReceiveEvent::Keepalive
         } else {
             ReceiveEvent::Data(plaintext)
         };
@@ -602,32 +649,11 @@ impl SessionEngine {
         }
     }
 
-    fn handle_keepalive(&mut self, packet: &[u8]) -> ReceiveOutcome {
-        let Ok(ka) = Keepalive::decode(packet) else {
-            return ReceiveOutcome::silent();
-        };
-        let known = self
-            .current
-            .as_ref()
-            .is_some_and(|s| s.keys.local_index == ka.receiver_index)
-            || self
-                .previous
-                .as_ref()
-                .is_some_and(|s| s.keys.local_index == ka.receiver_index);
-        if known {
-            ReceiveOutcome {
-                outbound: Vec::new(),
-                event: ReceiveEvent::Keepalive,
-            }
-        } else {
-            ReceiveOutcome::silent()
-        }
-    }
-
     fn install_session(&mut self, keys: SessionKeys) -> bool {
         let prev = self.current.take();
         let is_rekey = prev.is_some();
         self.previous = prev;
+        self.previous_replaced_at_ms = None;
         self.current = Some(SessionSlot::new(keys));
         is_rekey
     }

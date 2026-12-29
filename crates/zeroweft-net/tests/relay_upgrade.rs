@@ -98,6 +98,7 @@ async fn ice_style_direct_udp_upgrade_from_relay() {
     cfg_a.handshake_retry_interval = Duration::from_millis(80);
     cfg_a.discovery_interval = Duration::from_millis(80);
     cfg_a.announce_addrs = vec![addr_a];
+    cfg_a.allow_loopback_candidates = true;
 
     let mut cfg_b = TunnelConfig::new(
         id_b.clone(),
@@ -114,6 +115,7 @@ async fn ice_style_direct_udp_upgrade_from_relay() {
     cfg_b.handshake_retry_interval = Duration::from_millis(80);
     cfg_b.discovery_interval = Duration::from_millis(80);
     cfg_b.announce_addrs = vec![addr_b];
+    cfg_b.allow_loopback_candidates = true;
 
     let relay_a = RelayClient::connect(&relay_url, &id_a).await.unwrap();
     let relay_b = RelayClient::connect(&relay_url, &id_b).await.unwrap();

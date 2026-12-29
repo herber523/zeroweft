@@ -71,6 +71,25 @@ pub fn is_upnp_mapping_ok(http_resp: &str) -> bool {
     !lower.contains(":fault") && !lower.contains("<fault") && !lower.contains("upnperror")
 }
 
+/// Read-only SSDP gateway discovery (used by `zw doctor` without creating a port mapping).
+pub async fn discover_upnp_gateway(timeout: Duration) -> Option<String> {
+    tokio::time::timeout(timeout, async {
+        let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+        let target: SocketAddr = SSDP_MULTICAST.parse().ok()?;
+        sock.send_to(MSEARCH_REQ.as_bytes(), target).await.ok()?;
+
+        let mut buf = [0u8; 2048];
+        let (n, ssdp_src) = sock.recv_from(&mut buf).await.ok()?;
+        let resp = std::str::from_utf8(&buf[..n]).ok()?;
+        let location = extract_header(resp, "location")?;
+        let (gateway_host, _desc_path) = validate_ssdp_location(&location, ssdp_src.ip())?;
+        Some(gateway_host)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Attempts to discover a UPnP IGD gateway, query its external IPv4 address,
 /// and request a best-effort UDP port mapping for `port`.
 pub async fn try_upnp_port_mapping(port: u16, timeout: Duration) -> Option<UpnpLease> {

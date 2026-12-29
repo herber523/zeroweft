@@ -47,18 +47,44 @@ pub fn inspect_l3_packet(pkt: &[u8]) -> Option<(AclProto, Option<u16>)> {
             Some((proto, dst_port))
         }
         6 => {
+            const MAX_IPV6_EXT_HEADERS: usize = 8;
             if pkt.len() < 40 {
                 return None;
             }
-            let proto = match pkt[6] {
+            let mut next_hdr = pkt[6];
+            let mut offset = 40usize;
+            for _ in 0..MAX_IPV6_EXT_HEADERS {
+                match next_hdr {
+                    // Hop-by-Hop (0), Routing (43), Destination Options (60)
+                    0 | 43 | 60 => {
+                        if pkt.len() < offset + 2 {
+                            return None;
+                        }
+                        let ext_len = (usize::from(pkt[offset + 1]) + 1) * 8;
+                        if pkt.len() < offset + ext_len {
+                            return None;
+                        }
+                        next_hdr = pkt[offset];
+                        offset += ext_len;
+                    }
+                    // Fragment (44): fail closed when ACL rules inspect L4 ports.
+                    44 => return None,
+                    _ => break,
+                }
+            }
+            // Exceeded extension header depth bound without reaching an L4 header.
+            if matches!(next_hdr, 0 | 43 | 44 | 60) {
+                return None;
+            }
+            let proto = match next_hdr {
                 6 => AclProto::Tcp,
                 17 => AclProto::Udp,
                 58 => AclProto::Icmp,
                 _ => AclProto::Any,
             };
             let dst_port = match proto {
-                AclProto::Tcp | AclProto::Udp if pkt.len() >= 44 => {
-                    Some(u16::from_be_bytes([pkt[42], pkt[43]]))
+                AclProto::Tcp | AclProto::Udp if pkt.len() >= offset + 4 => {
+                    Some(u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]))
                 }
                 _ => None,
             };
@@ -147,5 +173,52 @@ mod tests {
         assert!(!allow_packet(&rules, &ipv6_l4(17, 53)));
         assert!(allow_packet(&rules, &ipv4_l4(1, 0)));
         assert!(allow_packet(&rules, &ipv6_l4(58, 0)));
+    }
+
+    #[test]
+    fn ipv6_extension_headers_walk_and_drop_fragments() {
+        let rules = vec![
+            AclRule {
+                proto: AclProto::Tcp,
+                port: Some(443),
+                allow: true,
+            },
+            AclRule {
+                proto: AclProto::Any,
+                port: None,
+                allow: false,
+            },
+        ];
+
+        // Hop-by-Hop (0, 8 bytes) -> TCP dst port 443: allowed.
+        let mut hbh = vec![0u8; 40 + 8 + 4];
+        hbh[0] = 0x60;
+        hbh[6] = 0; // Hop-by-Hop
+        hbh[40] = 6; // next header = TCP
+        hbh[41] = 0; // (0 + 1) * 8 = 8 bytes
+        hbh[50..52].copy_from_slice(&443u16.to_be_bytes());
+        assert!(allow_packet(&rules, &hbh));
+
+        // Same Hop-by-Hop -> TCP dst port 22: denied.
+        hbh[50..52].copy_from_slice(&22u16.to_be_bytes());
+        assert!(!allow_packet(&rules, &hbh));
+
+        // Fragment header (44): fail closed when ACL rules are active.
+        let mut frag = vec![0u8; 40 + 8 + 4];
+        frag[0] = 0x60;
+        frag[6] = 44; // Fragment
+        frag[40] = 6; // next header = TCP
+        assert!(!allow_packet(&rules, &frag));
+
+        // More than 8 chained extension headers: fail closed.
+        let mut chain = vec![0u8; 40 + 9 * 8 + 4];
+        chain[0] = 0x60;
+        chain[6] = 60; // Destination Options
+        for i in 0..8 {
+            chain[40 + i * 8] = 60;
+            chain[40 + i * 8 + 1] = 0;
+        }
+        chain[40 + 8 * 8] = 6; // TCP after 9th header
+        assert!(!allow_packet(&rules, &chain));
     }
 }

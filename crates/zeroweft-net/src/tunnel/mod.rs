@@ -130,6 +130,7 @@ pub struct TunnelConfig {
     pub event_log_path: Option<PathBuf>,
     pub cookie_load_threshold: usize,
     pub accept_routes: bool,
+    pub allow_loopback_candidates: bool,
 }
 
 impl TunnelConfig {
@@ -162,6 +163,7 @@ impl TunnelConfig {
             event_log_path: None,
             cookie_load_threshold: DEFAULT_COOKIE_LOAD_THRESHOLD,
             accept_routes: false,
+            allow_loopback_candidates: false,
         }
     }
 }
@@ -239,6 +241,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) periodic_republish_interval: Duration,
     pub(super) republish_cooldown: Duration,
     pub(super) max_announcement_age: Duration,
+    pub(super) allow_loopback_candidates: bool,
     pub(super) reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     pub(super) relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
     pub(super) gossip_reassemblers: HashMap<NodeId, BlocklistGossipReassembler>,
@@ -408,6 +411,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             periodic_republish_interval: config.periodic_republish_interval,
             republish_cooldown: config.republish_cooldown,
             max_announcement_age: config.max_announcement_age,
+            allow_loopback_candidates: config.allow_loopback_candidates,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
             gossip_reassemblers: HashMap::new(),

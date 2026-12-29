@@ -86,6 +86,7 @@ async fn tunnel_rejects_expired_and_older_announcements() {
     );
     cfg_a.tick_interval = Duration::from_millis(40);
     cfg_a.discovery_interval = Duration::from_millis(60);
+    cfg_a.allow_loopback_candidates = true;
 
     let mut tunnel_a = Tunnel::with_discovery(tun_a, sock_a, cfg_a, discovery);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();

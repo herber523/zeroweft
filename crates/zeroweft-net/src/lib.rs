@@ -28,7 +28,9 @@ pub use discovery::{
 };
 pub use event_log::{summarize as summarize_event_log, EventLog, EventStats};
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
-pub use relay::{probe_relay_latency, RelayClient, RelayServer};
+pub use relay::{
+    probe_relay_latency, RelayClient, RelayServer, MAX_RELAY_CLIENTS, MAX_RELAY_FRAME_BYTES,
+};
 pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
     stun_servers_from_env, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
@@ -43,6 +45,6 @@ pub use tunnel::{
     MAX_ANNOUNCEMENT_FUTURE_SKEW,
 };
 pub use upnp::{
-    delete_port_mapping, is_upnp_mapping_ok, try_upnp_port_mapping, validate_ssdp_location,
-    UpnpLease, DEFAULT_UPNP_TIMEOUT,
+    delete_port_mapping, discover_upnp_gateway, is_upnp_mapping_ok, try_upnp_port_mapping,
+    validate_ssdp_location, UpnpLease, DEFAULT_UPNP_TIMEOUT,
 };
