@@ -1,161 +1,123 @@
 # zeroweft
 
-**Post-quantum, no coordination server L3 mesh VPN in pure Rust.**
+[![CI](https://github.com/herber523/zeroweft/actions/workflows/ci.yml/badge.svg)](https://github.com/herber523/zeroweft/actions/workflows/ci.yml)
 
-`zeroweft` weaves isolated machines into an encrypted Layer-3 network without a coordination server, without manual IP allocation, and without trusting any third-party infrastructure.
+Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination server. Uses public STUN, Mainline DHT (BEP 44), Nostr relays (WSS/443), best-effort UPnP IGD, and an optional zero-knowledge blind relay for discovery and NAT traversal.
 
-- **Post-Quantum Forward Secrecy (HNDL-proof)**: Hybrid `X25519 + ML-KEM-768` (FIPS 203 algorithm) key exchange with zero-drop in-band rekeying.
-- **No-Coordination-Server Rendezvous**: Discovers peer endpoints over **BitTorrent Mainline DHT (BEP 44)** and/or **Nostr Relays (WSS 443)**, with built-in RFC 5389 STUN reflexive IP discovery and simultaneous UDP hole punching.
-- **Zero-Config Identity & Addressing**: One `Ed25519` keypair per node derives everything—your `NodeID`, your static `X25519` key (birational curve conversion), and your deterministic virtual IPv4 (`100.64.0.0/10`) and IPv6 ULA (`fd7a::/16`).
-- **Blind Relay Fallback**: Optional zero-knowledge WebSocket relay (`zw relay`) for dual-symmetric NAT or UDP-blocked corporate networks.
-- **Cryptographic Revocation**: Admin-signed, versioned, anti-rollback `SignedBlocklist` enforced locally on every node—even against cached direct endpoints.
-
----
-
-## Quickstart (3 Commands, Zero TOML Editing)
-
-### Build from source
-
-```sh
-git clone https://github.com/herber523/zeroweft.git
-cd zeroweft
-cargo build --release -p zw-cli
-# Binary: ./target/release/zw
-```
-
-### Connect two machines
-
-**Machine A:**
-```sh
-zw init          # Generates Ed25519 identity + deterministic virtual IP in ~/.config/zeroweft/node.toml
-zw id            # Prints your NodeID and virtual IPv4/IPv6
-```
-
-**Machine B:**
-```sh
-zw init
-zw add <Machine-A-NodeID> --name macbook
-```
-
-**Machine A:**
-```sh
-zw add <Machine-B-NodeID> --name linux-box
-```
-
-**Both machines:**
-```sh
-sudo zw up
-```
-
-Now ping Machine B using its derived `100.64.x.y` IP (shown by `zw status`). No static IP configuration, no central coordinator, no manual subnetting.
-
----
+- Protocol & wire format: [SPEC.md](SPEC.md)
+- Threat model & security policy: [SECURITY.md](SECURITY.md)
 
 ## Architecture
 
-`zeroweft` separates cryptography, transport, discovery, and OS networking into four single-responsibility crates:
-
 ```text
-                    +---------------------------------------+
-                    |                zw-cli                 |
-                    |  init / id / add / up / status /      |
-                    |  relay / blocklist                    |
-                    +-------------------+-------------------+
-                                        |
-              +-------------------------+-------------------------+
-              |                                                   |
-              v                                                   v
-+---------------------------+                       +---------------------------+
-|       zeroweft-tun        |                       |       zeroweft-net        |
-|  AsyncTun (tun-rs / Mock) |<---- L3 IP packets -->|  Dual-stack UDP + STUN    |
-|  Default MTU: 1280        |                       |  PeerTable & EndpointCache|
-+---------------------------+                       |  Discovery: DHT / Nostr   |
-                                                    |  Blind WS Relay Fallback  |
-                                                    +-------------+-------------+
-                                                                  |
-                                                                  v
-                                                    +---------------------------+
-                                                    |       zeroweft-core       |
-                                                    |  Pure zero-I/O state mach |
-                                                    |  X25519 + ML-KEM-768      |
-                                                    |  ChaCha20-Poly1305 + B3   |
-                                                    |  Chunking + Replay + Rekey|
-                                                    |  SignedBlocklist          |
-                                                    +---------------------------+
+crates/
+├── zeroweft-core/   # Pure zero-I/O cryptographic state machine
+│                    # - Single Ed25519 identity -> derived X25519 + deterministic v4/v6 IPs
+│                    # - Hybrid KEM: X25519 + ML-KEM-768 (FIPS 203 algorithm)
+│                    # - Data plane AEAD: ChaCha20Poly1305
+│                    # - KDF / MAC1 / MAC2 CookieReply (0x04, 37 B, 0.027x amplification)
+│                    # - Pre-signature monotonic timestamp_ns replay guard (persisted to disk)
+│                    # - 64-bit sliding replay window + zero-drop in-band rekey
+│                    # - SignedBlocklist (versioned, anti-rollback revocation)
+├── zeroweft-tun/    # Async L3 TUN abstraction (tun-rs, default MTU 1280)
+│                    # - AsyncTun trait (RealTun + rootless MockTun)
+├── zeroweft-net/    # Dual-stack UDP transport, discovery, NAT traversal & self-healing
+│                    # - PeerTable (longest-prefix allowed_ips routing)
+│                    # - EndpointCache (persistent Tier 0 endpoint + last_hs_ts)
+│                    # - MultiDiscovery: Mainline DHT (BEP 44) + Nostr WSS (kind 30078)
+│                    # - AEAD-encrypted PeerAnnouncement + blinded d/t tags + network_epoch
+│                    # - Candidate priority: host -> explicit -> STUN reflexive -> UPnP IGD
+│                    # - Simultaneous UDP probing, authenticated roaming & Relay -> Direct upgrade
+│                    # - Blind WebSocket RelayServer / RelayClient fallback
+└── zw-cli/          # `zw` binary (init, id, add, invite, join, up, status, keygen, relay, blocklist)
 ```
 
----
+## Install
 
-## Cryptographic & Wire Design
+### Prebuilt Binaries
 
-| Layer | Primitive | Notes |
-| :--- | :--- | :--- |
-| **Key Exchange** | Hybrid `X25519 + ML-KEM-768` | ML-KEM-768 (FIPS 203 algorithm, Level 3); protects recorded traffic against Harvest-Now-Decrypt-Later |
-| **Node Identity** | `Ed25519` (32-byte `NodeID`) | Also derives static `X25519` key & deterministic virtual IPv4/IPv6 |
-| **Data Plane AEAD** | `ChaCha20-Poly1305` | 256-bit key (128-bit post-quantum security against Grover); constant-time without AES-NI |
-| **KDF & DoS MAC1** | `BLAKE3` | Stateless `MAC1` silently drops unauthenticated packets with 0-byte response |
-| **Memory Hygiene** | `zeroize` | Ephemeral secrets wiped on drop |
+Download release archives and `SHA256SUMS.txt` for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases).
 
-### Wire Overhead & MTU Safety
+### Build from Source
 
-Post-quantum handshakes (`HS_INIT` = **1,373 B**, `HS_RESP` = **1,241 B**) exceed the safe 1,232-byte IPv6 UDP payload limit. Instead of relying on fragile IP fragmentation:
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release -p zw-cli
+```
 
-- **Handshake frames** are split by a 5-byte `HandshakeChunk` header into `<= 1,000 B` UDP datagrams (2 datagrams per flight, zero IP fragmentation).
-- **Data frames** are never fragmented (`13 B` header + `16 B` Poly1305 tag = **29 B overhead**) and map 1:1 to TUN packets (`MTU = 1280`).
-- **Rekeying** runs strictly in-band inside the active tunnel with zero packet drop.
+CI runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace` on Linux, macOS, and Windows, plus `cargo audit` and 10s-per-target libFuzzer smoke tests (`fuzz_wire_parse`, `fuzz_discovery_parse`, `fuzz_blocklist_parse`).
 
----
+## Quickstart (Zero-Config)
 
-## Advanced Usage
+Default config path is `~/.config/zeroweft/node.toml` (override with `ZW_CONFIG` or `--config <path>`). On Unix, `zw` writes `node.toml` with mode `0600` and refuses to load configs with group/other permission bits set (`chmod 600 <path>`).
 
-### Optional Blind Relay (for Dual-Symmetric NAT / Blocked UDP)
+### 1. Initialize identity
 
-Run a zero-knowledge WebSocket forwarder on any VPS or home box—it routes opaque encrypted frames by 32-byte `NodeID` and never sees plaintext:
+```sh
+zw init
+zw id
+```
+
+`zw init` generates a single Ed25519 keypair and writes a minimal `node.toml` (`0600` on Unix) with:
+- `dht = true`
+- `nostr_relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]`
+- Random 32-byte `network_secret` (`network_epoch = 1` default)
+
+When `network_secret` is set, discovery announcements are encrypted with `ChaCha20Poly1305` (key derived from `(network_secret, network_epoch)`) and Nostr `d`/`t` tags are blinded with `blake3::keyed_hash`. Bumping `network_epoch` (or rotating `network_secret`) invalidates all old announcements. X25519 static keys and deterministic virtual IPs (`100.64.0.0/10` IPv4 and `fd7a::/16` IPv6) are derived automatically from the NodeID.
+
+### 2. Invite & join a peer
+
+On node A, export an invite URI (note: `zw invite` warns on `stderr` because the URI embeds `network_secret`—avoid shell history, logs, and screenshots):
+
+```sh
+zw invite
+```
+
+On node B, pipe the URI via `stdin` using `zw join -` to keep `network_secret` out of shell history (or use `zw add <peer-node-id> --name peer1` to add manually):
+
+```sh
+zw join - --name node-a
+```
+
+### 3. Bring up the tunnel
+
+```sh
+sudo zw up
+zw status
+```
+
+Candidate endpoints are prioritized `host` -> `explicit` -> `STUN reflexive` -> `UPnP IGD` (validated against the SSDP responder's private IPv4 and cleaned up on shutdown), with automatic fallback to `RelayClient` and ICE-style promotion back to direct UDP when reachable.
+
+## Optional Explicit Overrides & Tools
+
+Every field (`x25519_private_key`, `x25519_public_key`, `address`, `allowed_ips`, `listen_port`, `mtu`, `endpoint`) can still be overridden explicitly in `node.toml`, along with optional `[discovery]` options:
+
+```toml
+[discovery]
+dht = true
+nostr_relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
+network_secret = "<64-char-hex>"
+network_epoch = 1
+relay_url = "ws://203.0.113.20:51878"
+admin_pubkey = "<admin-ed25519-pubkey-hex>"
+blocklist_path = "blocklist.bin"
+```
+
+### Blind relay (zero-knowledge WebSocket forwarder)
 
 ```sh
 zw relay --listen 0.0.0.0:51878
 ```
 
-Add to `[discovery]` in `~/.config/zeroweft/node.toml`:
-
-```toml
-[discovery]
-dht = true
-nostr_relays = ["wss://relay.damus.io"]
-relay_url = "ws://<relay-host>:51878"
-```
-
-### Signed Revocation Blocklist
-
-Revoke a compromised device without a central server. Every node verifies the admin signature and enforces monotonic version numbers (anti-rollback):
+### Signed revocation blocklists
 
 ```sh
-# 1. Create a signed v1 blocklist
-zw blocklist init --key <admin-ed25519-priv-hex> --out blocklist.bin
-
-# 2. Revoke a compromised NodeID (bumps version and re-signs)
-zw blocklist revoke --key <admin-ed25519-priv-hex> --in blocklist.bin --node <peer-node-id-hex>
-
-# 3. Verify signature and inspect revoked nodes
-zw blocklist verify --pubkey <admin-ed25519-pub-hex> --in blocklist.bin
+zw blocklist init --key <admin-ed25519-private-hex> --out blocklist.bin
+zw blocklist revoke --key <admin-ed25519-private-hex> --in blocklist.bin --node <peer-node-id-hex>
+zw blocklist verify --pubkey <admin-ed25519-pubkey-hex> --in blocklist.bin
 ```
-
----
-
-## Development & Testing
-
-```sh
-# Run all unit & end-to-end integration tests (rootless, no sudo required)
-cargo test --workspace
-
-# Lint with zero warnings
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-## Status
-
-`zeroweft` is an active experimental project. Live macOS (`utun`) <-> Linux (`tun`) encrypted L3 tunneling and STUN reflexive discovery have been verified end-to-end; the wire protocol has not undergone a formal third-party cryptographic audit.
 
 ## License
 
-MIT / Apache-2.0
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

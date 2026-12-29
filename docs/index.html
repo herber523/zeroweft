@@ -392,6 +392,8 @@
           <a href="#architecture">Architecture</a>
           <a href="#quickstart">Quickstart</a>
           <a href="#specs">Specs</a>
+          <a href="https://github.com/herber523/zeroweft/blob/main/SPEC.md" rel="noopener">SPEC</a>
+          <a href="https://github.com/herber523/zeroweft/blob/main/SECURITY.md" rel="noopener">Security</a>
           <a href="https://github.com/herber523/zeroweft" rel="noopener">GitHub</a>
         </div>
       </nav>
@@ -407,8 +409,9 @@
           zeroweft establishes hybrid <code>X25519 + ML-KEM-768</code> tunnels directly between peers using encrypted Mainline DHT, Nostr relays, STUN, optional blind relay fallback, and deterministic virtual IPs—with no central coordination server.
         </p>
         <div class="actions">
-          <a class="btn btn-primary" href="#quickstart">Get Started</a>
-          <a class="btn btn-secondary" href="https://github.com/herber523/zeroweft" rel="noopener">View on GitHub &rarr;</a>
+          <a class="btn btn-primary" href="https://github.com/herber523/zeroweft/releases" rel="noopener">Download v0.2.0</a>
+          <a class="btn btn-secondary" href="#quickstart">Quickstart</a>
+          <a class="btn btn-secondary" href="https://github.com/herber523/zeroweft" rel="noopener">GitHub &rarr;</a>
         </div>
       </div>
 
@@ -450,27 +453,27 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
       <div class="grid">
         <article class="card">
           <h3>Hybrid PQ Handshake <span class="tag">X25519 + ML-KEM-768</span></h3>
-          <p>Combines classical X25519 with ML-KEM-768 (FIPS 203 algorithm), Ed25519 identity signatures, WireGuard-style stateless BLAKE3 MAC1 DoS protection, 64-bit replay window, and zero-drop in-band rekeying.</p>
+          <p>Combines X25519 with ML-KEM-768 (FIPS 203 algorithm), Ed25519 identity auth, stateless BLAKE3 MAC1 + 37 B <code>CookieReply</code> (0.027&times; amplification), pre-signature monotonic <code>timestamp_ns</code> replay guard (persisted across restarts), 64-bit replay window, and zero-drop in-band rekeying.</p>
         </article>
         <article class="card">
-          <h3>Encrypted Discovery <span class="tag">DHT + Nostr WSS</span></h3>
-          <p>When <code>network_secret</code> is set, seals announcements with ChaCha20Poly1305 and publishes to Mainline DHT (BEP 44) and Nostr relays (kind 30078 over TLS/443) using blinded 32-hex <code>d</code>/<code>t</code> tags and ephemeral BIP-340 Schnorr keys.</p>
+          <h3>MultiDiscovery <span class="tag">DHT + Nostr WSS</span></h3>
+          <p>Defaults to Mainline DHT (BEP 44) and Nostr relays (kind 30078 over TLS/443). With <code>network_secret</code>, seals announcements using ChaCha20Poly1305 scoped to <code>network_epoch</code>, blinds 32-hex <code>d</code>/<code>t</code> tags, and signs outer events with ephemeral BIP-340 Schnorr keys.</p>
         </article>
         <article class="card">
           <h3>Single-Key Virtual IPs <span class="tag">100.64/10 + fd7a::/16</span></h3>
-          <p>One Ed25519 keypair derives your static X25519 key via Montgomery birational mapping and deterministic BLAKE3-hashed IPv4/IPv6 tunnel addresses—no IPAM or config drift.</p>
+          <p>One Ed25519 keypair derives your static X25519 key and deterministic BLAKE3-hashed IPv4/IPv6 tunnel addresses, with IPv4 collision detection in <code>zw add</code> and <code>zw up</code> and Unix <code>0600</code> config permission enforcement.</p>
         </article>
         <article class="card">
-          <h3>STUN &amp; Hole Punching <span class="tag">RFC 5389</span></h3>
-          <p>Zero-dependency STUN probe runs on the bound dual-stack UDP socket to discover reflexive endpoints, then probes candidate IPv4/IPv6 paths simultaneously and supports authenticated roaming.</p>
+          <h3>ICE-Style Path Upgrade <span class="tag">STUN + UPnP IGD</span></h3>
+          <p>Prioritizes <code>host &rarr; explicit &rarr; STUN reflexive &rarr; UPnP IGD</code> (SSDP validated against private responder IPv4, cleaned up on shutdown), probes candidates simultaneously, supports roaming, and promotes relay sessions back to direct UDP.</p>
         </article>
         <article class="card">
           <h3>Blind Relay Fallback <span class="tag">zw relay</span></h3>
-          <p>When symmetric NAT blocks direct UDP, peers seamlessly fall back to a zero-knowledge WebSocket forwarder keyed solely by 32-byte <code>NodeID</code> without ever exposing plaintext.</p>
+          <p>When symmetric NAT blocks direct UDP, peers fall back to a zero-knowledge WebSocket forwarder keyed solely by 32-byte <code>NodeID</code> without ever decrypting traffic.</p>
         </article>
         <article class="card">
-          <h3>Signed Blocklist <span class="tag">Anti-Rollback</span></h3>
-          <p>Ed25519 admin-signed revocation manifests enforce strict monotonic versioning, block revoked peers even with cached Tier 0 endpoints, and immediately tear down active sessions.</p>
+          <h3>Signed Blocklist &amp; CI <span class="tag">Anti-Rollback</span></h3>
+          <p>Ed25519 admin-signed revocation manifests enforce strict monotonic versioning. Tested in CI on Linux, macOS, and Windows with <code>cargo audit</code> and 10s-per-target libFuzzer smoke tests.</p>
         </article>
       </div>
     </section>
@@ -494,11 +497,11 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
           <div class="step-left">
             <span class="step-num">2</span>
             <div class="step-content">
-              <div class="step-label">Add a peer by NodeID (X25519 key &amp; virtual IP derived automatically)</div>
-              <code>zw add &lt;peer-node-id&gt; --name peer1</code>
+              <div class="step-label">Export invite URI on node A, then join via stdin on node B (keeps secret out of shell history)</div>
+              <code>zw invite &nbsp;|&nbsp; zw join - --name node-a</code>
             </div>
           </div>
-          <button class="copy-btn" type="button" data-copy="zw add <peer-node-id> --name peer1">Copy</button>
+          <button class="copy-btn" type="button" data-copy="zw join - --name node-a">Copy</button>
         </div>
 
         <div class="step">
@@ -543,6 +546,11 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
               <td><code>29 B</code> overhead (1:1 with TUN L3 packets)</td>
             </tr>
             <tr>
+              <td><code>CookieReply</code></td>
+              <td>Stateless rotating-secret DoS challenge (0.027&times; vs HS_INIT)</td>
+              <td><code>37 B</code></td>
+            </tr>
+            <tr>
               <td><code>Keepalive</code></td>
               <td>Type + receiver_index + counter</td>
               <td><code>13 B</code></td>
@@ -563,7 +571,7 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
     </section>
 
     <footer>
-      <div>zeroweft &mdash; Dual-licensed under MIT / Apache-2.0</div>
+      <div>zeroweft &mdash; Dual-licensed under MIT / Apache-2.0 &bull; <a href="https://github.com/herber523/zeroweft/blob/main/SPEC.md" rel="noopener">SPEC.md</a> &bull; <a href="https://github.com/herber523/zeroweft/blob/main/SECURITY.md" rel="noopener">SECURITY.md</a></div>
       <div><a href="https://github.com/herber523/zeroweft" rel="noopener">github.com/herber523/zeroweft</a></div>
     </footer>
   </main>
