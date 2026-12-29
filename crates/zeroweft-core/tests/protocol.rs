@@ -149,11 +149,71 @@ fn data_frame_roundtrip_and_keepalive() {
     let out = resp.receive_packet(&tampered, 503, &mut OsRng);
     assert_eq!(out.event, ReceiveEvent::None);
 
-    // Keepalive roundtrip.
+    // Authenticated Keepalive roundtrip (13-byte header + 16-byte AEAD tag).
     let ka = init.make_keepalive().unwrap();
-    assert_eq!(ka.len(), KEEPALIVE_LEN);
+    assert_eq!(ka.len(), KEEPALIVE_LEN + zeroweft_core::DATA_TAG_LEN);
     let out = resp.receive_packet(&ka, 504, &mut OsRng);
     assert_eq!(out.event, ReceiveEvent::Keepalive);
+
+    // Replayed or forged Keepalive is silently dropped.
+    assert_eq!(
+        resp.receive_packet(&ka, 505, &mut OsRng).event,
+        ReceiveEvent::None
+    );
+    let forged_ka = zeroweft_core::Keepalive {
+        receiver_index: resp.active_session_index().unwrap(),
+        counter: 999,
+    }
+    .encode();
+    assert_eq!(
+        resp.receive_packet(&forged_ka, 506, &mut OsRng).event,
+        ReceiveEvent::None
+    );
+}
+
+#[test]
+fn identity_generate_derives_x25519_from_ed25519() {
+    let generated = Identity::generate(&mut OsRng);
+    let derived = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    assert_eq!(generated.node_id(), derived.node_id());
+    assert_eq!(generated.x25519_public(), derived.x25519_public());
+    assert_eq!(
+        generated.x25519_secret_bytes(),
+        derived.x25519_secret_bytes()
+    );
+}
+
+#[test]
+fn previous_session_expires_after_lifetime() {
+    let (mut init, mut resp) = new_pair();
+    establish(&mut init, &mut resp, 1_000);
+
+    // Prepare an in-flight frame encrypted under the initial session.
+    let old_frame = init.encrypt_data(b"in-flight-old").unwrap();
+
+    // Perform an in-band rekey at t = 2_000 ms.
+    let chunks = init.initiate_rekey(2_000, &mut OsRng);
+    let mut resp_chunks = Vec::new();
+    for c in chunks {
+        resp_chunks.extend(resp.receive_packet(&c, 2_000, &mut OsRng).outbound);
+    }
+    for c in resp_chunks {
+        init.receive_packet(&c, 2_000, &mut OsRng);
+    }
+    assert!(resp.previous_session_index().is_some());
+
+    // Just before expiry, the old session frame is still accepted.
+    let just_before = 2_000 + zeroweft_core::PREVIOUS_SESSION_LIFETIME_MS - 1;
+    assert_eq!(
+        resp.receive_packet(&old_frame, just_before, &mut OsRng)
+            .event,
+        ReceiveEvent::Data(b"in-flight-old".to_vec())
+    );
+
+    // Once PREVIOUS_SESSION_LIFETIME_MS has elapsed, the previous slot is evicted.
+    let at_expiry = 2_000 + zeroweft_core::PREVIOUS_SESSION_LIFETIME_MS;
+    resp.evict_stale_chunks(at_expiry);
+    assert!(resp.previous_session_index().is_none());
 }
 
 #[test]

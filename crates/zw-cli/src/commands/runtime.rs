@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use zeroweft_core::derive_node_ipv6;
 use zeroweft_net::{
-    bind_dual_stack, collect_host_candidates, delete_port_mapping, discover_reflexive_addr,
-    probe_relay_latency, query_ipc_snapshot, stun_servers_from_env, try_upnp_port_mapping,
-    DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel,
-    TunnelConfig, TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT,
-    MAX_HOST_CANDIDATES,
+    bind_dual_stack, collect_host_candidates, discover_reflexive_addr, discover_upnp_gateway,
+    probe_relay_latency, query_ipc_snapshot, stun_servers_from_env, DhtDiscovery, EndpointCache,
+    MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel, TunnelConfig,
+    TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT, MAX_HOST_CANDIDATES,
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
@@ -484,11 +483,10 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
                     candidates
                 );
             }
-            if let Some(lease) = try_upnp_port_mapping(port, DEFAULT_UPNP_TIMEOUT).await {
-                println!("[ok] upnp igd: mapped external {}", lease.external_addr);
-                delete_port_mapping(&lease, DEFAULT_UPNP_TIMEOUT).await;
+            if let Some(gateway) = discover_upnp_gateway(DEFAULT_UPNP_TIMEOUT).await {
+                println!("[ok] upnp igd: discovered gateway {gateway} (read-only probe)");
             } else {
-                println!("[info] upnp igd: no gateway mapping available");
+                println!("[info] upnp igd: no gateway discovered");
             }
         }
         Err(e) => {

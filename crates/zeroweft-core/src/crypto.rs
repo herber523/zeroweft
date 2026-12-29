@@ -74,10 +74,11 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Generates a fresh random Ed25519 + X25519 identity.
+    /// Generates a fresh random Ed25519 identity and derives its static X25519 key
+    /// consistently with [`Identity::from_ed25519_bytes`].
     pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
         let signing_key = SigningKey::generate(rng);
-        let x25519_secret = X25519StaticSecret::random_from_rng(rng);
+        let x25519_secret = X25519StaticSecret::from(signing_key.to_scalar_bytes());
         Self {
             signing_key,
             x25519_secret,

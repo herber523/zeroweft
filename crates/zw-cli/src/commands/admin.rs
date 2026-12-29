@@ -1,14 +1,45 @@
 use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use zeroweft_core::{Identity, NodeCert, NodeId, SignedBlocklist};
 
 use crate::commands::{unix_now, BlocklistAction, CertAction};
 use crate::config::decode_key32;
 
+fn read_secret_key(
+    inline: Option<String>,
+    key_file: Option<PathBuf>,
+    flag_name: &str,
+) -> Result<[u8; 32], String> {
+    if let Some(path) = key_file {
+        let raw = if path == Path::new("-") {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("failed to read --{flag_name}-file from stdin: {e}"))?;
+            buf
+        } else {
+            fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read --{flag_name}-file {}: {e}", path.display()))?
+        };
+        return decode_key32(&raw, &format!("{flag_name}-file"));
+    }
+    if let Some(hex_key) = inline {
+        eprintln!(
+            "warning: --{flag_name} exposes key material in argv/ps; prefer --{flag_name}-file"
+        );
+        return decode_key32(&hex_key, flag_name);
+    }
+    Err(format!(
+        "missing admin key: pass --{flag_name}-file <path> (or `-` for stdin)"
+    ))
+}
+
 pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
     match action {
-        BlocklistAction::Init { key, out } => {
-            let secret = decode_key32(&key, "key")?;
+        BlocklistAction::Init { key, key_file, out } => {
+            let secret = read_secret_key(key, key_file, "key")?;
             let admin = Identity::from_ed25519_bytes(secret);
             let now = unix_now();
             let list = SignedBlocklist::sign(&admin, 1, now, Vec::new());
@@ -23,11 +54,12 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
         }
         BlocklistAction::Revoke {
             key,
+            key_file,
             input,
             node,
             out,
         } => {
-            let secret = decode_key32(&key, "key")?;
+            let secret = read_secret_key(key, key_file, "key")?;
             let admin = Identity::from_ed25519_bytes(secret);
             let node_id: NodeId = decode_key32(&node, "node")?;
 
@@ -82,12 +114,13 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
     match action {
         CertAction::Issue {
             admin_key,
+            admin_key_file,
             node,
             name,
             days,
             out,
         } => {
-            let secret = decode_key32(&admin_key, "admin-key")?;
+            let secret = read_secret_key(admin_key, admin_key_file, "admin-key")?;
             let admin = Identity::from_ed25519_bytes(secret);
             let node_id: NodeId = decode_key32(&node, "node")?;
             let now = unix_now();

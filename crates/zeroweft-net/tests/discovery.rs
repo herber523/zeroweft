@@ -237,6 +237,7 @@ async fn e2e_zero_config_discovery_simultaneous_probe_and_pq_exchange() {
     cfg_a.handshake_retry_interval = Duration::from_millis(100);
     cfg_a.discovery_interval = Duration::from_millis(100);
     cfg_a.announce_addrs = vec![dead_port, addr_a];
+    cfg_a.allow_loopback_candidates = true;
 
     let mut cfg_b = TunnelConfig::new(
         id_b.clone(),
@@ -253,6 +254,7 @@ async fn e2e_zero_config_discovery_simultaneous_probe_and_pq_exchange() {
     cfg_b.handshake_retry_interval = Duration::from_millis(100);
     cfg_b.discovery_interval = Duration::from_millis(100);
     cfg_b.announce_addrs = vec![dead_port, addr_b];
+    cfg_b.allow_loopback_candidates = true;
 
     let mut tunnel_a = Tunnel::with_discovery(tun_a, sock_a, cfg_a, discovery.clone());
     let mut tunnel_b = Tunnel::with_discovery(tun_b, sock_b, cfg_b, discovery);

@@ -23,6 +23,40 @@ const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Rejects invalid/SSRF-prone candidate endpoints (port 0, unspecified, multicast,
+/// broadcast, and loopback unless explicitly allowed for local testing).
+pub(super) fn is_allowed_candidate(addr: SocketAddr, allow_loopback: bool) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                return false;
+            }
+            if !allow_loopback && v4.is_loopback() {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_allowed_candidate(
+                    SocketAddr::new(std::net::IpAddr::V4(v4), addr.port()),
+                    allow_loopback,
+                );
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            if !allow_loopback && v6.is_loopback() {
+                return false;
+            }
+            true
+        }
+    }
+}
+
 impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
     pub(super) async fn run_maintenance(&mut self) {
         let now = Instant::now();
@@ -232,24 +266,31 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         .get(&node_id)
                         .is_some_and(|p| p.last_announcement_ts.is_none_or(|t| ann.timestamp > t));
                     if ann.verify(&node_id) && fresh && newer {
-                        println!(
-                            "discovery: lookup {} found {} candidate(s): {:?}",
-                            hex::encode(&node_id[..4]),
-                            ann.addrs.len(),
-                            ann.addrs
-                        );
-                        if let Some(peer) = self.peers.get_mut(&node_id) {
-                            peer.candidate_endpoints = ann.addrs;
-                            peer.last_announcement_ts = Some(ann.timestamp);
-                            peer.lookup_failures = 0;
-                        }
-                        if let Some(log) = self.event_log.as_mut() {
-                            log.log(
-                                "discovery_ok",
-                                serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": self.peers.get(&node_id).map_or(0, |p| p.candidate_endpoints.len())}),
+                        let filtered_addrs: Vec<SocketAddr> = ann
+                            .addrs
+                            .into_iter()
+                            .filter(|&a| is_allowed_candidate(a, self.allow_loopback_candidates))
+                            .collect();
+                        if !filtered_addrs.is_empty() {
+                            println!(
+                                "discovery: lookup {} found {} candidate(s): {:?}",
+                                hex::encode(&node_id[..4]),
+                                filtered_addrs.len(),
+                                filtered_addrs
                             );
+                            if let Some(peer) = self.peers.get_mut(&node_id) {
+                                peer.candidate_endpoints = filtered_addrs;
+                                peer.last_announcement_ts = Some(ann.timestamp);
+                                peer.lookup_failures = 0;
+                            }
+                            if let Some(log) = self.event_log.as_mut() {
+                                log.log(
+                                    "discovery_ok",
+                                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": self.peers.get(&node_id).map_or(0, |p| p.candidate_endpoints.len())}),
+                                );
+                            }
+                            accepted = true;
                         }
-                        accepted = true;
                     }
                 }
                 if !accepted {
@@ -374,5 +415,47 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         for (node_id, pkt) in relay_outbound {
             self.send_relayed(node_id, &pkt).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_filter_blocks_ssrf_and_invalid_endpoints() {
+        assert!(!is_allowed_candidate(
+            "0.0.0.0:51877".parse().unwrap(),
+            false
+        ));
+        assert!(!is_allowed_candidate(
+            "224.0.0.1:51877".parse().unwrap(),
+            false
+        ));
+        assert!(!is_allowed_candidate(
+            "255.255.255.255:51877".parse().unwrap(),
+            false
+        ));
+        assert!(!is_allowed_candidate(
+            "203.0.113.10:0".parse().unwrap(),
+            true
+        ));
+        assert!(!is_allowed_candidate(
+            "127.0.0.1:51877".parse().unwrap(),
+            false
+        ));
+        assert!(!is_allowed_candidate("[::1]:51877".parse().unwrap(), false));
+        assert!(!is_allowed_candidate(
+            "[::ffff:127.0.0.1]:51877".parse().unwrap(),
+            false
+        ));
+        assert!(is_allowed_candidate(
+            "127.0.0.1:51877".parse().unwrap(),
+            true
+        ));
+        assert!(is_allowed_candidate(
+            "203.0.113.10:51877".parse().unwrap(),
+            false
+        ));
     }
 }

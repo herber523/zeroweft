@@ -58,9 +58,12 @@ pub enum HostsAction {
 pub enum CertAction {
     /// Issue a signed NodeCert for a peer
     Issue {
-        /// Admin Ed25519 private key (64 hex chars)
+        /// Admin Ed25519 private key (64 hex chars; deprecated, prefer --admin-key-file)
         #[arg(long)]
-        admin_key: String,
+        admin_key: Option<String>,
+        /// Path to file containing admin Ed25519 private key (or `-` for stdin)
+        #[arg(long)]
+        admin_key_file: Option<PathBuf>,
         /// Target peer NodeID (64 hex chars)
         #[arg(long)]
         node: String,
@@ -89,18 +92,24 @@ pub enum CertAction {
 pub enum BlocklistAction {
     /// Create a signed v1 empty blocklist
     Init {
-        /// Admin Ed25519 private key (64 hex chars)
+        /// Admin Ed25519 private key (64 hex chars; deprecated, prefer --key-file)
         #[arg(short, long)]
-        key: String,
+        key: Option<String>,
+        /// Path to file containing admin Ed25519 private key (or `-` for stdin)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
         /// Output path for the binary signed blocklist
         #[arg(short, long)]
         out: PathBuf,
     },
     /// Add a revoked NodeID, bump the version monotonically, and re-sign
     Revoke {
-        /// Admin Ed25519 private key (64 hex chars)
+        /// Admin Ed25519 private key (64 hex chars; deprecated, prefer --key-file)
         #[arg(short, long)]
-        key: String,
+        key: Option<String>,
+        /// Path to file containing admin Ed25519 private key (or `-` for stdin)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
         /// Existing signed blocklist path
         #[arg(short, long = "in")]
         input: PathBuf,

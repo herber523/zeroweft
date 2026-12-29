@@ -74,6 +74,9 @@ enum Commands {
         name: Option<String>,
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Allow overwriting an existing config's network_secret or admin_pubkey
+        #[arg(short, long)]
+        force: bool,
     },
     /// Generate Ed25519 + X25519 identity keys and print a starter zeroweft.toml snippet
     Keygen,
@@ -165,7 +168,12 @@ async fn main() {
             config,
         } => commands::node::cmd_add(peer_node_id, name, endpoint, config),
         Commands::Invite { config, enroll } => commands::node::cmd_invite(config, enroll),
-        Commands::Join { uri, name, config } => commands::node::cmd_join(uri, name, config),
+        Commands::Join {
+            uri,
+            name,
+            config,
+            force,
+        } => commands::node::cmd_join(uri, name, config, force),
         Commands::Keygen => {
             commands::node::cmd_keygen();
             Ok(())

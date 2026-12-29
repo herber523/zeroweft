@@ -418,6 +418,7 @@ impl DataFrameHeader {
         }
         if packet[0] != PacketType::DataFrame as u8
             && packet[0] != PacketType::BlocklistGossip as u8
+            && packet[0] != PacketType::Keepalive as u8
         {
             return Err(CoreError::InvalidWire(
                 "unexpected packet type for data frame",

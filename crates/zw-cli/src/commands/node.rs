@@ -250,7 +250,7 @@ pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>) -> Result<(),
     Ok(())
 }
 
-fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>) -> Result<(), String> {
+fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Result<(), String> {
     let DecodedEnroll {
         admin_id,
         secret,
@@ -264,10 +264,31 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>) -> Result<(), String>
     let enroll_identity = Identity::from_ed25519_bytes(enroll_key);
 
     let path = resolve_config_path(config)?;
-    if !path.exists() {
+    let existed = path.exists();
+    if !existed {
         cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
     }
     let cfg = load_config(&path)?;
+    if existed && !force {
+        let admin_hex = hex::encode(admin_id);
+        let secret_hex = hex::encode(secret);
+        if cfg
+            .discovery
+            .network_secret
+            .as_deref()
+            .is_some_and(|s| s != secret_hex)
+            || cfg
+                .discovery
+                .admin_pubkey
+                .as_deref()
+                .is_some_and(|a| a != admin_hex)
+        {
+            return Err(format!(
+                "config {} already belongs to a different network/admin (pass --force to overwrite)",
+                path.display()
+            ));
+        }
+    }
     let identity = parse_identity(&cfg.interface)?;
     let now = unix_now();
     let issued_at = now.max(delegation.issued_at);
@@ -323,7 +344,12 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>) -> Result<(), String>
     }
 }
 
-pub fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> Result<(), String> {
+pub fn cmd_join(
+    uri: String,
+    name: Option<String>,
+    config: Option<PathBuf>,
+    force: bool,
+) -> Result<(), String> {
     let raw_uri = if uri == "-" {
         let mut buf = String::new();
         std::io::stdin()
@@ -334,7 +360,7 @@ pub fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> R
         uri
     };
     if let Some(encoded) = raw_uri.trim().strip_prefix(ENROLL_URI_PREFIX) {
-        return cmd_join_enroll(encoded, config);
+        return cmd_join_enroll(encoded, config, force);
     }
     let rest = raw_uri.trim().strip_prefix("zw://v1/").ok_or_else(|| {
         "invalid invite URI: expected zw://v1/<node_id>/<secret>/<epoch>".to_string()
@@ -357,8 +383,23 @@ pub fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> R
         .map_err(|_| format!("invalid epoch '{epoch_str}' in invite URI"))?;
 
     let path = resolve_config_path(config)?;
-    if !path.exists() {
+    let existed = path.exists();
+    if !existed {
         cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+    } else if !force {
+        let cfg = load_config(&path)?;
+        let new_secret_hex = hex::encode(secret);
+        if cfg
+            .discovery
+            .network_secret
+            .as_deref()
+            .is_some_and(|s| s != new_secret_hex)
+        {
+            return Err(format!(
+                "config {} already belongs to a different network (pass --force to overwrite)",
+                path.display()
+            ));
+        }
     }
 
     let raw =
