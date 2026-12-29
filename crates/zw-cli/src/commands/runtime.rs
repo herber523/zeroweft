@@ -516,6 +516,35 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
         }
     }
 
+    // 4b. Clock skew: certs and handshake replay guards assume roughly
+    // synced clocks. Report local time and the largest peer offset seen
+    // in events.jsonl (recorded by the tunnel as `clock_skew` events).
+    {
+        let now = unix_now();
+        let events_path = config_path
+            .parent()
+            .map(|d| d.join("events.jsonl"))
+            .unwrap_or_else(|| PathBuf::from("events.jsonl"));
+        match zeroweft_net::summarize_event_log(&events_path)
+            .ok()
+            .and_then(|st| st.max_clock_skew_secs)
+        {
+            Some(skew) if skew.abs() > 120 => {
+                println!(
+                    "[warn] clock: local unix time {now}; a peer's clock differs by {skew}s (certs tolerate ±300s; sync NTP on both machines)"
+                );
+            }
+            Some(skew) => {
+                println!("[ok] clock: local unix time {now}; largest peer offset {skew}s");
+            }
+            None => {
+                println!(
+                    "[info] clock: local unix time {now}; no peer offset recorded yet (certs tolerate ±300s)"
+                );
+            }
+        }
+    }
+
     // 5. Live IPC socket reachability and connected peer summary.
     let sock = ipc_socket_path(&config_path);
     match query_ipc_snapshot(&sock).await {

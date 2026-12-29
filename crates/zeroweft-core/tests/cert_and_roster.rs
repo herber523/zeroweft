@@ -1,8 +1,8 @@
 use rand_core::OsRng;
 use zeroweft_core::{
     DelegationCert, Identity, NodeCert, RosterBuilder, RosterEntry, RosterError, RosterMeta,
-    RosterPage, RosterVerifier, MAX_CERT_FUTURE_SKEW_SECS, MAX_DELEGATED_CERT_LIFETIME_SECS,
-    MAX_ROSTER_PAGE_BYTES,
+    RosterPage, RosterVerifier, CLOCK_SKEW_ALLOWANCE_SECS, MAX_CERT_FUTURE_SKEW_SECS,
+    MAX_DELEGATED_CERT_LIFETIME_SECS, MAX_ROSTER_PAGE_BYTES,
 };
 
 #[test]
@@ -14,8 +14,8 @@ fn node_cert_sign_verify_expiry_and_tamper() {
     let cert = NodeCert::sign(&admin, node, "laptop-m4".to_string(), 1_000, 2_000).unwrap();
     assert!(cert.verify(&admin.node_id(), 1_500));
     assert!(!cert.verify(&other.node_id(), 1_500));
-    // Expired.
-    assert!(!cert.verify(&admin.node_id(), 2_000));
+    // Expired beyond the clock-skew allowance.
+    assert!(!cert.verify(&admin.node_id(), 2_000 + CLOCK_SKEW_ALLOWANCE_SECS));
     // Issued too far in the future.
     assert!(!cert.verify(&admin.node_id(), 500));
 
@@ -186,7 +186,10 @@ fn delegated_cert_stays_valid_past_15m_window_and_expires_after_7_days() {
 
     // Enrollment-time check enforces the 15-minute window.
     assert!(delegation.verify(&admin.node_id(), issued_at + 60));
-    assert!(!delegation.verify(&admin.node_id(), delegation_expires));
+    assert!(!delegation.verify(
+        &admin.node_id(),
+        delegation_expires + CLOCK_SKEW_ALLOWANCE_SECS
+    ));
     assert!(delegation.verify_signature(&admin.node_id()));
 
     // NodeCert issued inside the 15-minute window with a 7-day lifetime.
@@ -206,7 +209,7 @@ fn delegated_cert_stays_valid_past_15m_window_and_expires_after_7_days() {
     assert!(!cert.verify_delegated(
         &admin.node_id(),
         &delegation,
-        issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS
+        issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS + CLOCK_SKEW_ALLOWANCE_SECS
     ));
 
     // Cert issued AFTER the 15-minute delegation window (+ clock skew) is rejected.
@@ -268,7 +271,7 @@ fn delegated_cert_issued_30s_after_delegation_verifies_3_days_later() {
     assert!(!cert.verify_delegated(
         &admin.node_id(),
         &delegation,
-        delegation.issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS
+        delegation.issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS + CLOCK_SKEW_ALLOWANCE_SECS
     ));
 
     // Also allow small clock skew where joining node clock is slightly behind admin.
@@ -283,4 +286,24 @@ fn delegated_cert_issued_30s_after_delegation_verifies_3_days_later() {
     )
     .unwrap();
     assert!(skewed_cert.verify_delegated(&admin.node_id(), &delegation, delegation_issued));
+}
+
+#[test]
+fn clock_skew_allowance_window() {
+    let admin = Identity::generate(&mut OsRng);
+    let node = Identity::generate(&mut OsRng).node_id();
+    let cert = NodeCert::sign(&admin, node, "skew".to_string(), 10_000, 20_000).unwrap();
+    // Local clock behind issuer: issued_at in the future, within allowance.
+    assert!(cert.verify(&admin.node_id(), 10_000 - CLOCK_SKEW_ALLOWANCE_SECS));
+    assert!(!cert.verify(&admin.node_id(), 10_000 - CLOCK_SKEW_ALLOWANCE_SECS - 1));
+    // Local clock ahead: past expiry, within allowance.
+    assert!(cert.verify(&admin.node_id(), 20_000 + CLOCK_SKEW_ALLOWANCE_SECS - 1));
+    assert!(!cert.verify(&admin.node_id(), 20_000 + CLOCK_SKEW_ALLOWANCE_SECS));
+
+    let delegation =
+        DelegationCert::sign(&admin, [7u8; 16], node, "skew".to_string(), 10_000, 10_900).unwrap();
+    assert!(delegation.verify(&admin.node_id(), 10_900 + CLOCK_SKEW_ALLOWANCE_SECS - 1));
+    assert!(!delegation.verify(&admin.node_id(), 10_900 + CLOCK_SKEW_ALLOWANCE_SECS));
+    assert!(delegation.verify(&admin.node_id(), 10_000 - CLOCK_SKEW_ALLOWANCE_SECS));
+    assert!(!delegation.verify(&admin.node_id(), 10_000 - CLOCK_SKEW_ALLOWANCE_SECS - 1));
 }

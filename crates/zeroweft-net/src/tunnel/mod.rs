@@ -901,6 +901,18 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     "handshake_ok",
                     serde_json::json!({"peer": hex::encode(&node_id[..4]), "rtt_ms": rtt_ms}),
                 );
+                if let Some(skew) = self
+                    .peers
+                    .get(&node_id)
+                    .and_then(|p| p.engine.last_peer_clock_skew_secs())
+                {
+                    if skew.abs() > 120 {
+                        log.log(
+                            "clock_skew",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4]), "skew_secs": skew}),
+                        );
+                    }
+                }
             }
             self.gossip_blocklist().await;
             self.gossip_roster().await;

@@ -9,8 +9,16 @@ pub const NODE_CERT_VERSION: u8 = 1;
 /// Maximum UTF-8 byte length of a node certificate display name.
 pub const MAX_CERT_NAME_LEN: usize = 32;
 
-/// Maximum allowed future clock skew on `issued_at` during verification.
-pub const MAX_CERT_FUTURE_SKEW_SECS: u64 = 120;
+/// Clock-skew allowance applied symmetrically during cert verification:
+/// `issued_at` may be up to this far in the future and `expires_at` may be
+/// up to this far in the past. Without a trusted time source every check is
+/// relative; 300s matches common practice (Kerberos/JWT leeway) and covers
+/// unsynced home machines without materially extending credential lifetime.
+/// Note this also extends the 15-minute delegation claim window by 300s.
+pub const CLOCK_SKEW_ALLOWANCE_SECS: u64 = 300;
+
+/// Back-compat alias: future-`issued_at` bound, now the symmetric allowance.
+pub const MAX_CERT_FUTURE_SKEW_SECS: u64 = CLOCK_SKEW_ALLOWANCE_SECS;
 
 const CERT_DOMAIN: &[u8] = b"zeroweft-v1-node-cert";
 
@@ -66,7 +74,7 @@ impl NodeCert {
         if self.issued_at > now_secs.saturating_add(MAX_CERT_FUTURE_SKEW_SECS) {
             return false;
         }
-        if now_secs >= self.expires_at {
+        if now_secs >= self.expires_at.saturating_add(CLOCK_SKEW_ALLOWANCE_SECS) {
             return false;
         }
         let unsigned = encode_unsigned(
@@ -215,7 +223,7 @@ impl DelegationCert {
 
     pub fn verify(&self, admin_pubkey: &NodeId, now_secs: u64) -> bool {
         if self.issued_at > now_secs.saturating_add(MAX_CERT_FUTURE_SKEW_SECS)
-            || now_secs >= self.expires_at
+            || now_secs >= self.expires_at.saturating_add(CLOCK_SKEW_ALLOWANCE_SECS)
         {
             return false;
         }
