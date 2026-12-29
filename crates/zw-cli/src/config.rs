@@ -1,10 +1,13 @@
+use std::env;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
-use zeroweft_core::{Identity, NodeId, SignedBlocklist};
+use zeroweft_core::{
+    derive_node_ipv4, derive_x25519_public_from_ed25519, Identity, NodeId, SignedBlocklist,
+};
 use zeroweft_net::PeerSpec;
 use zeroweft_tun::DEFAULT_MTU;
 
@@ -32,11 +35,10 @@ pub struct DiscoveryConfig {
 pub struct InterfaceConfig {
     pub name: Option<String>,
     pub private_key: String,
-    pub x25519_private_key: String,
-    #[serde(deserialize_with = "deserialize_addresses")]
-    pub address: Vec<IpNet>,
-    #[serde(default = "default_listen_port")]
-    pub listen_port: u16,
+    pub x25519_private_key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_addresses")]
+    pub address: Option<Vec<IpNet>>,
+    pub listen_port: Option<u16>,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
 }
@@ -44,13 +46,10 @@ pub struct InterfaceConfig {
 #[derive(Debug, Deserialize)]
 pub struct PeerFileConfig {
     pub public_key: String,
-    pub x25519_public_key: String,
-    pub allowed_ips: Vec<IpNet>,
+    pub name: Option<String>,
+    pub x25519_public_key: Option<String>,
+    pub allowed_ips: Option<Vec<IpNet>>,
     pub endpoint: Option<SocketAddr>,
-}
-
-fn default_listen_port() -> u16 {
-    51877
 }
 
 fn default_mtu() -> u16 {
@@ -64,14 +63,33 @@ enum OneOrMany {
     Many(Vec<IpNet>),
 }
 
-fn deserialize_addresses<'de, D>(deserializer: D) -> Result<Vec<IpNet>, D::Error>
+fn deserialize_optional_addresses<'de, D>(deserializer: D) -> Result<Option<Vec<IpNet>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(a) => Ok(vec![a]),
-        OneOrMany::Many(v) => Ok(v),
+    let opt = Option::<OneOrMany>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        OneOrMany::One(a) => vec![a],
+        OneOrMany::Many(v) => v,
+    }))
+}
+
+/// Resolves config path: explicit `--config` > `ZW_CONFIG` env var > `$HOME/.config/zeroweft/node.toml`.
+pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p);
     }
+    if let Ok(env_path) = env::var("ZW_CONFIG") {
+        if !env_path.trim().is_empty() {
+            return Ok(PathBuf::from(env_path));
+        }
+    }
+    let home = env::var_os("HOME")
+        .ok_or_else(|| "cannot determine default config path: $HOME is not set".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("zeroweft")
+        .join("node.toml"))
 }
 
 pub fn load_config(path: &Path) -> Result<FileConfig, String> {
@@ -83,8 +101,25 @@ pub fn load_config(path: &Path) -> Result<FileConfig, String> {
 
 pub fn parse_identity(iface: &InterfaceConfig) -> Result<Identity, String> {
     let ed = decode_key32(&iface.private_key, "interface.private_key")?;
-    let x = decode_key32(&iface.x25519_private_key, "interface.x25519_private_key")?;
-    Ok(Identity::from_bytes(ed, x))
+    match iface.x25519_private_key {
+        Some(ref x_hex) => {
+            let x = decode_key32(x_hex, "interface.x25519_private_key")?;
+            Ok(Identity::from_bytes(ed, x))
+        }
+        None => Ok(Identity::from_ed25519_bytes(ed)),
+    }
+}
+
+pub fn resolve_addresses(iface: &InterfaceConfig, identity: &Identity) -> Vec<IpNet> {
+    if let Some(ref addrs) = iface.address {
+        return addrs.clone();
+    }
+    let ipv4 = derive_node_ipv4(&identity.node_id());
+    vec![IpNet::V4(Ipv4Net::new(ipv4, 10).expect("valid /10"))]
+}
+
+pub fn resolve_listen_port(iface: &InterfaceConfig) -> u16 {
+    iface.listen_port.unwrap_or(0)
 }
 
 pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
@@ -93,12 +128,22 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
         .enumerate()
         .map(|(i, p)| {
             let node_id = decode_key32(&p.public_key, &format!("peer[{i}].public_key"))?;
-            let x25519_public =
-                decode_key32(&p.x25519_public_key, &format!("peer[{i}].x25519_public_key"))?;
+            let x25519_public = match p.x25519_public_key {
+                Some(ref x_hex) => {
+                    decode_key32(x_hex, &format!("peer[{i}].x25519_public_key"))?
+                }
+                None => derive_x25519_public_from_ed25519(&node_id).ok_or_else(|| {
+                    format!("peer[{i}].public_key is not a valid Ed25519 public key")
+                })?,
+            };
+            let allowed_ips = p.allowed_ips.clone().unwrap_or_else(|| {
+                let ipv4 = derive_node_ipv4(&node_id);
+                vec![IpNet::from(IpAddr::V4(ipv4))]
+            });
             Ok(PeerSpec {
                 node_id,
                 x25519_public,
-                allowed_ips: p.allowed_ips.clone(),
+                allowed_ips,
                 endpoint: p.endpoint,
             })
         })
@@ -135,7 +180,7 @@ pub fn endpoint_cache_path(config_path: &Path) -> PathBuf {
     config_path.with_extension("endpoints")
 }
 
-fn decode_key32(value: &str, field: &str) -> Result<[u8; 32], String> {
+pub fn decode_key32(value: &str, field: &str) -> Result<[u8; 32], String> {
     let bytes = hex::decode(value.trim()).map_err(|e| format!("invalid hex in {field}: {e}"))?;
     bytes
         .try_into()

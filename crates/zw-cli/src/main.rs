@@ -1,13 +1,18 @@
 mod config;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use rand_core::OsRng;
-use zeroweft_core::{Identity, NodeId, SignedBlocklist};
+use zeroweft_core::{
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeId,
+    SignedBlocklist,
+};
 use zeroweft_net::{
     bind_dual_stack, DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, RelayServer,
     Tunnel, TunnelConfig,
@@ -15,8 +20,8 @@ use zeroweft_net::{
 use zeroweft_tun::{RealTun, TunConfig};
 
 use crate::config::{
-    endpoint_cache_path, load_blocklist, load_config, parse_admin_pubkey, parse_identity,
-    parse_peers,
+    decode_key32, endpoint_cache_path, load_blocklist, load_config, parse_admin_pubkey,
+    parse_identity, parse_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
 };
 
 #[derive(Parser)]
@@ -28,17 +33,43 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Initialize a minimal zero-config node.toml with a single Ed25519 identity
+    Init {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Overwrite an existing configuration file
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Print local NodeID and derived virtual IPv4/IPv6 addresses
+    Id {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Add a peer by NodeID (derives X25519 pubkey and virtual IP automatically)
+    Add {
+        /// Peer Ed25519 NodeID (64 hex chars)
+        peer_node_id: String,
+        /// Optional friendly peer alias
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Optional static UDP endpoint (ip:port)
+        #[arg(short, long)]
+        endpoint: Option<SocketAddr>,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Generate Ed25519 + X25519 identity keys and print a starter zeroweft.toml snippet
     Keygen,
-    /// Start the tunnel using the given zeroweft.toml configuration
+    /// Start the tunnel (uses default ~/.config/zeroweft/node.toml or ZW_CONFIG)
     Up {
         #[arg(short, long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
     },
     /// Display interface identity, configured peers, and cached endpoints
     Status {
         #[arg(short, long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
     },
     /// Run a zero-knowledge WebSocket blind relay server keyed by 32-byte NodeID
     Relay {
@@ -93,6 +124,14 @@ enum BlocklistAction {
 async fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
+        Commands::Init { config, force } => cmd_init(config, force),
+        Commands::Id { config } => cmd_id(config),
+        Commands::Add {
+            peer_node_id,
+            name,
+            endpoint,
+            config,
+        } => cmd_add(peer_node_id, name, endpoint, config),
         Commands::Keygen => {
             cmd_keygen();
             Ok(())
@@ -109,60 +148,145 @@ async fn main() {
     }
 }
 
+fn cmd_init(config: Option<PathBuf>, force: bool) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    if path.exists() && !force {
+        return Err(format!(
+            "config {} already exists (use --force to overwrite)",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+    }
+
+    let generated = Identity::generate(&mut OsRng);
+    let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    let node_id = identity.node_id();
+    let ipv4 = derive_node_ipv4(&node_id);
+    let ipv6 = derive_node_ipv6(&node_id);
+
+    let content = format!(
+        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\n",
+        hex::encode(identity.ed25519_secret_bytes())
+    );
+    fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+
+    println!("initialized {}", path.display());
+    println!("node_id: {}", hex::encode(node_id));
+    println!("ipv4:    {ipv4}/10");
+    println!("ipv6:    {ipv6}/16");
+    Ok(())
+}
+
+fn cmd_id(config: Option<PathBuf>) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    let node_id = identity.node_id();
+    let ipv4 = derive_node_ipv4(&node_id);
+    let ipv6 = derive_node_ipv6(&node_id);
+
+    println!("node_id: {}", hex::encode(node_id));
+    println!("ipv4:    {ipv4}");
+    println!("ipv6:    {ipv6}");
+    Ok(())
+}
+
+fn cmd_add(
+    peer_node_id: String,
+    name: Option<String>,
+    endpoint: Option<SocketAddr>,
+    config: Option<PathBuf>,
+) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    let node_id = decode_key32(&peer_node_id, "peer_node_id")?;
+    if derive_x25519_public_from_ed25519(&node_id).is_none() {
+        return Err("peer_node_id is not a valid Ed25519 public key".to_string());
+    }
+    let normalized = hex::encode(node_id);
+
+    let cfg = load_config(&path)?;
+    for existing in &cfg.peer {
+        if let Ok(existing_id) = decode_key32(&existing.public_key, "peer.public_key") {
+            if existing_id == node_id {
+                return Err(format!("peer {normalized} already exists in {}", path.display()));
+            }
+        }
+    }
+
+    let mut block = format!("\n[[peer]]\npublic_key = \"{normalized}\"\n");
+    if let Some(ref alias) = name {
+        block.push_str(&format!("name = \"{}\"\n", alias.replace('"', "\\\"")));
+    }
+    if let Some(ep) = endpoint {
+        block.push_str(&format!("endpoint = \"{ep}\"\n"));
+    }
+
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.write_all(block.as_bytes())
+        .map_err(|e| format!("failed to update {}: {e}", path.display()))?;
+
+    let ipv4 = derive_node_ipv4(&node_id);
+    let ipv6 = derive_node_ipv6(&node_id);
+    match name {
+        Some(alias) => println!("added peer {alias} ({normalized})"),
+        None => println!("added peer {normalized}"),
+    }
+    println!("peer_ipv4: {ipv4}/32");
+    println!("peer_ipv6: {ipv6}/128");
+    Ok(())
+}
+
 fn cmd_keygen() {
-    let identity = Identity::generate(&mut OsRng);
-    println!("# zeroweft configuration (keep private keys secret!)");
+    let generated = Identity::generate(&mut OsRng);
+    let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    let node_id = identity.node_id();
+    let ipv4 = derive_node_ipv4(&node_id);
+
+    println!("# zeroweft minimal config (keep private_key secret!)");
     println!("[interface]");
     println!(
         "private_key = \"{}\"",
         hex::encode(identity.ed25519_secret_bytes())
     );
-    println!(
-        "x25519_private_key = \"{}\"",
-        hex::encode(identity.x25519_secret_bytes())
-    );
-    println!("address = [\"10.77.0.1/24\"]");
-    println!("listen_port = 51877");
-    println!("mtu = 1280");
+    println!("# Optional overrides:");
+    println!("# address = [\"{ipv4}/10\"]");
+    println!("# listen_port = 51877");
+    println!("# mtu = 1280");
     println!();
-    println!("# Share these public keys with peers:");
-    println!("# public_key = \"{}\"", hex::encode(identity.node_id()));
-    println!(
-        "# x25519_public_key = \"{}\"",
-        hex::encode(identity.x25519_public())
-    );
+    println!("# Share this NodeID with peers:");
+    println!("# public_key = \"{}\"", hex::encode(node_id));
+    println!("# derived_ipv4 = \"{ipv4}\"");
     println!();
-    println!("# Example peer entry:");
-    println!("# [[peer]]");
-    println!("# public_key = \"<peer-ed25519-pubkey-hex>\"");
-    println!("# x25519_public_key = \"<peer-x25519-pubkey-hex>\"");
-    println!("# allowed_ips = [\"10.77.0.2/32\"]");
-    println!("# endpoint = \"203.0.113.10:51877\"");
-    println!();
-    println!("# Optional discovery & fallback:");
-    println!("# [discovery]");
-    println!("# dht = true");
-    println!("# nostr_relays = [\"wss://relay.damus.io\"]");
-    println!("# relay_url = \"ws://203.0.113.20:51878\"");
-    println!("# admin_pubkey = \"<admin-ed25519-pubkey-hex>\"");
-    println!("# blocklist_path = \"blocklist.bin\"");
+    println!("[discovery]");
+    println!("dht = true");
 }
 
-async fn cmd_up(config_path: PathBuf) -> Result<(), String> {
+async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
     let cfg = load_config(&config_path)?;
     let identity = parse_identity(&cfg.interface)?;
+    let addresses = resolve_addresses(&cfg.interface, &identity);
+    let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;
     let cache_path = endpoint_cache_path(&config_path);
 
     let tun = RealTun::create(&TunConfig {
         name: cfg.interface.name.clone(),
         mtu: cfg.interface.mtu,
-        addresses: cfg.interface.address.clone(),
+        addresses,
     })
     .map_err(|e| format!("failed to create TUN device: {e}"))?;
 
-    let socket = bind_dual_stack(cfg.interface.listen_port)
-        .map_err(|e| format!("failed to bind UDP port {}: {e}", cfg.interface.listen_port))?;
+    let socket = bind_dual_stack(listen_port)
+        .map_err(|e| format!("failed to bind UDP port {listen_port}: {e}"))?;
 
     let tun_name = tun.name().unwrap_or_else(|_| "unknown".to_string());
     let local_addr = socket
@@ -246,8 +370,8 @@ async fn cmd_relay(listen: String) -> Result<(), String> {
 fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
     match action {
         BlocklistAction::Init { key, out } => {
-            let secret = decode_hex32(&key, "key")?;
-            let admin = Identity::from_bytes(secret, [0u8; 32]);
+            let secret = decode_key32(&key, "key")?;
+            let admin = Identity::from_ed25519_bytes(secret);
             let now = unix_now();
             let list = SignedBlocklist::sign(&admin, 1, now, Vec::new());
             fs::write(&out, list.encode())
@@ -265,9 +389,9 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             node,
             out,
         } => {
-            let secret = decode_hex32(&key, "key")?;
-            let admin = Identity::from_bytes(secret, [0u8; 32]);
-            let node_id: NodeId = decode_hex32(&node, "node")?;
+            let secret = decode_key32(&key, "key")?;
+            let admin = Identity::from_ed25519_bytes(secret);
+            let node_id: NodeId = decode_key32(&node, "node")?;
 
             let raw = fs::read(&input)
                 .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
@@ -295,7 +419,7 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             Ok(())
         }
         BlocklistAction::Verify { pubkey, input } => {
-            let admin_pubkey: NodeId = decode_hex32(&pubkey, "pubkey")?;
+            let admin_pubkey: NodeId = decode_key32(&pubkey, "pubkey")?;
             let raw = fs::read(&input)
                 .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
             let list = SignedBlocklist::decode(&raw)
@@ -313,46 +437,44 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
     }
 }
 
-fn cmd_status(config_path: PathBuf) -> Result<(), String> {
+fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
     let cfg = load_config(&config_path)?;
     let identity = parse_identity(&cfg.interface)?;
+    let node_id = identity.node_id();
+    let addresses = resolve_addresses(&cfg.interface, &identity);
+    let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;
     let cache_path = endpoint_cache_path(&config_path);
     let cache = EndpointCache::load(&cache_path).unwrap_or_default();
 
     println!("interface:");
-    println!("  node_id:           {}", hex::encode(identity.node_id()));
-    println!(
-        "  x25519_public_key: {}",
-        hex::encode(identity.x25519_public())
-    );
-    let addrs: Vec<String> = cfg.interface.address.iter().map(ToString::to_string).collect();
+    println!("  config:            {}", config_path.display());
+    println!("  node_id:           {}", hex::encode(node_id));
+    println!("  derived_ipv6:      {}", derive_node_ipv6(&node_id));
+    let addrs: Vec<String> = addresses.iter().map(ToString::to_string).collect();
     println!("  address:           {}", addrs.join(", "));
-    println!("  listen_port:       {}", cfg.interface.listen_port);
+    println!("  listen_port:       {listen_port}");
     println!("  mtu:               {}", cfg.interface.mtu);
     println!("  endpoint_cache:    {}", cache_path.display());
 
     println!("peers ({}):", peers.len());
-    for peer in peers {
+    for (file_peer, peer) in cfg.peer.iter().zip(peers.iter()) {
         let allowed: Vec<String> = peer.allowed_ips.iter().map(ToString::to_string).collect();
         let cached = cache.get(&peer.node_id);
         let configured = peer
             .endpoint
             .map_or_else(|| "none".to_string(), |a| a.to_string());
         let cached_str = cached.map_or_else(|| "none".to_string(), |a| a.to_string());
-        println!("  - {}", hex::encode(peer.node_id));
+        match file_peer.name {
+            Some(ref alias) => println!("  - {alias} ({})", hex::encode(peer.node_id)),
+            None => println!("  - {}", hex::encode(peer.node_id)),
+        }
         println!("      allowed_ips:   {}", allowed.join(", "));
         println!("      endpoint:      {configured}");
         println!("      cached_ep:     {cached_str}");
     }
     Ok(())
-}
-
-fn decode_hex32(value: &str, field: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(value.trim()).map_err(|e| format!("invalid hex in {field}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{field} must be exactly 32 bytes (64 hex chars)"))
 }
 
 fn unix_now() -> u64 {

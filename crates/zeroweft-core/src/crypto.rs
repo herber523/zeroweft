@@ -1,5 +1,7 @@
 //! Pure-Rust cryptographic primitives and BLAKE3 key schedule.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -19,6 +21,50 @@ const MAC1_LABEL: &[u8] = b"zeroweft-v1-mac1";
 const TRANSCRIPT_INIT_LABEL: &[u8] = b"zeroweft-v1-hs-init-sig";
 const TRANSCRIPT_RESP_LABEL: &[u8] = b"zeroweft-v1-hs-resp-sig";
 const KDF_CONTEXT: &str = "zeroweft-v1-session-keys";
+const NODE_IPV4_LABEL: &[u8] = b"zeroweft-v1-ipv4";
+const NODE_IPV6_LABEL: &[u8] = b"zeroweft-v1-ipv6";
+
+/// Derives a static X25519 secret key from an Ed25519 private key seed.
+pub fn derive_x25519_secret_from_ed25519(ed25519_secret: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(ed25519_secret).to_scalar_bytes()
+}
+
+/// Derives the corresponding static X25519 public key from a NodeID (Ed25519 public key).
+pub fn derive_x25519_public_from_ed25519(node_id: &NodeId) -> Option<[u8; 32]> {
+    VerifyingKey::from_bytes(node_id)
+        .ok()
+        .map(|vk| vk.to_montgomery().to_bytes())
+}
+
+/// Deterministically maps a `NodeId` into `100.64.0.0/10`, avoiding `.0` and `.255` host edges.
+pub fn derive_node_ipv4(node_id: &NodeId) -> Ipv4Addr {
+    let mut h = blake3::Hasher::new();
+    h.update(NODE_IPV4_LABEL);
+    h.update(node_id);
+    let digest = h.finalize();
+    let b = digest.as_bytes();
+    let second = 64 + (b[0] & 0x3f);
+    let third = b[1];
+    let fourth = match b[2] {
+        0 => 1,
+        255 => 254,
+        v => v,
+    };
+    Ipv4Addr::new(100, second, third, fourth)
+}
+
+/// Deterministically maps a `NodeId` into `fd7a::/16`.
+pub fn derive_node_ipv6(node_id: &NodeId) -> Ipv6Addr {
+    let mut h = blake3::Hasher::new();
+    h.update(NODE_IPV6_LABEL);
+    h.update(node_id);
+    let digest = h.finalize();
+    let mut octets = [0u8; 16];
+    octets[0] = 0xfd;
+    octets[1] = 0x7a;
+    octets[2..16].copy_from_slice(&digest.as_bytes()[..14]);
+    Ipv6Addr::from(octets)
+}
 
 /// Local node static identity: Ed25519 signing key + X25519 static secret.
 #[derive(Clone, ZeroizeOnDrop)]
@@ -43,6 +89,17 @@ impl Identity {
         Self {
             signing_key: SigningKey::from_bytes(&ed25519_secret),
             x25519_secret: X25519StaticSecret::from(x25519_secret),
+        }
+    }
+
+    /// Reconstructs an identity from a single Ed25519 secret key, deriving its
+    /// static X25519 key via `signing_key.to_scalar_bytes()`.
+    pub fn from_ed25519_bytes(ed25519_secret: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&ed25519_secret);
+        let x25519_secret = X25519StaticSecret::from(signing_key.to_scalar_bytes());
+        Self {
+            signing_key,
+            x25519_secret,
         }
     }
 

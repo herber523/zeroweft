@@ -8,7 +8,10 @@ pub mod session;
 pub mod wire;
 
 pub use blocklist::{BlocklistError, BlocklistState, SignedBlocklist, MAX_REVOKED_NODES};
-pub use crypto::{verify_bytes, Identity, NodeId, PeerConfig, SessionKeys};
+pub use crypto::{
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
+    derive_x25519_secret_from_ed25519, verify_bytes, Identity, NodeId, PeerConfig, SessionKeys,
+};
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use session::{ReceiveEvent, ReceiveOutcome, SessionEngine};

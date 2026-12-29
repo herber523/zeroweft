@@ -7,8 +7,8 @@ Post-quantum, zero-server L3 VPN written in pure Rust (`zw` CLI).
 ```text
 crates/
 ├── zeroweft-core/   # Pure zero-I/O cryptographic state machine
+│                    # - Single Ed25519 identity -> derived X25519 + deterministic v4/v6 IPs
 │                    # - Hybrid KEM: X25519 + ML-KEM-768 (FIPS 203)
-│                    # - Auth/NodeID: Ed25519 (32-byte public key)
 │                    # - Data plane AEAD: ChaCha20Poly1305
 │                    # - KDF/MAC1: BLAKE3 + zeroize secret wiping
 │                    # - Chunked handshake (<= 1000 B/chunk, zero IP frag)
@@ -22,7 +22,7 @@ crates/
 │                    # - Discovery: DhtDiscovery (BEP 44), NostrDiscovery (kind 30078), MultiDiscovery
 │                    # - Multi-candidate simultaneous UDP hole punching + roaming
 │                    # - Blind WebSocket RelayServer / RelayClient fallback
-└── zw-cli/          # `zw` binary (keygen, up, status, relay, blocklist)
+└── zw-cli/          # `zw` binary (init, id, add, up, status, keygen, relay, blocklist)
 ```
 
 ## Build & Test
@@ -33,15 +33,35 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p zw-cli
 ```
 
-## Quickstart
+## Quickstart (Zero-Config)
 
-### 1. Generate node identity
+Default config path is `~/.config/zeroweft/node.toml` (override with `ZW_CONFIG` or `--config <path>`).
+
+### 1. Initialize identity
 
 ```sh
-zw keygen > zeroweft.toml
+zw init
+zw id
 ```
 
-Share the printed `public_key` (`NodeID`) and `x25519_public_key` with peers, and add each peer's `[[peer]]` block. Optionally enable decentralized discovery or relay fallback under `[discovery]`:
+`zw init` generates a single Ed25519 keypair and writes a minimal `node.toml` with `dht = true`. X25519 static keys and deterministic virtual IPs (`100.64.0.0/10` IPv4 and `fd7a::/16` IPv6) are derived automatically from the NodeID.
+
+### 2. Add a peer
+
+```sh
+zw add <peer-node-id> --name laptop
+```
+
+### 3. Bring up the tunnel
+
+```sh
+sudo zw up
+zw status
+```
+
+## Optional Explicit Overrides & Tools
+
+Every field (`x25519_private_key`, `x25519_public_key`, `address`, `allowed_ips`, `listen_port`, `mtu`, `endpoint`) can still be overridden explicitly in `node.toml`, along with optional `[discovery]` options:
 
 ```toml
 [discovery]
@@ -52,28 +72,16 @@ admin_pubkey = "<admin-ed25519-pubkey-hex>"
 blocklist_path = "blocklist.bin"
 ```
 
-### 2. Start the tunnel
-
-```sh
-sudo zw up --config zeroweft.toml
-zw status --config zeroweft.toml
-```
-
-### 3. Run an optional blind relay (zero-knowledge WebSocket forwarder)
+### Blind relay (zero-knowledge WebSocket forwarder)
 
 ```sh
 zw relay --listen 0.0.0.0:51878
 ```
 
-### 4. Manage signed revocation blocklists
+### Signed revocation blocklists
 
 ```sh
-# Initialize signed v1 empty blocklist
 zw blocklist init --key <admin-ed25519-private-hex> --out blocklist.bin
-
-# Revoke a peer (bumps version monotonically and re-signs)
 zw blocklist revoke --key <admin-ed25519-private-hex> --in blocklist.bin --node <peer-node-id-hex>
-
-# Verify signature and list revoked NodeIDs
 zw blocklist verify --pubkey <admin-ed25519-pubkey-hex> --in blocklist.bin
 ```
