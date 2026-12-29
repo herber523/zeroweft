@@ -4,19 +4,20 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use zeroweft_core::NodeId;
 use zeroweft_tun::AsyncTun;
 
 use crate::candidates::{collect_host_candidates, merge_candidates, MAX_HOST_CANDIDATES};
 use crate::discovery::{Discovery, PeerAnnouncement};
 use crate::relay::RelayClient;
-use crate::stun::{discover_reflexive_addr, stun_servers_from_env, DEFAULT_STUN_TIMEOUT};
+use crate::stun::{build_binding_request, stun_servers_from_env};
 use crate::upnp::{try_upnp_port_mapping, DEFAULT_UPNP_TIMEOUT};
 
 use super::{
     is_announcement_fresh, lookup_backoff_for_failures, probe_targets, send_udp, unix_now_ns,
-    Tunnel, COOKIE_TTL, DEFAULT_UPNP_RENEWAL_INTERVAL,
+    MaintEvent, Tunnel, COOKIE_TTL, DEFAULT_UPNP_RENEWAL_INTERVAL, MAX_PENDING_STUN,
+    STUN_PROBE_TTL,
 };
 
 const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -57,7 +58,195 @@ pub(super) fn is_allowed_candidate(addr: SocketAddr, allow_loopback: bool) -> bo
     }
 }
 
-impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
+impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
+    pub(super) async fn send_stun_probe(&mut self) {
+        let now = Instant::now();
+        self.pending_stun
+            .retain(|_, sent_at| now.duration_since(*sent_at) < STUN_PROBE_TTL);
+        if self.pending_stun.len() >= MAX_PENDING_STUN {
+            return;
+        }
+        let mut tx_id = [0u8; 12];
+        OsRng.fill_bytes(&mut tx_id);
+        let req = build_binding_request(tx_id);
+
+        let mut sent_any = false;
+        for server in stun_servers_from_env() {
+            if let Ok(addrs) = tokio::net::lookup_host(&server).await {
+                for addr in addrs.take(2) {
+                    if send_udp(&self.socket, &req, addr).await.is_ok() {
+                        sent_any = true;
+                    }
+                }
+            }
+        }
+        if sent_any {
+            self.pending_stun.insert(tx_id, now);
+        }
+    }
+
+    pub(super) fn spawn_upnp(&mut self, port: u16, now: Instant) {
+        if self.upnp_in_flight {
+            return;
+        }
+        self.upnp_in_flight = true;
+        self.last_upnp_renewal = Some(now);
+        let tx = self.maint_tx.clone();
+        tokio::spawn(async move {
+            let lease = try_upnp_port_mapping(port, DEFAULT_UPNP_TIMEOUT).await;
+            let _ = tx.send(MaintEvent::UpnpMapped { lease }).await;
+        });
+    }
+
+    pub(super) fn spawn_publish(&mut self, now: Instant) {
+        if self.publish_in_flight {
+            self.publish_dirty = true;
+            return;
+        }
+        let host_candidates = if self.announce_addrs.is_empty() {
+            self.socket
+                .local_addr()
+                .map(|l| collect_host_candidates(l.port(), MAX_HOST_CANDIDATES))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let addrs = merge_candidates(
+            self.reflexive_addr,
+            self.upnp_addr,
+            &self.announce_addrs,
+            &host_candidates,
+        );
+        self.last_publish = Some(now);
+        if addrs.is_empty() {
+            return;
+        }
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ts = now_ts.max(self.last_published_ts.saturating_add(1));
+        self.last_published_ts = ts;
+        let ann = PeerAnnouncement::sign(&self.identity, ts, addrs.clone());
+        let discovery = self.discovery.clone();
+        let identity = self.identity.clone();
+        let tx = self.maint_tx.clone();
+        self.publish_in_flight = true;
+        tokio::spawn(async move {
+            let ok = discovery.publish(&identity, &ann).await.is_ok();
+            let _ = tx
+                .send(MaintEvent::Published {
+                    ok,
+                    count: addrs.len(),
+                    addrs,
+                })
+                .await;
+        });
+    }
+
+    pub(super) fn spawn_lookup(&mut self, node_id: NodeId, now: Instant) {
+        if !self.lookup_in_flight.insert(node_id) {
+            return;
+        }
+        if let Some(peer) = self.peers.get_mut(&node_id) {
+            peer.last_discovery_lookup = Some(now);
+        }
+        let discovery = self.discovery.clone();
+        let tx = self.maint_tx.clone();
+        tokio::spawn(async move {
+            let result = discovery.lookup(&node_id).await;
+            let _ = tx.send(MaintEvent::LookupResult { node_id, result }).await;
+        });
+    }
+
+    pub(super) async fn handle_maint_event(&mut self, event: MaintEvent) {
+        match event {
+            MaintEvent::Published { ok, count, addrs } => {
+                self.publish_in_flight = false;
+                if ok {
+                    println!("discovery: published {count} candidate(s): {addrs:?}");
+                }
+                if self.publish_dirty {
+                    self.publish_dirty = false;
+                    self.spawn_publish(Instant::now());
+                }
+            }
+            MaintEvent::UpnpMapped { lease } => {
+                self.upnp_in_flight = false;
+                if let Some(lease) = lease {
+                    println!("upnp: mapped external endpoint {}", lease.external_addr);
+                    let changed = self.upnp_addr != Some(lease.external_addr);
+                    self.upnp_addr = Some(lease.external_addr);
+                    self.upnp_lease = Some(lease);
+                    if changed {
+                        self.spawn_publish(Instant::now());
+                    }
+                }
+            }
+            MaintEvent::LookupResult { node_id, result } => {
+                self.lookup_in_flight.remove(&node_id);
+                if self.is_revoked(&node_id) {
+                    return;
+                }
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut accepted = false;
+                if let Ok(Some(ann)) = result {
+                    let fresh = is_announcement_fresh(
+                        ann.timestamp,
+                        now_secs,
+                        self.max_announcement_age.as_secs(),
+                    );
+                    let newer = self
+                        .peers
+                        .get(&node_id)
+                        .is_some_and(|p| p.last_announcement_ts.is_none_or(|t| ann.timestamp > t));
+                    if ann.verify(&node_id) && fresh && newer {
+                        let filtered_addrs: Vec<SocketAddr> = ann
+                            .addrs
+                            .into_iter()
+                            .filter(|&a| is_allowed_candidate(a, self.allow_loopback_candidates))
+                            .collect();
+                        if !filtered_addrs.is_empty() {
+                            println!(
+                                "discovery: lookup {} found {} candidate(s): {:?}",
+                                hex::encode(&node_id[..4]),
+                                filtered_addrs.len(),
+                                filtered_addrs
+                            );
+                            let count = filtered_addrs.len();
+                            if let Some(peer) = self.peers.get_mut(&node_id) {
+                                peer.candidate_endpoints = filtered_addrs;
+                                peer.last_announcement_ts = Some(ann.timestamp);
+                                peer.lookup_failures = 0;
+                            }
+                            if let Some(log) = self.event_log.as_mut() {
+                                log.log(
+                                    "discovery_ok",
+                                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": count}),
+                                );
+                            }
+                            accepted = true;
+                        }
+                    }
+                }
+                if !accepted {
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "discovery_fail",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
+                    if let Some(peer) = self.peers.get_mut(&node_id) {
+                        peer.lookup_failures = peer.lookup_failures.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) async fn run_maintenance(&mut self) {
         let now = Instant::now();
         let now_ms = self.now_ms(now);
@@ -90,18 +279,14 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         // Renew active UPnP IGD port mapping every 1800s (half of the 3600s lease).
         if self.upnp_lease.is_some()
+            && !self.upnp_in_flight
             && self
                 .last_upnp_renewal
                 .is_none_or(|t| now.duration_since(t) >= DEFAULT_UPNP_RENEWAL_INTERVAL)
         {
             if let Ok(local) = self.socket.local_addr() {
-                if let Some(lease) = try_upnp_port_mapping(local.port(), DEFAULT_UPNP_TIMEOUT).await
-                {
-                    self.upnp_addr = Some(lease.external_addr);
-                    self.upnp_lease = Some(lease);
-                }
+                self.spawn_upnp(local.port(), now);
             }
-            self.last_upnp_renewal = Some(now);
         }
 
         let ids = self.peers.peer_ids();
@@ -147,7 +332,6 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         && (self.relay.is_some() || self.peer_relay_target(id).is_some())
                 })
         });
-        let mut stun_recovered = false;
         if any_relayed
             && self.enable_stun
             && self.announce_addrs.is_empty()
@@ -157,19 +341,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 .is_none_or(|t| now.duration_since(t) >= RELAY_STUN_RETRY_INTERVAL)
         {
             self.last_stun_retry = Some(now);
-            let stun_list = stun_servers_from_env();
-            let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
-            if let Some(ep) =
-                discover_reflexive_addr(&self.socket, &stun_refs, DEFAULT_STUN_TIMEOUT).await
-            {
-                println!("stun: recovered reflexive endpoint {ep}");
-                self.reflexive_addr = Some(ep);
-                stun_recovered = true;
-            }
+            self.send_stun_probe().await;
         }
 
-        // Publish our own candidate endpoints on startup, periodically, when STUN recovers
-        // while relayed, or when a peer goes stale (rate-limited by republish_cooldown).
+        // Publish our own candidate endpoints on startup, periodically, or when a peer goes
+        // stale (rate-limited by republish_cooldown) without blocking the packet loop.
         let due_periodic = self
             .last_publish
             .is_none_or(|t| now.duration_since(t) >= self.periodic_republish_interval);
@@ -177,51 +353,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             && self
                 .last_publish
                 .is_none_or(|t| now.duration_since(t) >= self.republish_cooldown);
-        if due_periodic || due_stale_republish || stun_recovered {
-            if self.enable_stun
-                && self.announce_addrs.is_empty()
-                && self.last_publish.is_some()
-                && !stun_recovered
-            {
-                let stun_list = stun_servers_from_env();
-                let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
-                if let Some(ep) =
-                    discover_reflexive_addr(&self.socket, &stun_refs, DEFAULT_STUN_TIMEOUT).await
-                {
-                    println!("stun: discovered reflexive endpoint {ep}");
-                    self.reflexive_addr = Some(ep);
-                }
+        if due_periodic || due_stale_republish {
+            if self.enable_stun && self.announce_addrs.is_empty() && self.last_publish.is_some() {
+                self.send_stun_probe().await;
             }
-            let host_candidates = if self.announce_addrs.is_empty() {
-                self.socket
-                    .local_addr()
-                    .map(|l| collect_host_candidates(l.port(), MAX_HOST_CANDIDATES))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let addrs = merge_candidates(
-                self.reflexive_addr,
-                self.upnp_addr,
-                &self.announce_addrs,
-                &host_candidates,
-            );
-            if !addrs.is_empty() {
-                let now_ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let ts = now_ts.max(self.last_published_ts.saturating_add(1));
-                self.last_published_ts = ts;
-                let ann = PeerAnnouncement::sign(&self.identity, ts, addrs.clone());
-                if self.discovery.publish(&self.identity, &ann).await.is_ok() {
-                    println!(
-                        "discovery: published {} candidate(s): {addrs:?}",
-                        addrs.len()
-                    );
-                }
-            }
-            self.last_publish = Some(now);
+            self.spawn_publish(now);
         }
 
         let mut outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
@@ -233,77 +369,22 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
             let has_relay = self.relay.is_some() || self.peer_relay_target(&node_id).is_some();
 
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let needs_lookup = self.peers.get(&node_id).is_some_and(|p| {
-                let on_relay = p.engine.is_established() && p.endpoint.is_none() && has_relay;
-                let wait = if on_relay {
-                    RELAY_LOOKUP_INTERVAL
-                } else {
-                    lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval)
-                };
-                let needs_direct = !p.engine.is_established() || on_relay;
-                needs_direct
-                    && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
-                    && p.last_discovery_lookup
-                        .is_none_or(|t| now.duration_since(t) >= wait)
-            });
+            let needs_lookup = !self.lookup_in_flight.contains(&node_id)
+                && self.peers.get(&node_id).is_some_and(|p| {
+                    let on_relay = p.engine.is_established() && p.endpoint.is_none() && has_relay;
+                    let wait = if on_relay {
+                        RELAY_LOOKUP_INTERVAL
+                    } else {
+                        lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval)
+                    };
+                    let needs_direct = !p.engine.is_established() || on_relay;
+                    needs_direct
+                        && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
+                        && p.last_discovery_lookup
+                            .is_none_or(|t| now.duration_since(t) >= wait)
+                });
             if needs_lookup {
-                if let Some(peer) = self.peers.get_mut(&node_id) {
-                    peer.last_discovery_lookup = Some(now);
-                }
-                let mut accepted = false;
-                if let Ok(Some(ann)) = self.discovery.lookup(&node_id).await {
-                    let fresh = is_announcement_fresh(
-                        ann.timestamp,
-                        now_secs,
-                        self.max_announcement_age.as_secs(),
-                    );
-                    let newer = self
-                        .peers
-                        .get(&node_id)
-                        .is_some_and(|p| p.last_announcement_ts.is_none_or(|t| ann.timestamp > t));
-                    if ann.verify(&node_id) && fresh && newer {
-                        let filtered_addrs: Vec<SocketAddr> = ann
-                            .addrs
-                            .into_iter()
-                            .filter(|&a| is_allowed_candidate(a, self.allow_loopback_candidates))
-                            .collect();
-                        if !filtered_addrs.is_empty() {
-                            println!(
-                                "discovery: lookup {} found {} candidate(s): {:?}",
-                                hex::encode(&node_id[..4]),
-                                filtered_addrs.len(),
-                                filtered_addrs
-                            );
-                            if let Some(peer) = self.peers.get_mut(&node_id) {
-                                peer.candidate_endpoints = filtered_addrs;
-                                peer.last_announcement_ts = Some(ann.timestamp);
-                                peer.lookup_failures = 0;
-                            }
-                            if let Some(log) = self.event_log.as_mut() {
-                                log.log(
-                                    "discovery_ok",
-                                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": self.peers.get(&node_id).map_or(0, |p| p.candidate_endpoints.len())}),
-                                );
-                            }
-                            accepted = true;
-                        }
-                    }
-                }
-                if !accepted {
-                    if let Some(log) = self.event_log.as_mut() {
-                        log.log(
-                            "discovery_fail",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
-                        );
-                    }
-                    if let Some(peer) = self.peers.get_mut(&node_id) {
-                        peer.lookup_failures = peer.lookup_failures.saturating_add(1);
-                    }
-                }
+                self.spawn_lookup(node_id, now);
             }
 
             let cert_frame = self.cert_frame();

@@ -189,6 +189,15 @@ wait_for_ping() {
     return 1
 }
 
+dump_peer_logs() {
+    for label in peer_a peer_b; do
+        if [[ -f "$WORKDIR/${label}.log" ]]; then
+            echo "--- ${label}.log (tail -n 20) ---" >&2
+            tail -n 20 "$WORKDIR/${label}.log" >&2 || true
+        fi
+    done
+}
+
 run_case() {
     local name="$1"
     local nat_a="$2"
@@ -208,6 +217,7 @@ run_case() {
         echo "$status_out"
         if [[ -n "$expect_path" ]] && ! echo "$status_out" | grep -q "$expect_path"; then
             echo "FAIL: $name expected path '$expect_path'" >&2
+            dump_peer_logs
             stop_peers
             return 1
         fi
@@ -217,6 +227,7 @@ run_case() {
         echo "$status_out"
         echo "INFO/FAIL: $name did not establish connectivity"
         if [[ -n "$expect_path" ]]; then
+            dump_peer_logs
             stop_peers
             return 1
         fi
@@ -244,9 +255,9 @@ ip netns exec ns_nat_a iptables -A FORWARD -p udp -j DROP
 write_peer_configs "ws://203.0.113.1:51878"
 start_peers
 
-wait_for_ping 20 || { echo "FAIL: initial relayed ping failed" >&2; exit 1; }
+wait_for_ping 20 || { echo "FAIL: initial relayed ping failed" >&2; dump_peer_logs; exit 1; }
 "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" | grep -q "relayed" \
-    || { echo "FAIL: expected relayed path while UDP blocked" >&2; exit 1; }
+    || { echo "FAIL: expected relayed path while UDP blocked" >&2; dump_peer_logs; exit 1; }
 
 ip netns exec ns_nat_a iptables -D FORWARD -p udp -j DROP
 upgraded=0
@@ -257,7 +268,7 @@ for _ in $(seq 1 25); do
     fi
     sleep 1
 done
-[[ "$upgraded" -eq 1 ]] || { echo "FAIL: did not upgrade back to direct after unblocking UDP" >&2; exit 1; }
+[[ "$upgraded" -eq 1 ]] || { echo "FAIL: did not upgrade back to direct after unblocking UDP" >&2; dump_peer_logs; exit 1; }
 echo "PASS: UDP Blocked -> Unblocked ICE Upgrade"
 stop_peers
 

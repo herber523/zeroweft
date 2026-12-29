@@ -476,6 +476,16 @@ impl SessionEngine {
         if !self.peer.verify(&sig_input, sig) {
             return ReceiveOutcome::silent();
         }
+        // Simultaneous handshake glare arbitration (NAT-safe): NEVER drop a valid
+        // inbound HS_INIT, because our outbound HS_INIT may have been dropped by a
+        // peer's closed NAT pinhole. The lower NodeId yields by clearing `pending`
+        // so a late HS_RESP cannot overwrite the responder session; the higher NodeId
+        // still answers while keeping `pending` intact so if its own outbound HS_INIT
+        // made it through, the arriving HS_RESP promotes cleanly (shifting the
+        // responder session to `previous` for zero-drop decryption).
+        if self.pending.is_some() && self.identity.node_id() < self.peer.node_id {
+            self.pending = None;
+        }
         self.last_hs_ts = Some(init.timestamp_ms);
 
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes((&init.mlkem_ek).into());

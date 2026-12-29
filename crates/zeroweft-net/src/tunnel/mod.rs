@@ -6,16 +6,18 @@ mod handshake;
 mod maintenance;
 mod relay_io;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use zeroweft_core::{
     BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, CookieGuard,
     DelegationCert, Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterGossipReassembler,
@@ -25,14 +27,12 @@ use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun};
 
 use crate::acl::allow_packet;
 use crate::cache::EndpointCache;
-use crate::discovery::{Discovery, NoDiscovery};
+use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 use crate::relay::RelayClient;
-use crate::stun::{
-    discover_reflexive_addr, is_stun_response, stun_servers_from_env, DEFAULT_STUN_TIMEOUT,
-};
+use crate::stun::{is_stun_response, parse_binding_response, parse_stun_tx_id};
 use crate::telemetry::{PathKind, PeerSnapshot, TunnelStatusSnapshot};
-use crate::upnp::{delete_port_mapping, try_upnp_port_mapping, UpnpLease, DEFAULT_UPNP_TIMEOUT};
+use crate::upnp::{delete_port_mapping, UpnpLease, DEFAULT_UPNP_TIMEOUT};
 
 /// Default keepalive interval for idle established sessions.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -99,6 +99,25 @@ const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
 pub(super) const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
+pub(super) const MAINT_CHANNEL_CAP: usize = 64;
+pub(super) const STUN_PROBE_TTL: Duration = Duration::from_secs(5);
+pub(super) const MAX_PENDING_STUN: usize = 16;
+
+/// Result delivered from a background maintenance task back to [`Tunnel::run`].
+pub(super) enum MaintEvent {
+    Published {
+        ok: bool,
+        count: usize,
+        addrs: Vec<SocketAddr>,
+    },
+    LookupResult {
+        node_id: NodeId,
+        result: io::Result<Option<PeerAnnouncement>>,
+    },
+    UpnpMapped {
+        lease: Option<UpnpLease>,
+    },
+}
 
 /// Configuration for [`Tunnel`].
 #[derive(Clone)]
@@ -226,7 +245,14 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) tun: T,
     pub(super) socket: UdpSocket,
     pub(super) peers: PeerTable,
-    pub(super) discovery: D,
+    pub(super) discovery: Arc<D>,
+    pub(super) maint_tx: mpsc::Sender<MaintEvent>,
+    maint_rx: mpsc::Receiver<MaintEvent>,
+    pub(super) publish_in_flight: bool,
+    pub(super) publish_dirty: bool,
+    pub(super) lookup_in_flight: HashSet<NodeId>,
+    pub(super) upnp_in_flight: bool,
+    pub(super) pending_stun: HashMap<[u8; 12], Instant>,
     pub(super) announce_addrs: Vec<SocketAddr>,
     pub(super) enable_stun: bool,
     pub(super) reflexive_addr: Option<SocketAddr>,
@@ -285,7 +311,7 @@ impl<T: AsyncTun> Tunnel<T, NoDiscovery> {
     }
 }
 
-impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
+impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// Creates a tunnel with a pluggable [`Discovery`] backend and optional admin-signed blocklist.
     pub fn with_discovery(
         tun: T,
@@ -391,12 +417,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
+        let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
+
         Self {
             identity: config.identity,
             tun,
             socket,
             peers,
-            discovery,
+            discovery: Arc::new(discovery),
+            maint_tx,
+            maint_rx,
+            publish_in_flight: false,
+            publish_dirty: false,
+            lookup_in_flight: HashSet::new(),
+            upnp_in_flight: false,
+            pending_stun: HashMap::new(),
             announce_addrs: config.announce_addrs,
             enable_stun: config.enable_stun,
             reflexive_addr: None,
@@ -588,27 +623,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        // Optionally discover external reflexive (IP, Port) via STUN and best-effort UPnP IGD
-        // before the first Discovery::publish so NAT/GCP 1:1 NAT peers advertise reachable endpoints.
+        // Optionally kick off non-blocking STUN probe and best-effort UPnP IGD
+        // before entering the packet loop so startup never blocks L3 forwarding.
         if self.enable_stun && self.announce_addrs.is_empty() {
-            let stun_list = stun_servers_from_env();
-            let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
-            if let Some(ep) =
-                discover_reflexive_addr(&self.socket, &stun_refs, DEFAULT_STUN_TIMEOUT).await
-            {
-                println!("stun: discovered reflexive endpoint {ep}");
-                self.reflexive_addr = Some(ep);
-            } else {
-                println!("stun: no reflexive endpoint discovered (offline or blocked)");
-            }
+            self.send_stun_probe().await;
             if let Ok(local) = self.socket.local_addr() {
-                if let Some(lease) = try_upnp_port_mapping(local.port(), DEFAULT_UPNP_TIMEOUT).await
-                {
-                    println!("upnp: mapped external endpoint {}", lease.external_addr);
-                    self.upnp_addr = Some(lease.external_addr);
-                    self.upnp_lease = Some(lease);
-                    self.last_upnp_renewal = Some(Instant::now());
-                }
+                self.spawn_upnp(local.port(), Instant::now());
             }
         }
 
@@ -627,8 +647,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     if let Some(ref lease) = self.upnp_lease {
                         delete_port_mapping(lease, DEFAULT_UPNP_TIMEOUT).await;
                     }
-                    if let Some(ref path) = self.endpoint_cache_path {
-                        let _ = self.endpoint_cache.save(path);
+                    if let Some(handle) = self.save_endpoint_cache_async() {
+                        let _ = handle.await;
                     }
                     #[cfg(unix)]
                     if let Some(ref path) = self.ipc_socket_path {
@@ -668,6 +688,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 maybe_ipc = accept_ipc(&ipc_listener) => {
                     if let Some(stream) = maybe_ipc {
                         write_ipc_snapshot(stream, &self.snapshot()).await;
+                    }
+                }
+                maybe_maint = self.maint_rx.recv() => {
+                    if let Some(ev) = maybe_maint {
+                        self.handle_maint_event(ev).await;
                     }
                 }
                 _ = tick.tick() => {
@@ -744,6 +769,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     async fn handle_udp_packet(&mut self, packet: &[u8], src: SocketAddr) {
         if is_stun_response(packet) {
+            self.handle_stun_response(packet);
             return;
         }
         let Some(&first) = packet.first() else {
@@ -842,11 +868,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             self.peers.sync_peer_indices(node_id);
         }
 
-        // Immediately flush last_hs_ts to disk on HandshakeComplete to close crash replay window.
+        // Immediately flush last_hs_ts off the packet loop on HandshakeComplete.
         if handshake_completed {
-            if let Some(ref path) = self.endpoint_cache_path {
-                let _ = self.endpoint_cache.save(path);
-            }
+            self.save_endpoint_cache_async();
         }
 
         for pkt in outcome.outbound {
@@ -881,6 +905,30 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             self.gossip_roster().await;
             self.gossip_enroll_claims().await;
         }
+    }
+
+    pub(super) fn save_endpoint_cache_async(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let path = self.endpoint_cache_path.clone()?;
+        let cache = self.endpoint_cache.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            let _ = cache.save(&path);
+        }))
+    }
+
+    pub(super) fn handle_stun_response(&mut self, packet: &[u8]) -> Option<SocketAddr> {
+        let now = Instant::now();
+        self.pending_stun
+            .retain(|_, sent_at| now.duration_since(*sent_at) < STUN_PROBE_TTL);
+        let tx_id = parse_stun_tx_id(packet)?;
+        self.pending_stun.remove(&tx_id)?;
+        let reflexive = parse_binding_response(packet, &tx_id)?;
+        let changed = self.reflexive_addr != Some(reflexive);
+        self.reflexive_addr = Some(reflexive);
+        if changed {
+            println!("stun: discovered reflexive endpoint {reflexive}");
+            self.spawn_publish(now);
+        }
+        Some(reflexive)
     }
 
     pub(super) fn now_ms(&self, now: Instant) -> u64 {
@@ -1127,6 +1175,9 @@ mod tests {
             cfg.endpoint_cache_path = Some(cache_path.clone());
             let mut tunnel = Tunnel::new(tun, sock, cfg);
             tunnel.record_enroll_claim(delegation.id, claimant_1.node_id());
+            if let Some(h) = tunnel.save_endpoint_cache_async() {
+                let _ = h.await;
+            }
         }
 
         // Reload EndpointCache and verify the claim line was persisted.
@@ -1252,5 +1303,129 @@ mod tests {
         let entry = table.get(&peer.node_id()).unwrap();
         assert!(entry.allows_ip(allowed_ip));
         assert!(!entry.allows_ip(spoofed_ip));
+    }
+
+    #[tokio::test]
+    async fn active_stun_probe_does_not_swallow_tunnel_packets() {
+        use crate::stun::build_binding_request;
+
+        let local = Identity::generate(&mut OsRng);
+        let peer_id = Identity::generate(&mut OsRng);
+        let local_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let (tun, _handle) = MockTun::pair(4);
+        let cfg = TunnelConfig::new(
+            local.clone(),
+            vec![PeerSpec {
+                node_id: peer_id.node_id(),
+                x25519_public: peer_id.x25519_public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(
+                    &peer_id.node_id(),
+                )))],
+                endpoint: Some(peer_addr),
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
+            }],
+        );
+        let mut tunnel = Tunnel::new(tun, local_sock, cfg);
+
+        // Register an active STUN probe with a known transaction ID.
+        let tx_id = [0x5Au8; 12];
+        tunnel.pending_stun.insert(tx_id, Instant::now());
+        assert!(is_stun_response(&build_binding_request(tx_id)));
+
+        // A valid tunnel handshake arriving while STUN is pending must NOT be swallowed.
+        let mut peer_engine = zeroweft_core::SessionEngine::new(
+            peer_id.clone(),
+            zeroweft_core::PeerConfig {
+                node_id: local.node_id(),
+                x25519_public: local.x25519_public(),
+            },
+        );
+        let chunks = peer_engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        for chunk in chunks {
+            tunnel.handle_udp_packet(&chunk, peer_addr).await;
+        }
+        assert!(
+            tunnel.is_peer_established(&peer_id.node_id()),
+            "tunnel handshake arriving during active STUN probe must succeed"
+        );
+        // Pending STUN entry must remain intact until its matching response arrives.
+        assert!(tunnel.pending_stun.contains_key(&tx_id));
+
+        // Now deliver a matching STUN Binding Success Response with XOR-MAPPED-ADDRESS 34.80.1.2:51877.
+        let mut resp = vec![0u8; 32];
+        resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+        resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+        resp[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        resp[8..20].copy_from_slice(&tx_id);
+        resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+        resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+        resp[24] = 0;
+        resp[25] = 0x01; // IPv4
+        resp[26..28].copy_from_slice(&(51877u16 ^ 0x2112).to_be_bytes());
+        let ip = [34u8, 80, 1, 2];
+        let cookie = [0x21u8, 0x12, 0xA4, 0x42];
+        for i in 0..4 {
+            resp[28 + i] = ip[i] ^ cookie[i];
+        }
+
+        tunnel.handle_udp_packet(&resp, peer_addr).await;
+        assert_eq!(
+            tunnel.reflexive_addr,
+            Some("34.80.1.2:51877".parse().unwrap())
+        );
+        assert!(!tunnel.pending_stun.contains_key(&tx_id));
+    }
+
+    #[tokio::test]
+    async fn publish_dirty_coalesces_and_republishes_after_in_flight() {
+        use crate::discovery::{Discovery, MockDiscovery};
+
+        let discovery = MockDiscovery::new();
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut cfg = TunnelConfig::new(local.clone(), vec![]);
+        cfg.announce_addrs = vec!["192.0.2.1:51877".parse().unwrap()];
+        let mut tunnel = Tunnel::with_discovery(tun, sock, cfg, discovery.clone());
+
+        // Simulate an in-flight publish containing only the initial LAN IP.
+        tunnel.publish_in_flight = true;
+        // STUN response arrives while publish is in flight -> must set publish_dirty.
+        let reflexive: SocketAddr = "203.0.113.10:51877".parse().unwrap();
+        tunnel.reflexive_addr = Some(reflexive);
+        tunnel.spawn_publish(Instant::now());
+        assert!(tunnel.publish_in_flight);
+        assert!(tunnel.publish_dirty);
+
+        // First publish finishes -> must immediately clear dirty and spawn follow-up publish.
+        tunnel
+            .handle_maint_event(MaintEvent::Published {
+                ok: true,
+                count: 1,
+                addrs: vec!["192.0.2.1:51877".parse().unwrap()],
+            })
+            .await;
+        assert!(!tunnel.publish_dirty);
+        assert!(tunnel.publish_in_flight);
+
+        // Receive follow-up MaintEvent::Published and verify reflexive IP was published.
+        let ev = tokio::time::timeout(Duration::from_secs(2), tunnel.maint_rx.recv())
+            .await
+            .expect("follow-up publish event timed out")
+            .expect("maint_rx closed");
+        tunnel.handle_maint_event(ev).await;
+        assert!(!tunnel.publish_in_flight);
+        assert!(!tunnel.publish_dirty);
+
+        let ann = discovery
+            .lookup(&local.node_id())
+            .await
+            .unwrap()
+            .expect("announcement must be published");
+        assert!(ann.addrs.contains(&reflexive));
     }
 }

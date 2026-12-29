@@ -16,7 +16,7 @@ use crate::peer::PeerTable;
 
 use super::{ip_bytes, send_udp, unix_now_ns, Tunnel, MAX_REASSEMBLERS};
 
-impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
+impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// Verify an admin-signed NodeCert presentation and remember it briefly so
     /// the following HS_INIT from an unknown peer can be admitted dynamically.
     pub(super) fn handle_cert_present(&mut self, packet: &[u8], src: SocketAddr, now: Instant) {

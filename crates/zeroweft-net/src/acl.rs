@@ -221,4 +221,31 @@ mod tests {
         chain[40 + 8 * 8] = 6; // TCP after 9th header
         assert!(!allow_packet(&rules, &chain));
     }
+
+    #[test]
+    fn ipv4_options_and_malformed_packets_fail_closed() {
+        let rules = vec![AclRule {
+            proto: AclProto::Tcp,
+            port: Some(8443),
+            allow: true,
+        }];
+
+        // IPv4 with 4-byte IP options (IHL = 6 -> 24-byte header) followed by TCP dst port 8443.
+        let mut with_opts = vec![0u8; 28];
+        with_opts[0] = 0x46;
+        with_opts[9] = 6;
+        with_opts[26..28].copy_from_slice(&8443u16.to_be_bytes());
+        assert!(allow_packet(&rules, &with_opts));
+
+        // Same packet with wrong port: denied.
+        with_opts[26..28].copy_from_slice(&22u16.to_be_bytes());
+        assert!(!allow_packet(&rules, &with_opts));
+
+        // Truncated IPv4 / invalid IHL / truncated IPv6 / unknown IP version fail closed.
+        assert!(!allow_packet(&rules, &[0x45; 10]));
+        assert!(!allow_packet(&rules, &[0x44; 24]));
+        assert!(!allow_packet(&rules, &[0x60; 20]));
+        assert!(!allow_packet(&rules, &[0x30; 40]));
+        assert!(!allow_packet(&rules, &[]));
+    }
 }

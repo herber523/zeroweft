@@ -20,7 +20,7 @@ const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
 /// (spoofable UDP source) is not enough for a peer that went silent long ago.
 const RELAY_SENDER_AUTH_MAX_AGE: Duration = Duration::from_secs(180);
 
-impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
+impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     pub(super) fn peer_relay_target(&self, node_id: &NodeId) -> Option<(NodeId, SocketAddr)> {
         let peer = self.peers.get(node_id)?;
         let relay_id = peer.relay_peer.or(peer.learned_relay_peer)?;

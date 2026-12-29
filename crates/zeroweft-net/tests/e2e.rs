@@ -168,13 +168,14 @@ async fn e2e_udp_handshake_routing_roaming_and_shutdown() {
     cfg_a2.tick_interval = Duration::from_millis(50);
     cfg_a2.handshake_retry_interval = Duration::from_millis(100);
 
+    let stale_a2: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let mut cfg_b2 = TunnelConfig::new(
         id_b.clone(),
         vec![PeerSpec {
             node_id: node_a,
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.1/32".parse::<IpNet>().unwrap()],
-            endpoint: Some(addr_a2), // B initially expects A at `addr_a2` (stale endpoint!),
+            endpoint: Some(stale_a2), // B initially expects A at a stale/unreachable endpoint,
             allowed_subnets: Vec::new(),
             acl_rules: Vec::new(),
         }],
