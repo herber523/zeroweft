@@ -57,6 +57,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_b),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.ipc_socket_path = Some(sock_path_a.clone());
@@ -70,6 +72,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.ipc_socket_path = Some(sock_path_b.clone());
@@ -165,6 +169,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_d.x25519_public(),
             allowed_ips: vec!["100.64.0.4/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_c.relay_url = Some(relay_url.clone());
@@ -180,6 +186,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
             x25519_public: id_c.x25519_public(),
             allowed_ips: vec!["100.64.0.3/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_d.tick_interval = Duration::from_millis(50);

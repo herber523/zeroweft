@@ -78,6 +78,8 @@ async fn roster_gossip_propagates_and_adds_node_c_dynamically() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_b),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.admin_pubkey = Some(admin.node_id());
@@ -93,6 +95,8 @@ async fn roster_gossip_propagates_and_adds_node_c_dynamically() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_a),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.admin_pubkey = Some(admin.node_id());

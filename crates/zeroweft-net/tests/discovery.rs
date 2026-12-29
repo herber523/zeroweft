@@ -110,7 +110,9 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
             node_id: node_b,
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.2/32".parse::<IpNet>().unwrap()],
-            endpoint: None, // would normally load from cache_a
+            endpoint: None, // would normally load from cache_a,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.endpoint_cache_path = Some(cache_a.clone());
@@ -133,6 +135,8 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_b),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a2.admin_pubkey = Some(admin.node_id());
@@ -146,6 +150,8 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_a),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b2.tick_interval = Duration::from_millis(40);
@@ -223,6 +229,8 @@ async fn e2e_zero_config_discovery_simultaneous_probe_and_pq_exchange() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.2/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(50);
@@ -237,6 +245,8 @@ async fn e2e_zero_config_discovery_simultaneous_probe_and_pq_exchange() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.1/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(50);

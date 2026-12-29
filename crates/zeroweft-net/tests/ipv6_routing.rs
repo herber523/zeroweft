@@ -42,6 +42,8 @@ fn ipv6_ula_auto_registered_and_longest_prefix_routes() {
                     IpNet::from(IpAddr::V6(host_a)),
                 ],
                 endpoint: None,
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
             },
             PeerSpec {
                 node_id: peer_b.node_id(),
@@ -51,6 +53,8 @@ fn ipv6_ula_auto_registered_and_longest_prefix_routes() {
                     IpNet::V6(subnet_b),
                 ],
                 endpoint: None,
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
             },
         ],
     );

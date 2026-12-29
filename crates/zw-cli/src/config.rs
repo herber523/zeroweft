@@ -9,7 +9,7 @@ use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
     Identity, NodeCert, NodeId, RosterMeta, RosterPage, SignedBlocklist,
 };
-use zeroweft_net::{PeerSpec, DEFAULT_NETWORK_EPOCH};
+use zeroweft_net::{AclRule, PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +54,8 @@ pub struct InterfaceConfig {
     pub listen_port: Option<u16>,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+    #[serde(default)]
+    pub accept_routes: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +66,10 @@ pub struct PeerFileConfig {
     pub allowed_ips: Option<Vec<IpNet>>,
     pub endpoint: Option<SocketAddr>,
     pub relay_peer: Option<String>,
+    #[serde(default)]
+    pub allowed_subnets: Vec<IpNet>,
+    #[serde(default)]
+    pub acl_rules: Vec<AclRule>,
 }
 
 fn default_mtu() -> u16 {
@@ -200,6 +206,8 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
                 x25519_public,
                 allowed_ips,
                 endpoint: p.endpoint,
+                allowed_subnets: p.allowed_subnets.clone(),
+                acl_rules: p.acl_rules.clone(),
             })
         })
         .collect()
@@ -377,6 +385,8 @@ mod tests {
             x25519_public: id.x25519_public(),
             allowed_ips: vec![IpNet::from(IpAddr::V4(shared_ip))],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }];
         let err = check_ipv4_collisions(&local, &peers).unwrap_err();
         assert!(err.contains("IPv4 collision"));
@@ -396,12 +406,16 @@ mod tests {
                 x25519_public: id_a.x25519_public(),
                 allowed_ips: vec![IpNet::from(IpAddr::V4(shared_ip))],
                 endpoint: None,
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
             },
             PeerSpec {
                 node_id: id_b.node_id(),
                 x25519_public: id_b.x25519_public(),
                 allowed_ips: vec![IpNet::from(IpAddr::V4(shared_ip))],
                 endpoint: None,
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
             },
         ];
         assert!(check_ipv4_collisions(&local, &peers).is_err());

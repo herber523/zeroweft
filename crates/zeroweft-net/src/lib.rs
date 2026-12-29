@@ -2,6 +2,7 @@
 //! enforcement, pluggable discovery (DHT + Nostr + Multi), blind relay fallback,
 //! and tunnel event loop.
 
+pub mod acl;
 pub mod cache;
 pub mod candidates;
 pub mod discovery;
@@ -13,6 +14,7 @@ pub mod telemetry;
 pub mod tunnel;
 pub mod upnp;
 
+pub use acl::{allow_packet, inspect_l3_packet, AclProto, AclRule};
 pub use cache::EndpointCache;
 pub use candidates::{
     collect_host_candidates, is_usable_host_ip, merge_candidates, MAX_HOST_CANDIDATES,
@@ -29,7 +31,7 @@ pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{probe_relay_latency, RelayClient, RelayServer};
 pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
-    DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
+    stun_servers_from_env, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
 };
 pub use telemetry::{query_ipc_snapshot, PathKind, PeerSnapshot, TunnelStatusSnapshot};
 pub use tunnel::{

@@ -83,6 +83,8 @@ async fn relayed_cert_present_admits_peer_and_exchanges_l3_packets() {
             x25519_public: admin.x25519_public(),
             allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&admin.node_id())))],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.admin_pubkey = Some(admin.node_id());

@@ -10,6 +10,8 @@ use zeroweft_core::{
     NodeId, PeerConfig, RosterError, RosterMeta, RosterPage, RosterVerifier, SessionEngine,
 };
 
+use crate::acl::AclRule;
+
 /// Maximum number of peers allowed in [`PeerTable`] when admitting dynamically via NodeCert.
 pub const MAX_DYNAMIC_PEERS: usize = 256;
 
@@ -20,12 +22,16 @@ pub struct PeerSpec {
     pub x25519_public: [u8; 32],
     pub allowed_ips: Vec<IpNet>,
     pub endpoint: Option<SocketAddr>,
+    pub allowed_subnets: Vec<IpNet>,
+    pub acl_rules: Vec<AclRule>,
 }
 
 /// Runtime state for a single configured peer.
 pub struct PeerEntry {
     pub node_id: NodeId,
     pub allowed_ips: Vec<IpNet>,
+    pub allowed_subnets: Vec<IpNet>,
+    pub acl_rules: Vec<AclRule>,
     pub endpoint: Option<SocketAddr>,
     pub relay_peer: Option<NodeId>,
     pub learned_relay_peer: Option<NodeId>,
@@ -92,7 +98,18 @@ pub struct PeerTable {
 }
 
 impl PeerTable {
+    /// Creates a peer table ignoring peer-advertised subnets (`accept_routes = false`).
     pub fn new(identity: &Identity, specs: Vec<PeerSpec>) -> Self {
+        Self::new_with_options(identity, specs, false)
+    }
+
+    /// Creates a peer table. Peer `allowed_subnets` are merged into `allowed_ips`
+    /// only when `accept_routes` is explicitly set to `true`.
+    pub fn new_with_options(
+        identity: &Identity,
+        specs: Vec<PeerSpec>,
+        accept_routes: bool,
+    ) -> Self {
         let mut peers = HashMap::with_capacity(specs.len());
         for spec in specs {
             let mut allowed_ips = spec.allowed_ips;
@@ -100,6 +117,13 @@ impl PeerTable {
             let derived_v6 = IpNet::from(IpAddr::V6(derive_node_ipv6(&spec.node_id)));
             if !allowed_ips.contains(&derived_v6) {
                 allowed_ips.push(derived_v6);
+            }
+            if accept_routes {
+                for subnet in &spec.allowed_subnets {
+                    if !allowed_ips.contains(subnet) {
+                        allowed_ips.push(*subnet);
+                    }
+                }
             }
             let engine = SessionEngine::new(
                 identity.clone(),
@@ -113,6 +137,8 @@ impl PeerTable {
                 PeerEntry {
                     node_id: spec.node_id,
                     allowed_ips,
+                    allowed_subnets: spec.allowed_subnets,
+                    acl_rules: spec.acl_rules,
                     endpoint: spec.endpoint,
                     relay_peer: None,
                     learned_relay_peer: None,
@@ -192,6 +218,8 @@ impl PeerTable {
                 PeerEntry {
                     node_id: entry.node_id,
                     allowed_ips,
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
                     endpoint: None,
                     relay_peer: None,
                     learned_relay_peer: None,
@@ -247,6 +275,8 @@ impl PeerTable {
                 IpNet::from(IpAddr::V6(derive_node_ipv6(&node_id))),
             ],
             endpoint,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         };
         let table = PeerTable::new(&self.local_identity, vec![spec]);
         self.peers.extend(table.peers);
@@ -341,5 +371,39 @@ impl PeerTable {
         for idx in [active, prev, pending].into_iter().flatten() {
             self.index_map.insert(idx, node_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::OsRng;
+
+    #[test]
+    fn accept_routes_false_ignores_peer_advertised_subnets() {
+        let local = Identity::generate(&mut OsRng);
+        let peer = Identity::generate(&mut OsRng);
+        let peer_subnet: IpNet = "192.168.50.0/24".parse().unwrap();
+        let target_ip: IpAddr = "192.168.50.42".parse().unwrap();
+
+        let spec = PeerSpec {
+            node_id: peer.node_id(),
+            x25519_public: peer.x25519_public(),
+            allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&peer.node_id())))],
+            endpoint: None,
+            allowed_subnets: vec![peer_subnet],
+            acl_rules: Vec::new(),
+        };
+
+        // Default (accept_routes = false): subnet route must NOT be installed.
+        let default_table = PeerTable::new(&local, vec![spec.clone()]);
+        assert_eq!(default_table.route_by_dst_ip(target_ip), None);
+
+        // Explicit opt-in (accept_routes = true): subnet route IS installed.
+        let opt_in_table = PeerTable::new_with_options(&local, vec![spec], true);
+        assert_eq!(
+            opt_in_table.route_by_dst_ip(target_ip),
+            Some(peer.node_id())
+        );
     }
 }

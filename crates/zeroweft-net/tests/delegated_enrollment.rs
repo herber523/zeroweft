@@ -86,6 +86,8 @@ async fn delegated_enrollment_connects_dynamically_and_exchanges_v4_and_v6() {
                 &admin.node_id(),
             )))],
             endpoint: Some(addr_a),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.admin_pubkey = Some(admin.node_id());

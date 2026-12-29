@@ -20,13 +20,14 @@ use zeroweft_core::{
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
+use crate::acl::allow_packet;
 use crate::cache::{EndpointCache, MAX_ENROLL_CLAIMS};
 use crate::candidates::{collect_host_candidates, merge_candidates, MAX_HOST_CANDIDATES};
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 use crate::relay::RelayClient;
 use crate::stun::{
-    discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
+    discover_reflexive_addr, is_stun_response, stun_servers_from_env, DEFAULT_STUN_TIMEOUT,
 };
 use crate::telemetry::{PathKind, PeerSnapshot, TunnelStatusSnapshot};
 use crate::upnp::{delete_port_mapping, try_upnp_port_mapping, UpnpLease, DEFAULT_UPNP_TIMEOUT};
@@ -132,6 +133,7 @@ pub struct TunnelConfig {
     pub relay_peers: HashMap<NodeId, NodeId>,
     pub event_log_path: Option<PathBuf>,
     pub cookie_load_threshold: usize,
+    pub accept_routes: bool,
 }
 
 impl TunnelConfig {
@@ -163,6 +165,7 @@ impl TunnelConfig {
             relay_peers: HashMap::new(),
             event_log_path: None,
             cookie_load_threshold: DEFAULT_COOKIE_LOAD_THRESHOLD,
+            accept_routes: false,
         }
     }
 }
@@ -314,7 +317,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        let mut peers = PeerTable::new(&config.identity, config.peers);
+        let mut peers =
+            PeerTable::new_with_options(&config.identity, config.peers, config.accept_routes);
 
         let mut roster_verifier =
             config
@@ -657,9 +661,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         // Optionally discover external reflexive (IP, Port) via STUN and best-effort UPnP IGD
         // before the first Discovery::publish so NAT/GCP 1:1 NAT peers advertise reachable endpoints.
         if self.enable_stun && self.announce_addrs.is_empty() {
+            let stun_list = stun_servers_from_env();
+            let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
             if let Some(ep) =
-                discover_reflexive_addr(&self.socket, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT)
-                    .await
+                discover_reflexive_addr(&self.socket, &stun_refs, DEFAULT_STUN_TIMEOUT).await
             {
                 println!("stun: discovered reflexive endpoint {ep}");
                 self.reflexive_addr = Some(ep);
@@ -1097,7 +1102,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
-                let _ = self.tun.write_packet(&plaintext).await;
+                let allowed = self
+                    .peers
+                    .get(&node_id)
+                    .is_none_or(|p| allow_packet(&p.acl_rules, &plaintext));
+                if allowed {
+                    let _ = self.tun.write_packet(&plaintext).await;
+                }
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
                 self.handle_gossip_payload(node_id, &bytes).await;
@@ -1314,12 +1325,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 .is_none_or(|t| now.duration_since(t) >= self.republish_cooldown);
         if due_periodic || due_stale_republish {
             if self.enable_stun && self.announce_addrs.is_empty() && self.last_publish.is_some() {
-                if let Some(ep) = discover_reflexive_addr(
-                    &self.socket,
-                    DEFAULT_STUN_SERVERS,
-                    DEFAULT_STUN_TIMEOUT,
-                )
-                .await
+                let stun_list = stun_servers_from_env();
+                let stun_refs: Vec<&str> = stun_list.iter().map(String::as_str).collect();
+                if let Some(ep) =
+                    discover_reflexive_addr(&self.socket, &stun_refs, DEFAULT_STUN_TIMEOUT).await
                 {
                     println!("stun: discovered reflexive endpoint {ep}");
                     self.reflexive_addr = Some(ep);
@@ -1840,7 +1849,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
-                let _ = self.tun.write_packet(&plaintext).await;
+                let allowed = self
+                    .peers
+                    .get(&peer_id)
+                    .is_none_or(|p| allow_packet(&p.acl_rules, &plaintext));
+                if allowed {
+                    let _ = self.tun.write_packet(&plaintext).await;
+                }
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
                 self.handle_gossip_payload(peer_id, &bytes).await;
@@ -1955,6 +1970,8 @@ mod tests {
                 x25519_public: admin.x25519_public(),
                 allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&admin.node_id())))],
                 endpoint: Some(admin_ep),
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
             }],
         );
         cfg.admin_pubkey = Some(admin.node_id());

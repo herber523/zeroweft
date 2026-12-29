@@ -65,6 +65,8 @@ async fn blind_relay_fallback_e2e_pq_handshake_and_l3_exchange() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.20/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(50);
@@ -77,6 +79,8 @@ async fn blind_relay_fallback_e2e_pq_handshake_and_l3_exchange() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.10/32".parse::<IpNet>().unwrap()],
             endpoint: None,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(50);

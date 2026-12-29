@@ -50,6 +50,8 @@ async fn cookie_reply_retry_completes_pq_handshake_under_load() {
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["100.64.1.2/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_b),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(40);
@@ -63,6 +65,8 @@ async fn cookie_reply_retry_completes_pq_handshake_under_load() {
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["100.64.1.1/32".parse::<IpNet>().unwrap()],
             endpoint: Some(addr_a),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(40);

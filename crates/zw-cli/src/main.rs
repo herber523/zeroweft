@@ -1,5 +1,7 @@
 mod config;
 mod hosts;
+mod party;
+mod share;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -19,9 +21,10 @@ use zeroweft_core::{
 };
 use zeroweft_net::{
     bind_dual_stack, collect_host_candidates, delete_port_mapping, discover_reflexive_addr,
-    probe_relay_latency, query_ipc_snapshot, try_upnp_port_mapping, DhtDiscovery, EndpointCache,
-    MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel, TunnelConfig,
-    TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT, MAX_HOST_CANDIDATES,
+    probe_relay_latency, query_ipc_snapshot, stun_servers_from_env, try_upnp_port_mapping,
+    DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel,
+    TunnelConfig, TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT,
+    MAX_HOST_CANDIDATES,
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
@@ -130,6 +133,21 @@ enum Commands {
         #[command(subcommand)]
         action: HostsAction,
     },
+    /// Share a local TCP port (`:port`) or single file strictly over the mesh virtual IP
+    Share {
+        /// Local file path or `:port` (e.g. `:3000`)
+        target: String,
+        /// Optional bind port on the derived mesh IP (0 = ephemeral)
+        #[arg(short, long, default_value_t = 0)]
+        port: u16,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Host a LAN game beacon forwarder with a short-lived party enrollment invite
+    Party {
+        #[command(subcommand)]
+        action: PartyAction,
+    },
     /// Run a zero-knowledge WebSocket blind relay server keyed by 32-byte NodeID
     Relay {
         #[arg(short, long, default_value = "0.0.0.0:51878")]
@@ -144,6 +162,21 @@ enum Commands {
     Cert {
         #[command(subcommand)]
         action: CertAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PartyAction {
+    /// Generate a short-lived party enrollment URI and forward local LAN UDP beacons unicast
+    Host {
+        #[arg(long, default_value = "guest")]
+        name: String,
+        #[arg(long, default_value_t = 4445)]
+        udp_port: u16,
+        #[arg(long, default_value_t = 240)]
+        ttl_mins: u64,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -261,6 +294,12 @@ async fn main() {
         Commands::Top { config } => cmd_top(config).await,
         Commands::Doctor { config } => cmd_doctor(config).await,
         Commands::Hosts { action } => cmd_hosts(action),
+        Commands::Share {
+            target,
+            port,
+            config,
+        } => cmd_share(target, port, config).await,
+        Commands::Party { action } => cmd_party(action).await,
         Commands::Relay { listen } => cmd_relay(listen).await,
         Commands::Blocklist { action } => cmd_blocklist(action),
         Commands::Cert { action } => cmd_cert(action),
@@ -373,6 +412,8 @@ fn cmd_add(
         x25519_public: derive_x25519_public_from_ed25519(&node_id).unwrap(),
         allowed_ips: vec![ipnet::IpNet::from(std::net::IpAddr::V4(peer_ipv4))],
         endpoint,
+        allowed_subnets: Vec::new(),
+        acl_rules: Vec::new(),
     });
     check_ipv4_collisions(&local_addrs, &all_peers)?;
 
@@ -804,6 +845,7 @@ async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
     tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;
     tunnel_cfg.relay_peers = parse_relay_peers(&cfg.peer)?;
+    tunnel_cfg.accept_routes = cfg.interface.accept_routes;
 
     let network_secret = parse_network_secret(&cfg.discovery)?;
     let network_epoch = cfg.discovery.network_epoch;
@@ -1296,30 +1338,40 @@ async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
                 local.map_or_else(|| "unknown".into(), |a| a.to_string())
             );
 
-            let google = "stun.l.google.com:19302";
-            let cf = "stun.cloudflare.com:3478";
-            let r1 = discover_reflexive_addr(&socket, &[google], DEFAULT_STUN_TIMEOUT).await;
-            let r2 = discover_reflexive_addr(&socket, &[cf], DEFAULT_STUN_TIMEOUT).await;
+            let stun_list = stun_servers_from_env();
+            let s1 = stun_list
+                .first()
+                .map(String::as_str)
+                .unwrap_or("stun.l.google.com:19302");
+            let s2 = stun_list
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("stun.cloudflare.com:3478");
+            let r1 = discover_reflexive_addr(&socket, &[s1], DEFAULT_STUN_TIMEOUT).await;
+            let r2 = if stun_list.len() >= 2 {
+                discover_reflexive_addr(&socket, &[s2], DEFAULT_STUN_TIMEOUT).await
+            } else {
+                None
+            };
             match (r1, r2) {
                 (Some(a1), Some(a2)) if a1.port() == a2.port() => {
                     println!(
-                        "[ok] stun: {google} -> {a1}, {cf} -> {a2} (Cone NAT / hole-punch friendly)"
+                        "[ok] stun: {s1} -> {a1}, {s2} -> {a2} (Cone NAT / hole-punch friendly)"
                     );
                 }
                 (Some(a1), Some(a2)) => {
                     println!(
-                        "[warn] stun: {google} -> {a1}, {cf} -> {a2} (Symmetric NAT / relay recommended)"
+                        "[warn] stun: {s1} -> {a1}, {s2} -> {a2} (Symmetric NAT / relay recommended)"
                     );
+                }
+                (Some(a1), None) if stun_list.len() == 1 => {
+                    println!("[ok] stun: {s1} -> {a1}");
                 }
                 (Some(a1), None) => {
-                    println!(
-                        "[warn] stun: {google} -> {a1}, {cf} -> timeout (NAT type inconclusive)"
-                    );
+                    println!("[warn] stun: {s1} -> {a1}, {s2} -> timeout (NAT type inconclusive)");
                 }
                 (None, Some(a2)) => {
-                    println!(
-                        "[warn] stun: {google} -> timeout, {cf} -> {a2} (NAT type inconclusive)"
-                    );
+                    println!("[warn] stun: {s1} -> timeout, {s2} -> {a2} (NAT type inconclusive)");
                 }
                 (None, None) => {
                     println!("[warn] stun: both servers timed out (UDP blocked or offline)");
@@ -1396,6 +1448,58 @@ async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+async fn cmd_share(target: String, port: u16, config: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
+    let cfg = load_config(&config_path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    let bind_ip = derive_node_ipv4(&identity.node_id());
+    share::run_share(target, bind_ip, port, cfg.interface.name).await
+}
+
+async fn cmd_party(action: PartyAction) -> Result<(), String> {
+    match action {
+        PartyAction::Host {
+            name,
+            udp_port,
+            ttl_mins,
+            config,
+        } => {
+            let config_path = resolve_config_path(config)?;
+            let cfg = load_config(&config_path)?;
+            let admin = parse_identity(&cfg.interface)?;
+            let secret = parse_network_secret(&cfg.discovery)?
+                .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
+            let enroll_identity = Identity::generate(&mut OsRng);
+            let mut id = [0u8; 16];
+            OsRng.fill_bytes(&mut id);
+            let now = unix_now();
+            let ttl_secs = ttl_mins.saturating_mul(60).min(u64::from(u16::MAX)).max(60);
+            let delegation = DelegationCert::sign(
+                &admin,
+                id,
+                enroll_identity.node_id(),
+                name.clone(),
+                now,
+                now + ttl_secs,
+            )
+            .map_err(|e| format!("failed to sign party delegation: {e}"))?;
+            let uri = encode_enroll_uri(
+                &admin.node_id(),
+                &secret,
+                cfg.discovery.network_epoch,
+                &enroll_identity.ed25519_secret_bytes(),
+                &delegation,
+            )?;
+            println!("party invite ({name}, ttl={}s): {uri}", ttl_secs);
+            let peer_ips: Vec<std::net::Ipv4Addr> = parse_peers(&cfg.peer)?
+                .into_iter()
+                .map(|p| derive_node_ipv4(&p.node_id))
+                .collect();
+            party::run_beacon_forwarder(peer_ips, udp_port).await
+        }
+    }
 }
 
 fn unix_now() -> u64 {

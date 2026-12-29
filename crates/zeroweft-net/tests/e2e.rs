@@ -59,7 +59,9 @@ async fn e2e_udp_handshake_routing_roaming_and_shutdown() {
             node_id: node_b,
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.2/32".parse::<IpNet>().unwrap()],
-            endpoint: Some(addr_b), // A knows B initially
+            endpoint: Some(addr_b), // A knows B initially,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a.tick_interval = Duration::from_millis(50);
@@ -72,7 +74,9 @@ async fn e2e_udp_handshake_routing_roaming_and_shutdown() {
             node_id: node_a,
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.1/32".parse::<IpNet>().unwrap()],
-            endpoint: None, // B learns A's endpoint dynamically from authenticated handshake
+            endpoint: None, // B learns A's endpoint dynamically from authenticated handshake,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b.tick_interval = Duration::from_millis(50);
@@ -156,7 +160,9 @@ async fn e2e_udp_handshake_routing_roaming_and_shutdown() {
             node_id: node_b,
             x25519_public: id_b.x25519_public(),
             allowed_ips: vec!["10.77.0.2/32".parse::<IpNet>().unwrap()],
-            endpoint: Some(relay_addr), // A sends through `relay`
+            endpoint: Some(relay_addr), // A sends through `relay`,
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_a2.tick_interval = Duration::from_millis(50);
@@ -168,7 +174,9 @@ async fn e2e_udp_handshake_routing_roaming_and_shutdown() {
             node_id: node_a,
             x25519_public: id_a.x25519_public(),
             allowed_ips: vec!["10.77.0.1/32".parse::<IpNet>().unwrap()],
-            endpoint: Some(addr_a2), // B initially expects A at `addr_a2` (stale endpoint!)
+            endpoint: Some(addr_a2), // B initially expects A at `addr_a2` (stale endpoint!),
+            allowed_subnets: Vec::new(),
+            acl_rules: Vec::new(),
         }],
     );
     cfg_b2.tick_interval = Duration::from_millis(50);
