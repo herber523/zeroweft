@@ -67,6 +67,21 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Print a compact zw://v1/<node_id>/<network_secret>/<epoch> invite URI
+    Invite {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Join a peer using a zw://v1/<node_id>/<network_secret>/<epoch> invite URI
+    Join {
+        /// Invite URI produced by `zw invite`
+        uri: String,
+        /// Optional friendly peer alias
+        #[arg(short, long)]
+        name: Option<String>,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Generate Ed25519 + X25519 identity keys and print a starter zeroweft.toml snippet
     Keygen,
     /// Start the tunnel (uses default ~/.config/zeroweft/node.toml or ZW_CONFIG)
@@ -144,6 +159,8 @@ async fn main() {
             endpoint,
             config,
         } => cmd_add(peer_node_id, name, endpoint, config),
+        Commands::Invite { config } => cmd_invite(config),
+        Commands::Join { uri, name, config } => cmd_join(uri, name, config),
         Commands::Keygen => {
             cmd_keygen();
             Ok(())
@@ -291,6 +308,79 @@ fn cmd_add(
     Ok(())
 }
 
+fn cmd_invite(config: Option<PathBuf>) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    let secret = parse_network_secret(&cfg.discovery)?
+        .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
+    let epoch = cfg.discovery.network_epoch;
+    println!(
+        "zw://v1/{}/{}/{}",
+        hex::encode(identity.node_id()),
+        hex::encode(secret),
+        epoch
+    );
+    Ok(())
+}
+
+fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> Result<(), String> {
+    let rest = uri.trim().strip_prefix("zw://v1/").ok_or_else(|| {
+        "invalid invite URI: expected zw://v1/<node_id>/<secret>/<epoch>".to_string()
+    })?;
+    let mut parts = rest.split('/');
+    let node_hex = parts.next().ok_or("missing node_id in invite URI")?;
+    let secret_hex = parts.next().ok_or("missing network_secret in invite URI")?;
+    let epoch_str = parts.next().ok_or("missing epoch in invite URI")?;
+    if parts.next().is_some() {
+        return Err("unexpected trailing segments in invite URI".into());
+    }
+
+    let peer_node_id = decode_key32(node_hex, "invite node_id")?;
+    if derive_x25519_public_from_ed25519(&peer_node_id).is_none() {
+        return Err("invite node_id is not a valid Ed25519 public key".into());
+    }
+    let secret = decode_key32(secret_hex, "invite network_secret")?;
+    let epoch: u32 = epoch_str
+        .parse()
+        .map_err(|_| format!("invalid epoch '{epoch_str}' in invite URI"))?;
+
+    let path = resolve_config_path(config)?;
+    if !path.exists() {
+        cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+    }
+
+    // Update/set network_secret and network_epoch inside node.toml while preserving mode 0600.
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut doc_lines: Vec<String> = raw
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("network_secret") && !t.starts_with("network_epoch")
+        })
+        .map(ToString::to_string)
+        .collect();
+    if let Some(pos) = doc_lines.iter().position(|l| l.trim() == "[discovery]") {
+        doc_lines.insert(pos + 1, format!("network_epoch = {epoch}"));
+        doc_lines.insert(
+            pos + 1,
+            format!("network_secret = \"{}\"", hex::encode(secret)),
+        );
+    } else {
+        doc_lines.push(String::new());
+        doc_lines.push("[discovery]".to_string());
+        doc_lines.push("dht = true".to_string());
+        doc_lines.push(format!("network_secret = \"{}\"", hex::encode(secret)));
+        doc_lines.push(format!("network_epoch = {epoch}"));
+    }
+    let updated = format!("{}\n", doc_lines.join("\n"));
+    fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    set_private_permissions(&path)?;
+
+    cmd_add(hex::encode(peer_node_id), name, None, Some(path))
+}
+
 fn cmd_keygen() {
     let generated = Identity::generate(&mut OsRng);
     let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
@@ -357,12 +447,15 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
 
     let network_secret = parse_network_secret(&cfg.discovery)?;
+    let network_epoch = cfg.discovery.network_epoch;
     let mut multi = MultiDiscovery::new();
     if cfg.discovery.dht {
         match DhtDiscovery::new() {
             Ok(mut dht) => {
                 if let Some(secret) = network_secret {
-                    dht = dht.with_network_secret(secret);
+                    dht = dht
+                        .with_network_secret(secret)
+                        .with_network_epoch(network_epoch);
                 }
                 println!("discovery: Mainline DHT (BEP 44) enabled");
                 multi.push(dht);
@@ -379,7 +472,9 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
         );
         let mut nostr = NostrDiscovery::new(cfg.discovery.nostr_relays.clone());
         if let Some(secret) = network_secret {
-            nostr = nostr.with_network_secret(secret);
+            nostr = nostr
+                .with_network_secret(secret)
+                .with_network_epoch(network_epoch);
         }
         multi.push(nostr);
     }

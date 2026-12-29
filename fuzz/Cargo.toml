@@ -1,0 +1,28 @@
+[package]
+name = "zeroweft-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zeroweft-core = { path = "../crates/zeroweft-core" }
+zeroweft-net = { path = "../crates/zeroweft-net" }
+
+[[bin]]
+name = "fuzz_wire_parse"
+path = "fuzz_targets/fuzz_wire_parse.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_discovery_parse"
+path = "fuzz_targets/fuzz_discovery_parse.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_blocklist_parse"
+path = "fuzz_targets/fuzz_blocklist_parse.rs"
+doc = false
