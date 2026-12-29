@@ -190,6 +190,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     enable_stun: bool,
     reflexive_addr: Option<SocketAddr>,
     last_publish: Option<Instant>,
+    last_published_ts: u64,
     discovery_interval: Duration,
     stale_peer_timeout: Duration,
     periodic_republish_interval: Duration,
@@ -258,6 +259,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             enable_stun: config.enable_stun,
             reflexive_addr: None,
             last_publish: None,
+            last_published_ts: 0,
             discovery_interval: config.discovery_interval,
             stale_peer_timeout: config.stale_peer_timeout,
             periodic_republish_interval: config.periodic_republish_interval,
@@ -661,10 +663,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
             }
             if !addrs.is_empty() {
-                let ts = SystemTime::now()
+                let now_ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
+                let ts = now_ts.max(self.last_published_ts.saturating_add(1));
+                self.last_published_ts = ts;
                 let ann = PeerAnnouncement::sign(&self.identity, ts, addrs.clone());
                 if self.discovery.publish(&self.identity, &ann).await.is_ok() {
                     println!(
