@@ -1,7 +1,8 @@
 //! Paged admin-signed peer roster (`RosterMeta` + `RosterPage`) designed for
 //! BEP 44 DHT items (`salt = "meta"`, `"p0"`, `"p1"`, ...) strictly `<= 950 B`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{verify_bytes, Identity, NodeId};
 use crate::CoreError;
@@ -11,6 +12,9 @@ pub const MAX_ROSTER_PAGE_BYTES: usize = 950;
 
 /// Maximum UTF-8 byte length of a [`RosterEntry`] name.
 pub const MAX_ROSTER_NAME_LEN: usize = 32;
+
+/// Maximum allowed future clock skew for [`RosterMeta::issued_at`].
+pub const MAX_ROSTER_FUTURE_SKEW_SECS: u64 = 120;
 
 const ROSTER_META_TYPE: u8 = 1;
 const ROSTER_PAGE_TYPE: u8 = 2;
@@ -202,11 +206,14 @@ impl RosterBuilder {
 pub enum RosterError {
     InvalidMetaSignature,
     InvalidPageSignature(u16),
+    EmptyRoster,
+    FutureTimestamp { issued_at: u64, now: u64 },
     StaleVersion { current: u64, incoming: u64 },
     PageCountMismatch { expected: u16, got: usize },
     PageVersionMismatch { page_index: u16 },
     MissingPage(u16),
     DuplicatePage(u16),
+    DuplicateNode(NodeId),
 }
 
 impl core::fmt::Display for RosterError {
@@ -232,18 +239,50 @@ impl RosterVerifier {
         }
     }
 
+    /// Creates a verifier pre-seeded with a persisted anti-rollback version floor.
+    pub fn with_last_version(admin_pubkey: NodeId, last_version: u64) -> Self {
+        Self {
+            admin_pubkey,
+            current_version: Some(last_version),
+        }
+    }
+
     pub fn current_version(&self) -> Option<u64> {
         self.current_version
     }
 
-    /// Verifies `meta` and all `pages`, advances `current_version`, and returns all entries.
+    /// Verifies `meta` and all `pages` against the current wall-clock time.
     pub fn verify_and_assemble(
         &mut self,
         meta: &RosterMeta,
         pages: &[RosterPage],
     ) -> Result<Vec<RosterEntry>, RosterError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.verify_and_assemble_at(meta, pages, now)
+    }
+
+    /// Verifies `meta` and all `pages` at unix timestamp `now`, advances `current_version`,
+    /// and returns all entries.
+    pub fn verify_and_assemble_at(
+        &mut self,
+        meta: &RosterMeta,
+        pages: &[RosterPage],
+        now: u64,
+    ) -> Result<Vec<RosterEntry>, RosterError> {
         if !meta.verify(&self.admin_pubkey) {
             return Err(RosterError::InvalidMetaSignature);
+        }
+        if meta.page_count == 0 {
+            return Err(RosterError::EmptyRoster);
+        }
+        if meta.issued_at > now.saturating_add(MAX_ROSTER_FUTURE_SKEW_SECS) {
+            return Err(RosterError::FutureTimestamp {
+                issued_at: meta.issued_at,
+                now,
+            });
         }
         if let Some(current) = self.current_version {
             if meta.version <= current {
@@ -276,9 +315,15 @@ impl RosterVerifier {
         }
 
         let mut out = Vec::new();
+        let mut seen_nodes: BTreeSet<NodeId> = BTreeSet::new();
         for idx in 0..meta.page_count {
             let page = indexed.get(&idx).ok_or(RosterError::MissingPage(idx))?;
-            out.extend(page.entries.iter().cloned());
+            for entry in &page.entries {
+                if !seen_nodes.insert(entry.node_id) {
+                    return Err(RosterError::DuplicateNode(entry.node_id));
+                }
+                out.push(entry.clone());
+            }
         }
         self.current_version = Some(meta.version);
         Ok(out)

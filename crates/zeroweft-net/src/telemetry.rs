@@ -67,3 +67,56 @@ pub async fn query_ipc_snapshot(_path: &Path) -> io::Result<TunnelStatusSnapshot
         "Unix IPC socket is not supported on this platform",
     ))
 }
+
+/// Safely binds a local Unix domain IPC socket with mode `0600`.
+///
+/// Refuses to delete an existing path unless it is actually a Unix socket
+/// (never unlinks regular files or symlinks). When running under `sudo`,
+/// chowns the socket to `SUDO_UID:SUDO_GID` so the invoking user can run
+/// `zw status` and `zw top` without `sudo`.
+#[cfg(unix)]
+pub fn bind_ipc_listener(path: Option<&Path>) -> Option<tokio::net::UnixListener> {
+    use std::os::unix::fs::{chown, FileTypeExt, PermissionsExt};
+    let path = path?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "refusing to remove non-socket file at IPC socket path"
+                );
+                return None;
+            }
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(path = %path.display(), error = %e, "failed to remove stale IPC socket");
+                return None;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed to stat IPC socket path");
+            return None;
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path).ok()?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if let (Ok(uid_s), Ok(gid_s)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
+        if let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
+            if let Err(e) = chown(path, Some(uid), Some(gid)) {
+                tracing::warn!(
+                    path = %path.display(),
+                    uid,
+                    gid,
+                    error = %e,
+                    "failed to chown IPC socket to SUDO_UID:SUDO_GID"
+                );
+            }
+        }
+    }
+    Some(listener)
+}

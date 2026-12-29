@@ -100,6 +100,10 @@ pub const COOKIE_REPLY_LEN: usize = 1 + 4 + COOKIE_LEN + MAC1_LEN;
 /// Header length of a `PeerRelay` packet: `packet_type (1) + node_id (32)`.
 pub const PEER_RELAY_HEADER_LEN: usize = 1 + 32;
 
+/// Maximum plaintext payload bytes allowed in a `BlocklistGossip` (`0x05`) datagram
+/// so it fits inside a single safe UDP packet without IP fragmentation.
+pub const MAX_GOSSIP_PAYLOAD: usize = 1100;
+
 /// FIPS 203 ML-KEM-768 encapsulation key length in bytes.
 pub const MLKEM768_EK_LEN: usize = 1184;
 

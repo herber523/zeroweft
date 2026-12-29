@@ -234,8 +234,13 @@ impl SessionEngine {
         &mut self,
         list: &crate::blocklist::SignedBlocklist,
     ) -> Result<Vec<u8>, CoreError> {
-        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
         let payload = list.encode();
+        if payload.len() > crate::wire::MAX_GOSSIP_PAYLOAD {
+            return Err(CoreError::InvalidWire(
+                "blocklist gossip payload exceeds MAX_GOSSIP_PAYLOAD",
+            ));
+        }
+        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
         slot.keys.encrypt_with_header(
             |idx, ctr| DataFrameHeader::encode_with_type(PacketType::BlocklistGossip, idx, ctr),
             &payload,
@@ -475,6 +480,9 @@ impl SessionEngine {
         };
         slot.replay.accept(hdr.counter);
         let event = if packet[0] == PacketType::BlocklistGossip as u8 {
+            if plaintext.len() > crate::wire::MAX_GOSSIP_PAYLOAD {
+                return ReceiveOutcome::silent();
+            }
             ReceiveEvent::BlocklistGossip(plaintext)
         } else {
             ReceiveEvent::Data(plaintext)

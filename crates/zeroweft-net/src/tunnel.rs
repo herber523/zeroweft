@@ -82,7 +82,7 @@ pub fn lookup_backoff_for_failures(failures: u32, base_interval: Duration) -> Du
 pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 
 const MAX_REASSEMBLERS: usize = 256;
-const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 32;
+const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
@@ -505,7 +505,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         // Bind optional local Unix IPC socket (mode 0600) for live `zw status` / `zw top`.
         #[cfg(unix)]
-        let ipc_listener = bind_ipc_listener(self.ipc_socket_path.as_deref());
+        let ipc_listener = crate::telemetry::bind_ipc_listener(self.ipc_socket_path.as_deref());
         #[cfg(not(unix))]
         let ipc_listener = ();
 
@@ -1249,21 +1249,6 @@ fn unix_now_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
-}
-
-#[cfg(unix)]
-fn bind_ipc_listener(path: Option<&std::path::Path>) -> Option<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = path?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
-    let _ = std::fs::remove_file(path);
-    let listener = tokio::net::UnixListener::bind(path).ok()?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Some(listener)
 }
 
 #[cfg(unix)]
