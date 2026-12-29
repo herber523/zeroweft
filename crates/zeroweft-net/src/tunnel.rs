@@ -49,6 +49,32 @@ pub const DEFAULT_PERIODIC_REPUBLISH_INTERVAL: Duration = Duration::from_secs(30
 /// Default cooldown rate-limiting STUN/publish bursts when multiple peers go stale.
 pub const DEFAULT_REPUBLISH_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Default maximum age for accepted `PeerAnnouncement` records.
+pub const DEFAULT_MAX_ANNOUNCEMENT_AGE: Duration = Duration::from_secs(900);
+
+/// Maximum allowed future clock skew for accepted `PeerAnnouncement` records.
+pub const MAX_ANNOUNCEMENT_FUTURE_SKEW: Duration = Duration::from_secs(120);
+
+/// Minimum and maximum exponential backoff for failed discovery lookups.
+pub const LOOKUP_BACKOFF_MIN: Duration = Duration::from_secs(5);
+pub const LOOKUP_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Returns `true` if `ann_ts` is within `[now - max_age, now + 120s]`.
+pub fn is_announcement_fresh(ann_ts: u64, now_secs: u64, max_age_secs: u64) -> bool {
+    let max_future = now_secs.saturating_add(MAX_ANNOUNCEMENT_FUTURE_SKEW.as_secs());
+    ann_ts <= max_future && now_secs.saturating_sub(ann_ts) <= max_age_secs
+}
+
+/// Computes exponential backoff duration for failed lookups: 5s -> 10s -> 20s -> 40s -> 60s.
+pub fn lookup_backoff_for_failures(failures: u32, base_interval: Duration) -> Duration {
+    if failures == 0 {
+        return base_interval;
+    }
+    let exp = failures.saturating_sub(1).min(4);
+    let secs = LOOKUP_BACKOFF_MIN.as_secs().saturating_mul(1u64 << exp);
+    Duration::from_secs(secs.min(LOOKUP_BACKOFF_MAX.as_secs()))
+}
+
 const MAX_REASSEMBLERS: usize = 256;
 const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
@@ -66,6 +92,7 @@ pub struct TunnelConfig {
     pub stale_peer_timeout: Duration,
     pub periodic_republish_interval: Duration,
     pub republish_cooldown: Duration,
+    pub max_announcement_age: Duration,
     pub announce_addrs: Vec<SocketAddr>,
     pub enable_stun: bool,
     pub endpoint_cache_path: Option<PathBuf>,
@@ -87,6 +114,7 @@ impl TunnelConfig {
             stale_peer_timeout: DEFAULT_STALE_PEER_TIMEOUT,
             periodic_republish_interval: DEFAULT_PERIODIC_REPUBLISH_INTERVAL,
             republish_cooldown: DEFAULT_REPUBLISH_COOLDOWN,
+            max_announcement_age: DEFAULT_MAX_ANNOUNCEMENT_AGE,
             announce_addrs: Vec::new(),
             enable_stun: false,
             endpoint_cache_path: None,
@@ -164,6 +192,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     stale_peer_timeout: Duration,
     periodic_republish_interval: Duration,
     republish_cooldown: Duration,
+    max_announcement_age: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
     relay: Option<RelayClient>,
@@ -230,6 +259,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             stale_peer_timeout: config.stale_peer_timeout,
             periodic_republish_interval: config.periodic_republish_interval,
             republish_cooldown: config.republish_cooldown,
+            max_announcement_age: config.max_announcement_age,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
             relay: None,
@@ -624,18 +654,33 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 continue;
             }
 
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
             let needs_lookup = self.peers.get(&node_id).is_some_and(|p| {
+                let wait = lookup_backoff_for_failures(p.lookup_failures, self.discovery_interval);
                 !p.engine.is_established()
                     && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
                     && p.last_discovery_lookup
-                        .is_none_or(|t| now.duration_since(t) >= self.discovery_interval)
+                        .is_none_or(|t| now.duration_since(t) >= wait)
             });
             if needs_lookup {
                 if let Some(peer) = self.peers.get_mut(&node_id) {
                     peer.last_discovery_lookup = Some(now);
                 }
+                let mut accepted = false;
                 if let Ok(Some(ann)) = self.discovery.lookup(&node_id).await {
-                    if ann.verify(&node_id) {
+                    let fresh = is_announcement_fresh(
+                        ann.timestamp,
+                        now_secs,
+                        self.max_announcement_age.as_secs(),
+                    );
+                    let newer = self
+                        .peers
+                        .get(&node_id)
+                        .is_some_and(|p| p.last_announcement_ts.is_none_or(|t| ann.timestamp > t));
+                    if ann.verify(&node_id) && fresh && newer {
                         println!(
                             "discovery: lookup {} found {} candidate(s): {:?}",
                             hex::encode(&node_id[..4]),
@@ -644,7 +689,15 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         );
                         if let Some(peer) = self.peers.get_mut(&node_id) {
                             peer.candidate_endpoints = ann.addrs;
+                            peer.last_announcement_ts = Some(ann.timestamp);
+                            peer.lookup_failures = 0;
                         }
+                        accepted = true;
+                    }
+                }
+                if !accepted {
+                    if let Some(peer) = self.peers.get_mut(&node_id) {
+                        peer.lookup_failures = peer.lookup_failures.saturating_add(1);
                     }
                 }
             }

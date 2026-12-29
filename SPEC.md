@@ -1,0 +1,149 @@
+# zeroweft Wire & Cryptographic Specification (v1)
+
+All multi-byte integers are encoded in **big-endian (network byte order)**.
+
+## 1. Identity & Deterministic Virtual Addressing
+
+Each node holds a single 32-byte Ed25519 signing seed:
+
+- **`NodeID` (32 B):** Ed25519 verifying key bytes.
+- **Static X25519 secret (32 B):** `signing_key.to_scalar_bytes()`.
+- **Static X25519 public (32 B):** `verifying_key.to_montgomery().to_bytes()`.
+- **Deterministic IPv4 (`100.64.0.0/10`):** `d = BLAKE3("zeroweft-v1-ipv4" || node_id)` -> `100.(64 + (d[0] & 0x3f)).d[1].clamp(d[2], 1..=254)`.
+- **Deterministic IPv6 (`fd7a::/16`):** `d = BLAKE3("zeroweft-v1-ipv6" || node_id)` -> `fd7a || d[0..14]`.
+
+## 2. Top-Level UDP Framing
+
+| Type Byte | Name | Purpose |
+| --- | --- | --- |
+| `0x01` | `HandshakeChunk` | Fragmented handshake message (`<= 1000 B` payload) |
+| `0x02` | `DataFrame` | Encrypted L3 IP packet (1:1, no chunking) |
+| `0x03` | `Keepalive` | Session liveness probe (`13 B`) |
+
+### `HandshakeChunk` (`0x01`)
+
+```text
+Offset  Size      Field
+0       1         packet_type = 0x01
+1       2         msg_id (u16 BE)
+3       1         idx (u8, 0-based)
+4       1         total (u8)
+5       1..=1000  payload
+```
+
+## 3. Logical Handshake Messages (reassembled)
+
+### `HS_INIT` (`msg_type = 0x01`, total = `1373 B`)
+
+Split into 2 UDP datagrams: `1005 B` + `378 B`.
+
+```text
+Offset  Size   Field
+0       1      msg_type = 0x01
+1       4      sender_index (u32 BE)
+5       32     initiator_node_id (Ed25519 pubkey)
+37      32     initiator_static_x25519
+69      32     ephemeral_x25519
+101     1184   mlkem_ek (ML-KEM-768 / FIPS 203 encapsulation key)
+1285    8      timestamp_ms (u64 BE, strictly monotonic per peer)
+1293    64     signature (Ed25519 by initiator)
+1357    16     mac1 (BLAKE3 keyed MAC under responder NodeID)
+```
+
+- **Signature payload:** `BLAKE3("zeroweft-v1-hs-init-sig" || responder_node_id || HS_INIT[0..1293])`.
+  Binds both static `NodeID`s, `sender_index`, `ephemeral_x25519`, `mlkem_ek`, and `timestamp_ms`.
+- **MAC1:** `BLAKE3_keyed(key = BLAKE3("zeroweft-v1-mac1" || responder_node_id), msg = HS_INIT[0..1357])[0..16]`.
+- **Replay protection:** After MAC1, identity, and signature verification succeed, the responder requires `timestamp_ms > last_hs_ts` for that peer.
+
+### `HS_RESP` (`msg_type = 0x02`, total = `1241 B`)
+
+Split into 2 UDP datagrams: `1005 B` + `246 B`.
+
+```text
+Offset  Size   Field
+0       1      msg_type = 0x02
+1       4      sender_index (u32 BE)
+5       4      receiver_index (u32 BE, initiator's sender_index)
+9       32     responder_node_id (Ed25519 pubkey)
+41      32     ephemeral_x25519
+73      1088   mlkem_ct (ML-KEM-768 / FIPS 203 ciphertext)
+1161    64     signature (Ed25519 by responder)
+1225    16     mac1 (BLAKE3 keyed MAC under initiator NodeID)
+```
+
+- **Signature payload:** `BLAKE3("zeroweft-v1-hs-resp-sig" || HS_INIT[0..1357] || HS_RESP[0..1161])`.
+  Binds the full `HS_INIT` and `HS_RESP` transcript.
+- **MAC1:** `BLAKE3_keyed(key = BLAKE3("zeroweft-v1-mac1" || initiator_node_id), msg = HS_RESP[0..1225])[0..16]`.
+
+### Session Key KDF
+
+```text
+okm[0..64] = BLAKE3_derive_key(
+    context = "zeroweft-v1-session-keys",
+    input   = x25519_ephemeral (32 B)
+           || x25519_static    (32 B)
+           || mlkem_shared     (32 B)
+           || HS_INIT[0..1357]
+           || HS_RESP[0..1225]
+)
+initiator_to_responder_key = okm[0..32]
+responder_to_initiator_key = okm[32..64]
+```
+
+All shared secrets and intermediate `okm` buffers are wiped via `zeroize`.
+
+## 4. Data Plane
+
+### `DataFrame` (`0x02`, overhead = `29 B`)
+
+```text
+Offset  Size   Field
+0       1      packet_type = 0x02
+1       4      receiver_index (u32 BE)
+5       8      counter (u64 BE)
+13      N+16   ChaCha20Poly1305 ciphertext + 16 B tag
+```
+
+- **Nonce (12 B):** `[0, 0, 0, 0] || counter.to_be_bytes()`.
+- **AAD (13 B):** `DataFrame[0..13]`.
+- **Anti-replay:** 64-bit sliding window; `check(counter)` runs before AEAD verify and `accept(counter)` commits only after authentication succeeds.
+
+### `Keepalive` (`0x03`, total = `13 B`)
+
+```text
+Offset  Size   Field
+0       1      packet_type = 0x03
+1       4      receiver_index (u32 BE)
+5       8      counter (u64 BE)
+```
+
+## 5. `SignedBlocklist`
+
+```text
+Offset  Size     Field
+0       8        version (u64 BE, strictly monotonic)
+8       8        issued_at (u64 BE, Unix seconds)
+16      4        count (u32 BE, <= 4096)
+20      32*count revoked_nodes (NodeID[])
+end-64  64       signature (Ed25519 by admin)
+```
+
+- **Signature payload:** `"zeroweft-v1-blocklist" || version || issued_at || count || revoked_nodes...`.
+
+## 6. `PeerAnnouncement` & Encrypted Envelope
+
+```text
+Offset  Size    Field
+0       1       version = 1
+1       8       timestamp (u64 BE, Unix seconds)
+9       1       addr_count (0..=8)
+10      var     addr entries: family (4|6) || ip (4 B | 16 B) || port (2 B BE)
+end-64  64      signature (Ed25519 over "zeroweft-v1-announce" || preceding bytes)
+```
+
+- Plain worst-case (8 IPv6 addresses): `226 B`.
+- Encrypted envelope (when `network_secret` is configured):
+  `[0x5A, 0x57] || nonce (12 B) || ChaCha20Poly1305(key = BLAKE3_derive_key("zeroweft-announce-aead-v1", network_secret), aad = [0x5A, 0x57], msg = PeerAnnouncement)`.
+  Worst-case size: `256 B` (well under BEP 44's `1000 B` cap).
+- Nostr `d`/`t` blinded tag (when `network_secret` is set):
+  `hex(BLAKE3_keyed(network_secret, node_id)[0..16])` (32 hex chars).

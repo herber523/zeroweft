@@ -20,9 +20,9 @@ use zeroweft_net::{
 use zeroweft_tun::{RealTun, TunConfig};
 
 use crate::config::{
-    decode_key32, endpoint_cache_path, load_blocklist, load_config, parse_admin_pubkey,
-    parse_identity, parse_network_secret, parse_peers, resolve_addresses, resolve_config_path,
-    resolve_listen_port, set_private_permissions,
+    check_ipv4_collisions, decode_key32, endpoint_cache_path, load_blocklist, load_config,
+    parse_admin_pubkey, parse_identity, parse_network_secret, parse_peers, resolve_addresses,
+    resolve_config_path, resolve_listen_port, set_private_permissions,
 };
 
 #[derive(Parser)]
@@ -252,6 +252,18 @@ fn cmd_add(
         }
     }
 
+    let existing_identity = parse_identity(&cfg.interface)?;
+    let local_addrs = resolve_addresses(&cfg.interface, &existing_identity);
+    let mut all_peers = parse_peers(&cfg.peer)?;
+    let peer_ipv4 = derive_node_ipv4(&node_id);
+    all_peers.push(zeroweft_net::PeerSpec {
+        node_id,
+        x25519_public: derive_x25519_public_from_ed25519(&node_id).unwrap(),
+        allowed_ips: vec![ipnet::IpNet::from(std::net::IpAddr::V4(peer_ipv4))],
+        endpoint,
+    });
+    check_ipv4_collisions(&local_addrs, &all_peers)?;
+
     let mut block = format!("\n[[peer]]\npublic_key = \"{normalized}\"\n");
     if let Some(ref alias) = name {
         block.push_str(&format!("name = \"{}\"\n", alias.replace('"', "\\\"")));
@@ -311,6 +323,7 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
     let addresses = resolve_addresses(&cfg.interface, &identity);
     let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;
+    check_ipv4_collisions(&addresses, &peers)?;
     let cache_path = endpoint_cache_path(&config_path);
 
     let tun = RealTun::create(&TunConfig {
@@ -492,6 +505,7 @@ fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
     let addresses = resolve_addresses(&cfg.interface, &identity);
     let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;
+    check_ipv4_collisions(&addresses, &peers)?;
     let cache_path = endpoint_cache_path(&config_path);
     let cache = EndpointCache::load(&cache_path).unwrap_or_default();
 

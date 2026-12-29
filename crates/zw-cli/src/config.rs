@@ -226,3 +226,82 @@ pub fn decode_key32(value: &str, field: &str) -> Result<[u8; 32], String> {
         .try_into()
         .map_err(|_| format!("{field} must be exactly 32 bytes (64 hex chars)"))
 }
+
+/// Checks whether any two distinct peers (or a peer and the local interface) map to
+/// the same IPv4 address (especially in the deterministic `100.64.0.0/10` range).
+pub fn check_ipv4_collisions(local_addrs: &[IpNet], peers: &[PeerSpec]) -> Result<(), String> {
+    use std::collections::HashMap;
+    let mut seen: HashMap<std::net::Ipv4Addr, String> = HashMap::new();
+
+    for addr in local_addrs {
+        if let IpNet::V4(v4) = addr {
+            seen.insert(v4.addr(), "local interface".to_string());
+        }
+    }
+
+    for peer in peers {
+        let label = format!("peer {}", hex::encode(&peer.node_id[..4]));
+        for net in &peer.allowed_ips {
+            if let IpNet::V4(v4) = net {
+                let ip = v4.addr();
+                if let Some(prev) = seen.get(&ip) {
+                    if prev != &label {
+                        return Err(format!(
+                            "IPv4 collision detected on {ip} between {prev} and {label}: \
+                             override `allowed_ips` explicitly in node.toml or use IPv6 ULA (fd7a::/16)"
+                        ));
+                    }
+                } else {
+                    seen.insert(ip, label.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroweft_core::Identity;
+
+    #[test]
+    fn detects_ipv4_collision_between_local_and_peer() {
+        let id = Identity::generate(&mut rand_core::OsRng);
+        let shared_ip: std::net::Ipv4Addr = "100.77.10.5".parse().unwrap();
+        let local = vec![IpNet::V4(Ipv4Net::new(shared_ip, 10).unwrap())];
+        let peers = vec![PeerSpec {
+            node_id: id.node_id(),
+            x25519_public: id.x25519_public(),
+            allowed_ips: vec![IpNet::from(IpAddr::V4(shared_ip))],
+            endpoint: None,
+        }];
+        let err = check_ipv4_collisions(&local, &peers).unwrap_err();
+        assert!(err.contains("IPv4 collision"));
+        assert!(err.contains("allowed_ips"));
+        assert!(err.contains("fd7a::/16"));
+    }
+
+    #[test]
+    fn detects_ipv4_collision_between_two_peers() {
+        let id_a = Identity::generate(&mut rand_core::OsRng);
+        let id_b = Identity::generate(&mut rand_core::OsRng);
+        let shared_ip: std::net::Ipv4Addr = "100.88.1.9".parse().unwrap();
+        let local = vec![IpNet::V4("100.64.0.1/10".parse().unwrap())];
+        let peers = vec![
+            PeerSpec {
+                node_id: id_a.node_id(),
+                x25519_public: id_a.x25519_public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(shared_ip))],
+                endpoint: None,
+            },
+            PeerSpec {
+                node_id: id_b.node_id(),
+                x25519_public: id_b.x25519_public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(shared_ip))],
+                endpoint: None,
+            },
+        ];
+        assert!(check_ipv4_collisions(&local, &peers).is_err());
+    }
+}
