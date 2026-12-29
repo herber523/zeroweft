@@ -26,6 +26,9 @@ pub const MAX_ANNOUNCEMENT_BYTES: usize = 1000;
 /// Default epoch for `network_secret` rotation.
 pub const DEFAULT_NETWORK_EPOCH: u32 = 1;
 
+/// Optional trailing flags byte bit indicating this peer enables `0x06` PeerRelay forwarding.
+pub const ANNOUNCEMENT_FLAG_CAN_RELAY: u8 = 0x01;
+
 const ANNOUNCE_DOMAIN: &[u8] = b"zeroweft-v1-announce";
 const DHT_SALT: &[u8] = b"zeroweft-v1";
 const ADDR_FAMILY_V4: u8 = 4;
@@ -174,27 +177,41 @@ pub struct PeerAnnouncement {
     pub version: u8,
     pub timestamp: u64,
     pub addrs: Vec<SocketAddr>,
+    pub can_relay: bool,
     pub signature: [u8; 64],
 }
 
 impl PeerAnnouncement {
-    /// Creates and signs a new announcement. Truncates `addrs` to [`MAX_ANNOUNCEMENT_ADDRS`].
-    pub fn sign(identity: &Identity, timestamp: u64, mut addrs: Vec<SocketAddr>) -> Self {
+    /// Creates and signs a new announcement with `can_relay = false` (v0.3.2 wire format).
+    /// Truncates `addrs` to [`MAX_ANNOUNCEMENT_ADDRS`].
+    pub fn sign(identity: &Identity, timestamp: u64, addrs: Vec<SocketAddr>) -> Self {
+        Self::sign_with_flags(identity, timestamp, addrs, false)
+    }
+
+    /// Creates and signs a new announcement with explicit capability flags.
+    /// When `can_relay` is `false`, the encoded bytes match v0.3.2 exactly.
+    pub fn sign_with_flags(
+        identity: &Identity,
+        timestamp: u64,
+        mut addrs: Vec<SocketAddr>,
+        can_relay: bool,
+    ) -> Self {
         addrs.truncate(MAX_ANNOUNCEMENT_ADDRS);
-        let unsigned = encode_unsigned(ANNOUNCEMENT_VERSION, timestamp, &addrs);
+        let unsigned = encode_unsigned(ANNOUNCEMENT_VERSION, timestamp, &addrs, can_relay);
         let payload = signing_payload(&unsigned);
         let signature = identity.sign_bytes(&payload);
         Self {
             version: ANNOUNCEMENT_VERSION,
             timestamp,
             addrs,
+            can_relay,
             signature,
         }
     }
 
     /// Encodes the announcement into compact big-endian binary format.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = encode_unsigned(self.version, self.timestamp, &self.addrs);
+        let mut out = encode_unsigned(self.version, self.timestamp, &self.addrs, self.can_relay);
         out.extend_from_slice(&self.signature);
         debug_assert!(out.len() <= MAX_ANNOUNCEMENT_BYTES);
         out
@@ -276,32 +293,39 @@ impl PeerAnnouncement {
             addrs.push(SocketAddr::new(ip, port));
         }
 
-        if off + 64 != raw.len() {
+        let can_relay = if off + 64 == raw.len() {
+            false
+        } else if off + 1 + 64 == raw.len() {
+            let flags = raw[off];
+            off += 1;
+            (flags & ANNOUNCEMENT_FLAG_CAN_RELAY) != 0
+        } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "announcement length mismatch",
             ));
-        }
+        };
         let signature: [u8; 64] = raw[off..off + 64].try_into().unwrap();
 
         Ok(Self {
             version,
             timestamp,
             addrs,
+            can_relay,
             signature,
         })
     }
 
     /// Verifies the Ed25519 signature against the advertiser's `NodeId`.
     pub fn verify(&self, node_id: &NodeId) -> bool {
-        let unsigned = encode_unsigned(self.version, self.timestamp, &self.addrs);
+        let unsigned = encode_unsigned(self.version, self.timestamp, &self.addrs, self.can_relay);
         let payload = signing_payload(&unsigned);
         verify_bytes(node_id, &payload, &self.signature)
     }
 }
 
-fn encode_unsigned(version: u8, timestamp: u64, addrs: &[SocketAddr]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 8 + 1 + addrs.len() * 19 + 64);
+fn encode_unsigned(version: u8, timestamp: u64, addrs: &[SocketAddr], can_relay: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 8 + 1 + addrs.len() * 19 + usize::from(can_relay) + 64);
     out.push(version);
     out.extend_from_slice(&timestamp.to_be_bytes());
     out.push(addrs.len() as u8);
@@ -317,6 +341,9 @@ fn encode_unsigned(version: u8, timestamp: u64, addrs: &[SocketAddr]) -> Vec<u8>
             }
         }
         out.extend_from_slice(&addr.port().to_be_bytes());
+    }
+    if can_relay {
+        out.push(ANNOUNCEMENT_FLAG_CAN_RELAY);
     }
     out
 }

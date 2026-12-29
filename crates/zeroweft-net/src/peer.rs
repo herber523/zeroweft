@@ -35,6 +35,8 @@ pub struct PeerEntry {
     pub endpoint: Option<SocketAddr>,
     pub relay_peer: Option<NodeId>,
     pub learned_relay_peer: Option<NodeId>,
+    /// Whether this peer advertised `can_relay` (`0x06` PeerRelay forwarding) via discovery.
+    pub can_relay: bool,
     pub candidate_endpoints: Vec<SocketAddr>,
     pub engine: SessionEngine,
     pub last_handshake_attempt: Option<Instant>,
@@ -151,6 +153,7 @@ impl PeerTable {
                     endpoint: spec.endpoint,
                     relay_peer: None,
                     learned_relay_peer: None,
+                    can_relay: false,
                     candidate_endpoints: Vec::new(),
                     engine,
                     last_handshake_attempt: None,
@@ -234,6 +237,7 @@ impl PeerTable {
                     endpoint: None,
                     relay_peer: None,
                     learned_relay_peer: None,
+                    can_relay: false,
                     candidate_endpoints: Vec::new(),
                     engine,
                     last_handshake_attempt: None,
@@ -364,6 +368,7 @@ impl PeerTable {
             entry.cookie_received_at = None;
             entry.path_suspect_since = None;
             entry.last_path_recovery_attempt = None;
+            entry.can_relay = false;
             entry.engine.set_cookie(None);
         }
         self.index_map.retain(|_, id| *id != node_id);

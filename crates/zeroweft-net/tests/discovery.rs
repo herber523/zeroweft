@@ -75,6 +75,28 @@ fn peer_announcement_roundtrip_signature_and_size_invariant() {
     let mut bad = mixed_dec;
     bad.timestamp += 1;
     assert!(!bad.verify(&id.node_id()));
+
+    // Backwards-compatible `can_relay` flag:
+    // - `can_relay = false` stays 226 B (exact v0.3.2 wire layout).
+    // - `can_relay = true` adds 1 trailing flags byte (227 B worst-case), covered by signature.
+    let v4 = vec![SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        51877,
+    )];
+    let no_relay = PeerAnnouncement::sign(&id, 1_700_000_001, v4.clone());
+    let yes_relay = PeerAnnouncement::sign_with_flags(&id, 1_700_000_001, v4, true);
+    let no_bytes = no_relay.encode();
+    let yes_bytes = yes_relay.encode();
+    assert_eq!(yes_bytes.len(), no_bytes.len() + 1);
+    assert!(!PeerAnnouncement::decode(&no_bytes).unwrap().can_relay);
+    let dec_yes = PeerAnnouncement::decode(&yes_bytes).unwrap();
+    assert!(dec_yes.can_relay);
+    assert!(dec_yes.verify(&id.node_id()));
+
+    // Stripping/flipping can_relay breaks Ed25519 signature verification.
+    let mut flipped = dec_yes;
+    flipped.can_relay = false;
+    assert!(!flipped.verify(&id.node_id()));
 }
 
 #[tokio::test]

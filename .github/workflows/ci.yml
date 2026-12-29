@@ -113,9 +113,10 @@ jobs:
       - name: Fuzz roster parser
         run: cargo fuzz run fuzz_roster_parse --fuzz-dir fuzz -- -max_total_time=10
 
-  # Stage 3: slowest arm64 queue — only after Linux and NAT Matrix pass
+  # Stage 3: slowest arm64 queue — run on main pushes and manual dispatch (skip PRs)
   test-macos:
     name: Test & Lint (macos-latest)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: [test-linux, nat-matrix]
     runs-on: macos-latest
     steps:

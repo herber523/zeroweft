@@ -162,10 +162,11 @@ Offset  Size    Field
 1       8       timestamp (u64 BE, Unix seconds)
 9       1       addr_count (0..=8)
 10      var     addr entries: family (4|6) || ip (4 B | 16 B) || port (2 B BE)
+opt     0|1     optional trailing flags byte (omitted when 0 for v0.3.2 compatibility; bit `0x01` = `can_relay`)
 end-64  64      signature (Ed25519 over "zeroweft-v1-announce" || preceding bytes)
 ```
 
-- Plain worst-case (8 IPv6 addresses): `226 B`.
+- Plain worst-case (8 IPv6 addresses + flags byte): `227 B`.
 - Encrypted envelope (when `network_secret` is configured):
   `[0x5A, 0x57] || nonce (12 B) || ChaCha20Poly1305(key = BLAKE3_derive_key("zeroweft-announce-aead-v1", network_secret), aad = [0x5A, 0x57], msg = PeerAnnouncement)`.
   Worst-case size: `256 B` (well under BEP 44's `1000 B` cap).
