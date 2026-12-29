@@ -1,13 +1,26 @@
 //! Admin-signed peer revocation manifest (`SignedBlocklist`) with anti-rollback.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 use crate::crypto::{Identity, NodeId};
+use crate::wire::MAX_GOSSIP_PAYLOAD;
 use crate::CoreError;
 
 const BLOCKLIST_DOMAIN: &[u8] = b"zeroweft-v1-blocklist";
+
+/// Leading magic byte identifying a paginated `BlocklistGossip` frame.
+pub const GOSSIP_PAGE_MAGIC: u8 = 0x01;
+
+/// Header length of a paginated `BlocklistGossip` frame:
+/// `magic (1) + version (8) + page_idx (2) + page_total (2)`.
+pub const GOSSIP_PAGE_HEADER_LEN: usize = 1 + 8 + 2 + 2;
+
+/// Maximum encoded blocklist bytes carried per gossip page (`<= MAX_GOSSIP_PAYLOAD`).
+pub const MAX_GOSSIP_CHUNK_DATA: usize = MAX_GOSSIP_PAYLOAD - GOSSIP_PAGE_HEADER_LEN;
+
+const MAX_PENDING_GOSSIP_VERSIONS: usize = 8;
 
 /// Maximum number of revoked nodes accepted in a single decoded blocklist.
 pub const MAX_REVOKED_NODES: usize = 4096;
@@ -121,6 +134,85 @@ impl SignedBlocklist {
             revoked_nodes,
             signature,
         })
+    }
+
+    /// Splits the encoded blocklist into paginated gossip payloads, each strictly
+    /// `<= MAX_GOSSIP_PAYLOAD` (1100 bytes), framed with `(version, page_idx, page_total)`.
+    pub fn encode_gossip_pages(&self) -> Vec<Vec<u8>> {
+        let raw = self.encode();
+        let slices: Vec<&[u8]> = raw.chunks(MAX_GOSSIP_CHUNK_DATA).collect();
+        let page_total = slices.len() as u16;
+        slices
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slice)| {
+                let mut page = Vec::with_capacity(GOSSIP_PAGE_HEADER_LEN + slice.len());
+                page.push(GOSSIP_PAGE_MAGIC);
+                page.extend_from_slice(&self.version.to_be_bytes());
+                page.extend_from_slice(&(idx as u16).to_be_bytes());
+                page.extend_from_slice(&page_total.to_be_bytes());
+                page.extend_from_slice(slice);
+                debug_assert!(page.len() <= MAX_GOSSIP_PAYLOAD);
+                page
+            })
+            .collect()
+    }
+}
+
+/// Bounded reassembler for paginated `BlocklistGossip` frames.
+#[derive(Debug, Default, Clone)]
+pub struct BlocklistGossipReassembler {
+    pending: BTreeMap<u64, (u16, BTreeMap<u16, Vec<u8>>)>,
+}
+
+impl BlocklistGossipReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a single gossip plaintext payload (`<= MAX_GOSSIP_PAYLOAD`).
+    ///
+    /// Supports both paginated frames (`[0x01][version][idx][total][data]`) and
+    /// legacy single-frame unpaged `SignedBlocklist` payloads.
+    pub fn insert(&mut self, payload: &[u8]) -> Option<SignedBlocklist> {
+        if payload.len() > MAX_GOSSIP_PAYLOAD {
+            return None;
+        }
+        if payload.first() != Some(&GOSSIP_PAGE_MAGIC) || payload.len() <= GOSSIP_PAGE_HEADER_LEN {
+            return SignedBlocklist::decode(payload).ok();
+        }
+        let version = u64::from_be_bytes(payload[1..9].try_into().ok()?);
+        let page_idx = u16::from_be_bytes(payload[9..11].try_into().ok()?);
+        let page_total = u16::from_be_bytes(payload[11..13].try_into().ok()?);
+        if page_total == 0 || page_idx >= page_total {
+            return None;
+        }
+        let data = &payload[GOSSIP_PAGE_HEADER_LEN..];
+
+        if !self.pending.contains_key(&version) && self.pending.len() >= MAX_PENDING_GOSSIP_VERSIONS
+        {
+            if let Some(oldest) = self.pending.keys().next().copied() {
+                self.pending.remove(&oldest);
+            }
+        }
+        let entry = self
+            .pending
+            .entry(version)
+            .or_insert_with(|| (page_total, BTreeMap::new()));
+        if entry.0 != page_total {
+            return None;
+        }
+        entry.1.insert(page_idx, data.to_vec());
+        if entry.1.len() < usize::from(page_total) {
+            return None;
+        }
+
+        let (_, pages) = self.pending.remove(&version)?;
+        let mut full = Vec::new();
+        for idx in 0..page_total {
+            full.extend_from_slice(pages.get(&idx)?);
+        }
+        SignedBlocklist::decode(&full).ok()
     }
 }
 

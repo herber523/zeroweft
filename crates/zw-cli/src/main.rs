@@ -22,8 +22,9 @@ use zeroweft_tun::{RealTun, TunConfig};
 
 use crate::config::{
     check_ipv4_collisions, decode_key32, endpoint_cache_path, load_blocklist, load_config,
-    parse_admin_pubkey, parse_identity, parse_network_secret, parse_peers, parse_relay_peers,
-    resolve_addresses, resolve_config_path, resolve_listen_port, set_private_permissions,
+    load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity, parse_network_secret,
+    parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
+    set_private_permissions,
 };
 
 #[derive(Parser)]
@@ -496,11 +497,25 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
         peers.len()
     );
 
+    let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
+    let node_cert = load_node_cert(&cfg.discovery)?;
+    if let (Some(ref admin_pk), Some(ref cert)) = (admin_pubkey, &node_cert) {
+        if cert.node_id != identity.node_id() {
+            return Err("local node_cert does not match interface NodeID".to_string());
+        }
+        if !cert.verify(admin_pk, unix_now()) {
+            return Err("local node_cert is invalid or expired".to_string());
+        }
+    }
+    let roster = load_roster_bundle(&cfg.discovery)?;
+
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
     tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
-    tunnel_cfg.admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
+    tunnel_cfg.admin_pubkey = admin_pubkey;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
+    tunnel_cfg.node_cert = node_cert;
+    tunnel_cfg.roster = roster;
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
     tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;
     tunnel_cfg.relay_peers = parse_relay_peers(&cfg.peer)?;

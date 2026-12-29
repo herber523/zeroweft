@@ -5,7 +5,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use ipnet::IpNet;
-use zeroweft_core::{derive_node_ipv6, Identity, NodeId, PeerConfig, SessionEngine};
+use zeroweft_core::{
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeCert,
+    NodeId, PeerConfig, RosterError, RosterMeta, RosterPage, RosterVerifier, SessionEngine,
+};
 
 /// Static peer configuration passed into [`Tunnel`](crate::Tunnel).
 #[derive(Debug, Clone)]
@@ -79,6 +82,7 @@ impl PeerEntry {
 
 /// Stores configured peers, O(1) session-index reverse mapping, and L3 CIDR routes.
 pub struct PeerTable {
+    local_identity: Identity,
     peers: HashMap<NodeId, PeerEntry>,
     index_map: HashMap<u32, NodeId>,
 }
@@ -133,9 +137,91 @@ impl PeerTable {
             );
         }
         Self {
+            local_identity: identity.clone(),
             peers,
             index_map: HashMap::new(),
         }
+    }
+
+    /// Verifies a peer's admin-signed [`NodeCert`] matches `expected_node_id` and is unexpired.
+    pub fn verify_peer_cert(
+        cert: &NodeCert,
+        admin_pubkey: &NodeId,
+        expected_node_id: &NodeId,
+        now_secs: u64,
+    ) -> bool {
+        cert.node_id == *expected_node_id && cert.verify(admin_pubkey, now_secs)
+    }
+
+    /// Verifies a paged signed roster via `verifier` (enforcing signature and monotonic
+    /// anti-rollback) and registers all newly discovered roster peers with derived IPv4/IPv6.
+    pub fn sync_from_roster(
+        &mut self,
+        pages: &[RosterPage],
+        meta: &RosterMeta,
+        now_secs: u64,
+        verifier: &mut RosterVerifier,
+    ) -> Result<Vec<NodeId>, RosterError> {
+        let entries = verifier.verify_and_assemble_at(meta, pages, now_secs)?;
+        let self_id = self.local_identity.node_id();
+        let mut added = Vec::new();
+        for entry in entries {
+            if entry.node_id == self_id || self.peers.contains_key(&entry.node_id) {
+                continue;
+            }
+            let Some(x25519_public) = derive_x25519_public_from_ed25519(&entry.node_id) else {
+                continue;
+            };
+            let ipv4 = derive_node_ipv4(&entry.node_id);
+            let ipv6 = derive_node_ipv6(&entry.node_id);
+            let allowed_ips = vec![IpNet::from(IpAddr::V4(ipv4)), IpNet::from(IpAddr::V6(ipv6))];
+            let engine = SessionEngine::new(
+                self.local_identity.clone(),
+                PeerConfig {
+                    node_id: entry.node_id,
+                    x25519_public,
+                },
+            );
+            self.peers.insert(
+                entry.node_id,
+                PeerEntry {
+                    node_id: entry.node_id,
+                    allowed_ips,
+                    endpoint: None,
+                    relay_peer: None,
+                    learned_relay_peer: None,
+                    candidate_endpoints: Vec::new(),
+                    engine,
+                    last_handshake_attempt: None,
+                    last_discovery_lookup: None,
+                    last_announcement_ts: None,
+                    lookup_failures: 0,
+                    last_authenticated_rx: None,
+                    last_rx: None,
+                    last_tx: None,
+                    established_at: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    prev_tx_bytes: 0,
+                    prev_rx_bytes: 0,
+                    tx_bps: 0,
+                    rx_bps: 0,
+                    last_rate_sample: None,
+                    last_rtt_probe_tx: None,
+                    rtt_ms: None,
+                },
+            );
+            added.push(entry.node_id);
+        }
+        Ok(added)
+    }
+
+    /// Removes a peer and clears its indices (used when cert-mode rejects an uncertified peer).
+    pub fn remove_peer(&mut self, node_id: &NodeId) {
+        self.peers.remove(node_id);
+        self.index_map.retain(|_, id| id != node_id);
     }
 
     pub fn get(&self, node_id: &NodeId) -> Option<&PeerEntry> {

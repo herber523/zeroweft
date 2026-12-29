@@ -247,6 +247,25 @@ impl SessionEngine {
         )
     }
 
+    /// Encrypts a `SignedBlocklist` as one or more paginated `BlocklistGossip` (`0x05`)
+    /// frames, each strictly `<= MAX_GOSSIP_PAYLOAD` (1100 bytes).
+    pub fn encrypt_blocklist_gossip_pages(
+        &mut self,
+        list: &crate::blocklist::SignedBlocklist,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
+        let pages = list.encode_gossip_pages();
+        let mut frames = Vec::with_capacity(pages.len());
+        for page in pages {
+            let frame = slot.keys.encrypt_with_header(
+                |idx, ctr| DataFrameHeader::encode_with_type(PacketType::BlocklistGossip, idx, ctr),
+                &page,
+            )?;
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
     /// Produces a `Keepalive` packet for the active session.
     pub fn make_keepalive(&mut self) -> Result<Vec<u8>, CoreError> {
         let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;

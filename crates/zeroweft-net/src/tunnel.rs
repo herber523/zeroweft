@@ -12,8 +12,9 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType,
-    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
+    BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, HandshakeChunk,
+    Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterMeta, RosterPage, RosterVerifier,
+    SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -107,6 +108,9 @@ pub struct TunnelConfig {
     pub ipc_socket_path: Option<PathBuf>,
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
+    pub node_cert: Option<NodeCert>,
+    pub roster: Option<(RosterMeta, Vec<RosterPage>)>,
+    pub peer_certs: HashMap<NodeId, NodeCert>,
     pub relay_url: Option<String>,
     pub enable_peer_relay: bool,
     pub relay_peers: HashMap<NodeId, NodeId>,
@@ -132,6 +136,9 @@ impl TunnelConfig {
             ipc_socket_path: None,
             admin_pubkey: None,
             blocklist: None,
+            node_cert: None,
+            roster: None,
+            peer_certs: HashMap::new(),
             relay_url: None,
             enable_peer_relay: false,
             relay_peers: HashMap::new(),
@@ -213,12 +220,14 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     max_announcement_age: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
     relay_reassemblers: HashMap<NodeId, ChunkReassembler>,
+    gossip_reassemblers: HashMap<NodeId, BlocklistGossipReassembler>,
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     ipc_socket_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
     latest_blocklist: Option<SignedBlocklist>,
@@ -244,7 +253,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         mut config: TunnelConfig,
         discovery: D,
     ) -> Self {
-        let cache = config
+        let mut cache = config
             .endpoint_cache_path
             .as_deref()
             .and_then(|p| EndpointCache::load(p).ok())
@@ -270,6 +279,48 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         let mut peers = PeerTable::new(&config.identity, config.peers);
+
+        // If a signed roster and admin_pubkey are provided, verify and sync roster peers
+        // with anti-rollback floor persisted in EndpointCache.
+        if let (Some(admin_pk), Some((ref meta, ref pages))) = (config.admin_pubkey, &config.roster)
+        {
+            let mut verifier = match cache.get_last_roster_version() {
+                Some(v) => RosterVerifier::with_last_version(admin_pk, v),
+                None => RosterVerifier::new(admin_pk),
+            };
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            match peers.sync_from_roster(pages, meta, now_secs, &mut verifier) {
+                Ok(_) => {
+                    cache.set_last_roster_version(meta.version);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "ignoring invalid or stale signed roster");
+                }
+            }
+        }
+
+        // If cert-mode is enabled (peer_certs provided + admin_pubkey), reject any peer
+        // without a valid, unexpired admin-signed NodeCert.
+        if let Some(admin_pk) = config.admin_pubkey {
+            if !config.peer_certs.is_empty() {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                for node_id in peers.peer_ids() {
+                    let ok = config.peer_certs.get(&node_id).is_some_and(|c| {
+                        PeerTable::verify_peer_cert(c, &admin_pk, &node_id, now_secs)
+                    });
+                    if !ok {
+                        tracing::warn!(peer = %hex::encode(&node_id[..4]), "removing uncertified peer");
+                        peers.remove_peer(&node_id);
+                    }
+                }
+            }
+        }
         // Restore persisted monotonic HS_INIT timestamp floor per peer to prevent
         // replaying pre-restart handshakes.
         for node_id in peers.peer_ids() {
@@ -305,6 +356,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             max_announcement_age: config.max_announcement_age,
             reassemblers: HashMap::new(),
             relay_reassemblers: HashMap::new(),
+            gossip_reassemblers: HashMap::new(),
             ip_chunk_rates: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
@@ -444,11 +496,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 continue;
             }
             if let Some(peer) = self.peers.get_mut(&node_id) {
-                if let Ok(frame) = peer.engine.encrypt_blocklist_gossip(list) {
-                    if let Some(ep) = peer.endpoint {
-                        udp_out.push((ep, frame));
-                    } else if self.relay.is_some() {
-                        relay_out.push((node_id, frame));
+                if let Ok(frames) = peer.engine.encrypt_blocklist_gossip_pages(list) {
+                    for frame in frames {
+                        if let Some(ep) = peer.endpoint {
+                            udp_out.push((ep, frame));
+                        } else if self.relay.is_some() {
+                            relay_out.push((node_id, frame));
+                        }
                     }
                 }
             }
@@ -774,7 +828,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                if let Ok(list) = SignedBlocklist::decode(&bytes) {
+                let reasm = self.gossip_reassemblers.entry(node_id).or_default();
+                if let Some(list) = reasm.insert(&bytes) {
                     if self.apply_blocklist(&list).is_ok() {
                         self.gossip_blocklist().await;
                     }
@@ -1225,7 +1280,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                if let Ok(list) = SignedBlocklist::decode(&bytes) {
+                let reasm = self.gossip_reassemblers.entry(src_node_id).or_default();
+                if let Some(list) = reasm.insert(&bytes) {
                     if self.apply_blocklist(&list).is_ok() {
                         self.gossip_blocklist().await;
                     }
