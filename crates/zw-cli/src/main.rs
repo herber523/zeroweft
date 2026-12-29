@@ -329,6 +329,7 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
     }
 
     if !multi.is_empty() {
+        tunnel_cfg.enable_stun = true;
         let mut tunnel = Tunnel::with_discovery(tun, socket, tunnel_cfg, multi);
         tunnel
             .run(async {

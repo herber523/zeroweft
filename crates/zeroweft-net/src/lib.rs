@@ -6,6 +6,7 @@ pub mod cache;
 pub mod discovery;
 pub mod peer;
 pub mod relay;
+pub mod stun;
 pub mod tunnel;
 
 pub use cache::EndpointCache;
@@ -15,6 +16,10 @@ pub use discovery::{
 };
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{RelayClient, RelayServer};
+pub use stun::{
+    build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
+    DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
+};
 pub use tunnel::{
     bind_dual_stack, map_target_for_socket, normalize_addr, send_udp, Tunnel, TunnelConfig,
     DEFAULT_DISCOVERY_INTERVAL, DEFAULT_HANDSHAKE_RETRY_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL,

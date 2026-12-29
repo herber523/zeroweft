@@ -21,6 +21,7 @@ use crate::cache::EndpointCache;
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 use crate::relay::RelayClient;
+use crate::stun::{discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT};
 
 /// Default keepalive interval for idle established sessions.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -52,6 +53,7 @@ pub struct TunnelConfig {
     pub tick_interval: Duration,
     pub discovery_interval: Duration,
     pub announce_addrs: Vec<SocketAddr>,
+    pub enable_stun: bool,
     pub endpoint_cache_path: Option<PathBuf>,
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
@@ -69,6 +71,7 @@ impl TunnelConfig {
             tick_interval: DEFAULT_TICK_INTERVAL,
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
             announce_addrs: Vec::new(),
+            enable_stun: false,
             endpoint_cache_path: None,
             admin_pubkey: None,
             blocklist: None,
@@ -137,6 +140,8 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     peers: PeerTable,
     discovery: D,
     announce_addrs: Vec<SocketAddr>,
+    enable_stun: bool,
+    reflexive_addr: Option<SocketAddr>,
     last_publish: Option<Instant>,
     discovery_interval: Duration,
     reassemblers: HashMap<SocketAddr, ChunkReassembler>,
@@ -193,6 +198,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             peers,
             discovery,
             announce_addrs: config.announce_addrs,
+            enable_stun: config.enable_stun,
+            reflexive_addr: None,
             last_publish: None,
             discovery_interval: config.discovery_interval,
             reassemblers: HashMap::new(),
@@ -263,6 +270,20 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 if let Ok(client) = RelayClient::connect(url, self.identity.node_id()).await {
                     self.relay = Some(client);
                 }
+            }
+        }
+
+        // Optionally discover external reflexive (IP, Port) via STUN on the bound socket
+        // before the first Discovery::publish so NAT/GCP 1:1 NAT peers advertise reachable endpoints.
+        if self.enable_stun && self.announce_addrs.is_empty() {
+            if let Some(ep) =
+                discover_reflexive_addr(&self.socket, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT)
+                    .await
+            {
+                println!("stun: discovered reflexive endpoint {ep}");
+                self.reflexive_addr = Some(ep);
+            } else {
+                println!("stun: no reflexive endpoint discovered (offline or blocked)");
             }
         }
 
@@ -359,6 +380,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
     }
 
     async fn handle_udp_packet(&mut self, packet: &[u8], src: SocketAddr) {
+        if is_stun_response(packet) {
+            return;
+        }
         let Some(&first) = packet.first() else {
             return;
         };
@@ -487,18 +511,31 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             .last_publish
             .is_none_or(|t| now.duration_since(t) >= self.discovery_interval)
         {
-            let addrs = if !self.announce_addrs.is_empty() {
-                self.announce_addrs.clone()
-            } else {
-                self.socket.local_addr().into_iter().collect()
-            };
+            let mut addrs = Vec::new();
+            if let Some(ref_ep) = self.reflexive_addr {
+                addrs.push(ref_ep);
+            }
+            for &a in &self.announce_addrs {
+                if !addrs.contains(&a) {
+                    addrs.push(a);
+                }
+            }
+            if addrs.is_empty() {
+                if let Ok(local) = self.socket.local_addr() {
+                    if !local.ip().is_unspecified() {
+                        addrs.push(local);
+                    }
+                }
+            }
             if !addrs.is_empty() {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let ann = PeerAnnouncement::sign(&self.identity, ts, addrs);
-                let _ = self.discovery.publish(&self.identity, &ann).await;
+                let ann = PeerAnnouncement::sign(&self.identity, ts, addrs.clone());
+                if self.discovery.publish(&self.identity, &ann).await.is_ok() {
+                    println!("discovery: published {} candidate(s): {addrs:?}", addrs.len());
+                }
             }
             self.last_publish = Some(now);
         }
@@ -525,6 +562,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 }
                 if let Ok(Some(ann)) = self.discovery.lookup(&node_id).await {
                     if ann.verify(&node_id) {
+                        println!(
+                            "discovery: lookup {} found {} candidate(s): {:?}",
+                            hex::encode(&node_id[..4]),
+                            ann.addrs.len(),
+                            ann.addrs
+                        );
                         if let Some(peer) = self.peers.get_mut(&node_id) {
                             peer.candidate_endpoints = ann.addrs;
                         }
