@@ -38,3 +38,17 @@ jobs:
       - uses: taiki-e/install-action@cargo-audit
       - name: Run cargo audit
         run: cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
+
+  fuzz:
+    name: Fuzz Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@cargo-fuzz
+      - name: Fuzz wire parser
+        run: cargo fuzz run fuzz_wire_parse --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz discovery parser
+        run: cargo fuzz run fuzz_discovery_parse --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz blocklist parser
+        run: cargo fuzz run fuzz_blocklist_parse --fuzz-dir fuzz -- -max_total_time=10

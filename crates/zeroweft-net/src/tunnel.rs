@@ -19,12 +19,14 @@ use zeroweft_core::{
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
 use crate::cache::EndpointCache;
+use crate::candidates::{collect_host_candidates, merge_candidates, MAX_HOST_CANDIDATES};
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 use crate::relay::RelayClient;
 use crate::stun::{
     discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
 };
+use crate::upnp::{try_upnp_port_mapping, DEFAULT_UPNP_TIMEOUT};
 
 /// Default keepalive interval for idle established sessions.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -189,6 +191,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     announce_addrs: Vec<SocketAddr>,
     enable_stun: bool,
     reflexive_addr: Option<SocketAddr>,
+    upnp_addr: Option<SocketAddr>,
     last_publish: Option<Instant>,
     last_published_ts: u64,
     discovery_interval: Duration,
@@ -258,6 +261,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             announce_addrs: config.announce_addrs,
             enable_stun: config.enable_stun,
             reflexive_addr: None,
+            upnp_addr: None,
             last_publish: None,
             last_published_ts: 0,
             discovery_interval: config.discovery_interval,
@@ -340,7 +344,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
-        // Optionally discover external reflexive (IP, Port) via STUN on the bound socket
+        // Optionally discover external reflexive (IP, Port) via STUN and best-effort UPnP IGD
         // before the first Discovery::publish so NAT/GCP 1:1 NAT peers advertise reachable endpoints.
         if self.enable_stun && self.announce_addrs.is_empty() {
             if let Some(ep) =
@@ -351,6 +355,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 self.reflexive_addr = Some(ep);
             } else {
                 println!("stun: no reflexive endpoint discovered (offline or blocked)");
+            }
+            if let Ok(local) = self.socket.local_addr() {
+                if let Some(ep) = try_upnp_port_mapping(local.port(), DEFAULT_UPNP_TIMEOUT).await {
+                    println!("upnp: mapped external endpoint {ep}");
+                    self.upnp_addr = Some(ep);
+                }
             }
         }
 
@@ -646,22 +656,20 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     self.reflexive_addr = Some(ep);
                 }
             }
-            let mut addrs = Vec::new();
-            if let Some(ref_ep) = self.reflexive_addr {
-                addrs.push(ref_ep);
-            }
-            for &a in &self.announce_addrs {
-                if !addrs.contains(&a) {
-                    addrs.push(a);
-                }
-            }
-            if addrs.is_empty() {
-                if let Ok(local) = self.socket.local_addr() {
-                    if !local.ip().is_unspecified() {
-                        addrs.push(local);
-                    }
-                }
-            }
+            let host_candidates = if self.announce_addrs.is_empty() {
+                self.socket
+                    .local_addr()
+                    .map(|l| collect_host_candidates(l.port(), MAX_HOST_CANDIDATES))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let addrs = merge_candidates(
+                self.reflexive_addr,
+                self.upnp_addr,
+                &self.announce_addrs,
+                &host_candidates,
+            );
             if !addrs.is_empty() {
                 let now_ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
