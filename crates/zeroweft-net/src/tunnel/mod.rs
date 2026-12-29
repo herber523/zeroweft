@@ -833,8 +833,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     ) {
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
         let mut handshake_completed = false;
+        let mut relay_upgrade_ack: Option<Vec<u8>> = None;
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&node_id) {
+                let promoted_from_relay = peer.endpoint.is_none();
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
                 peer.path_suspect_since = None;
@@ -843,6 +845,15 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     peer.endpoint = Some(src);
                 }
                 self.endpoint_cache.set(node_id, src);
+                // Reply with one authenticated Keepalive when promoting off the relay so the
+                // remote peer also observes our direct UDP path in one RTT instead of waiting
+                // up to keepalive_interval (25s).
+                if promoted_from_relay && outcome.outbound.is_empty() {
+                    if let Ok(ka) = peer.engine.make_keepalive() {
+                        peer.last_tx = Some(now);
+                        relay_upgrade_ack = Some(ka);
+                    }
+                }
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     peer.candidate_endpoints.clear();
@@ -876,6 +887,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
 
         for pkt in outcome.outbound {
             let _ = send_udp(&self.socket, &pkt, src).await;
+        }
+        if let Some(ack) = relay_upgrade_ack {
+            let _ = send_udp(&self.socket, &ack, src).await;
         }
 
         match outcome.event {

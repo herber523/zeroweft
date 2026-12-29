@@ -84,7 +84,9 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     cfg_a.tick_interval = Duration::from_millis(40);
     cfg_a.handshake_retry_interval = Duration::from_millis(80);
     cfg_a.discovery_interval = Duration::from_millis(80);
-    cfg_a.keepalive_interval = Duration::from_secs(60);
+    // Keepalive shorter than stale_peer_timeout so once self-healed the peers
+    // stay alive instead of flapping stale -> handshake -> stale on slow timers.
+    cfg_a.keepalive_interval = Duration::from_millis(120);
     cfg_a.stale_peer_timeout = Duration::from_millis(400);
     cfg_a.republish_cooldown = Duration::from_millis(50);
     cfg_a.periodic_republish_interval = Duration::from_secs(60);
@@ -105,7 +107,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     cfg_b.tick_interval = Duration::from_millis(40);
     cfg_b.handshake_retry_interval = Duration::from_millis(80);
     cfg_b.discovery_interval = Duration::from_millis(80);
-    cfg_b.keepalive_interval = Duration::from_secs(60);
+    cfg_b.keepalive_interval = Duration::from_millis(120);
     cfg_b.stale_peer_timeout = Duration::from_millis(400);
     cfg_b.republish_cooldown = Duration::from_millis(50);
     cfg_b.periodic_republish_interval = Duration::from_secs(60);
