@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use rand_core::{OsRng, RngCore};
 use zeroweft_core::{
@@ -368,14 +370,87 @@ fn cmd_add(
     Ok(())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct EnrollBlob {
-    admin: String,
-    secret: String,
+const ENROLL_URI_PREFIX: &str = "zw://e/";
+const ENROLL_TTL_SECS: u16 = 900;
+const ENROLL_FIXED_LEN: usize = 32 + 32 + 4 + 32 + 16 + 8 + 2 + 1 + 64;
+
+fn encode_enroll_uri(
+    admin: &NodeId,
+    secret: &[u8; 32],
     epoch: u32,
-    delegation: String,
-    enroll_key: String,
-    name: String,
+    enroll_key: &[u8; 32],
+    delegation: &DelegationCert,
+) -> Result<String, String> {
+    let ttl_secs = u16::try_from(delegation.expires_at.saturating_sub(delegation.issued_at))
+        .map_err(|_| "delegation TTL exceeds u16::MAX seconds".to_string())?;
+    let name_bytes = delegation.name.as_bytes();
+    let mut raw = Vec::with_capacity(ENROLL_FIXED_LEN + name_bytes.len());
+    raw.extend_from_slice(admin);
+    raw.extend_from_slice(secret);
+    raw.extend_from_slice(&epoch.to_be_bytes());
+    raw.extend_from_slice(enroll_key);
+    raw.extend_from_slice(&delegation.id);
+    raw.extend_from_slice(&delegation.issued_at.to_be_bytes());
+    raw.extend_from_slice(&ttl_secs.to_be_bytes());
+    raw.push(name_bytes.len() as u8);
+    raw.extend_from_slice(name_bytes);
+    raw.extend_from_slice(&delegation.admin_sig);
+    Ok(format!(
+        "{ENROLL_URI_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(raw)
+    ))
+}
+
+struct DecodedEnroll {
+    admin_id: NodeId,
+    secret: [u8; 32],
+    epoch: u32,
+    enroll_key: [u8; 32],
+    delegation: DelegationCert,
+}
+
+fn decode_enroll_uri(encoded: &str) -> Result<DecodedEnroll, String> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| "invalid enrollment URI base64".to_string())?;
+    if raw.len() < ENROLL_FIXED_LEN {
+        return Err("enrollment URI too short".to_string());
+    }
+    let name_len = raw[126] as usize;
+    if name_len > zeroweft_core::MAX_CERT_NAME_LEN || raw.len() != ENROLL_FIXED_LEN + name_len {
+        return Err("enrollment URI length mismatch".to_string());
+    }
+    let admin_id: NodeId = raw[0..32].try_into().unwrap();
+    let secret: [u8; 32] = raw[32..64].try_into().unwrap();
+    let epoch = u32::from_be_bytes(raw[64..68].try_into().unwrap());
+    let enroll_key: [u8; 32] = raw[68..100].try_into().unwrap();
+    let id: [u8; 16] = raw[100..116].try_into().unwrap();
+    let issued_at = u64::from_be_bytes(raw[116..124].try_into().unwrap());
+    let ttl_secs = u16::from_be_bytes(raw[124..126].try_into().unwrap());
+    if ttl_secs == 0 {
+        return Err("enrollment URI has zero TTL".to_string());
+    }
+    let name = std::str::from_utf8(&raw[127..127 + name_len])
+        .map_err(|_| "enrollment URI name is not valid UTF-8".to_string())?
+        .to_string();
+    let sig_off = 127 + name_len;
+    let admin_sig: [u8; 64] = raw[sig_off..sig_off + 64].try_into().unwrap();
+    let enroll_pubkey = Identity::from_ed25519_bytes(enroll_key).node_id();
+    let delegation = DelegationCert {
+        id,
+        enroll_pubkey,
+        name,
+        issued_at,
+        expires_at: issued_at.saturating_add(u64::from(ttl_secs)),
+        admin_sig,
+    };
+    Ok(DecodedEnroll {
+        admin_id,
+        secret,
+        epoch,
+        enroll_key,
+        delegation,
+    })
 }
 
 fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String> {
@@ -394,20 +469,18 @@ fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String
         enroll_identity.node_id(),
         name.clone(),
         now,
-        now + 900,
+        now + u64::from(ENROLL_TTL_SECS),
     )
     .map_err(|e| format!("failed to sign delegation: {e}"))?;
-    let blob = serde_json::to_string(&EnrollBlob {
-        admin: hex::encode(admin.node_id()),
-        secret: hex::encode(secret),
-        epoch: cfg.discovery.network_epoch,
-        delegation: hex::encode(delegation.encode()),
-        enroll_key: hex::encode(enroll_identity.ed25519_secret_bytes()),
-        name: name.clone(),
-    })
-    .map_err(|e| format!("failed to encode enrollment blob: {e}"))?;
+    let uri = encode_enroll_uri(
+        &admin.node_id(),
+        &secret,
+        cfg.discovery.network_epoch,
+        &enroll_identity.ed25519_secret_bytes(),
+        &delegation,
+    )?;
     eprintln!("warning: enrollment blob for '{name}' is valid 15 minutes, first claim only; send privately.");
-    println!("zw://enroll/v1/{}", hex::encode(blob.as_bytes()));
+    println!("{uri}");
     Ok(())
 }
 
@@ -433,22 +506,17 @@ fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>) -> Result<(), Str
     Ok(())
 }
 
-fn cmd_join_enroll(hex_blob: &str, config: Option<PathBuf>) -> Result<(), String> {
-    let raw = hex::decode(hex_blob).map_err(|_| "invalid enrollment blob".to_string())?;
-    let text = String::from_utf8(raw).map_err(|_| "invalid enrollment blob".to_string())?;
-    let blob: EnrollBlob =
-        serde_json::from_str(&text).map_err(|e| format!("invalid enrollment blob JSON: {e}"))?;
-    let admin_id = decode_key32(&blob.admin, "admin")?;
-    let secret = decode_key32(&blob.secret, "secret")?;
-    let epoch = blob.epoch;
-    let delegation = DelegationCert::decode(
-        &hex::decode(&blob.delegation).map_err(|_| "invalid delegation".to_string())?,
-    )
-    .map_err(|e| format!("invalid delegation: {e}"))?;
+fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>) -> Result<(), String> {
+    let DecodedEnroll {
+        admin_id,
+        secret,
+        epoch,
+        enroll_key,
+        delegation,
+    } = decode_enroll_uri(encoded)?;
     if !delegation.verify(&admin_id, unix_now()) {
         return Err("enrollment delegation invalid or expired (15 min window)".to_string());
     }
-    let enroll_key = decode_key32(&blob.enroll_key, "enroll_key")?;
     let enroll_identity = Identity::from_ed25519_bytes(enroll_key);
 
     let path = resolve_config_path(config)?;
@@ -533,8 +601,8 @@ fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> Resul
     } else {
         uri
     };
-    if let Some(hex_blob) = raw_uri.trim().strip_prefix("zw://enroll/v1/") {
-        return cmd_join_enroll(hex_blob, config);
+    if let Some(encoded) = raw_uri.trim().strip_prefix(ENROLL_URI_PREFIX) {
+        return cmd_join_enroll(encoded, config);
     }
     let rest = raw_uri.trim().strip_prefix("zw://v1/").ok_or_else(|| {
         "invalid invite URI: expected zw://v1/<node_id>/<secret>/<epoch>".to_string()

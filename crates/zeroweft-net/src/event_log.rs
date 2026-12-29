@@ -51,7 +51,10 @@ impl EventLog {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        opts.open(&self.path)
+        let file = opts.open(&self.path)?;
+        #[cfg(unix)]
+        chown_to_sudo_owner(&self.path);
+        Ok(file)
     }
 
     /// Append one event. `fields` must contain metadata only.
@@ -96,6 +99,25 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn chown_to_sudo_owner(path: &Path) {
+    use std::os::unix::fs::{chown, PermissionsExt};
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if let (Ok(uid_s), Ok(gid_s)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
+        if let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
+            if let Err(e) = chown(path, Some(uid), Some(gid)) {
+                tracing::warn!(
+                    path = %path.display(),
+                    uid,
+                    gid,
+                    error = %e,
+                    "failed to chown event log to SUDO_UID:SUDO_GID"
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct EventStats {
     pub total: usize,
@@ -115,8 +137,10 @@ pub fn summarize(path: &Path) -> io::Result<EventStats> {
     let mut rtts: Vec<f64> = Vec::new();
     let rotated = path.with_extension("jsonl.1");
     for p in [rotated.as_path(), path] {
-        let Ok(text) = std::fs::read_to_string(p) else {
-            continue;
+        let text = match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+            Err(_) => continue,
         };
         for line in text.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
