@@ -5,7 +5,7 @@
 Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination server. Uses public STUN, Mainline DHT (BEP 44), Nostr relays (WSS/443), best-effort UPnP IGD, and an optional zero-knowledge blind relay for discovery and NAT traversal.
 
 - Protocol & wire format: [SPEC.md](SPEC.md)
-- Threat model & security policy: [SECURITY.md](SECURITY.md)
+- Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
 ## Architecture

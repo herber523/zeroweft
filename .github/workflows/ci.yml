@@ -46,6 +46,10 @@ jobs:
         run: cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
       - name: Run cargo deny
         uses: EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b # v2
+      - name: Verify Protocol Vectors (Python)
+        run: |
+          python3 -m pip install --quiet blake3 cryptography
+          python3 scripts/verify_vectors.py
 
   # Stage 2: gated on Linux tests passing
   nat-matrix:

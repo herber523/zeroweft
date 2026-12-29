@@ -1,6 +1,6 @@
 # Security Policy & Threat Model
 
-`zeroweft` is early-stage security software written in pure Rust. It implements the ML-KEM-768 (FIPS 203 algorithm) together with X25519, Ed25519, ChaCha20Poly1305, and BLAKE3. It has **not** undergone an independent third-party cryptographic audit or FIPS 140-3 module certification.
+`zeroweft` is early-stage security software written in pure Rust. It implements the ML-KEM-768 (FIPS 203 algorithm) together with X25519, Ed25519, ChaCha20Poly1305, and BLAKE3. It has **not** undergone an independent third-party cryptographic audit or FIPS 140-3 module certification. For the formal auditor-facing attacker matrix, see [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Reporting a Vulnerability
 
