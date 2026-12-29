@@ -36,4 +36,7 @@ pub use tunnel::{
     DEFAULT_STALE_PEER_TIMEOUT, DEFAULT_TICK_INTERVAL, LOOKUP_BACKOFF_MAX, LOOKUP_BACKOFF_MIN,
     MAX_ANNOUNCEMENT_FUTURE_SKEW,
 };
-pub use upnp::{try_upnp_port_mapping, DEFAULT_UPNP_TIMEOUT};
+pub use upnp::{
+    delete_port_mapping, is_upnp_mapping_ok, try_upnp_port_mapping, validate_ssdp_location,
+    UpnpLease, DEFAULT_UPNP_TIMEOUT,
+};

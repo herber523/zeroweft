@@ -127,6 +127,15 @@ impl SessionEngine {
         self.pending.is_some()
     }
 
+    pub fn last_hs_ts(&self) -> Option<u64> {
+        self.last_hs_ts
+    }
+
+    /// Seeds the persisted monotonic `HS_INIT` timestamp floor on startup.
+    pub fn set_last_hs_ts(&mut self, ts: u64) {
+        self.last_hs_ts = Some(self.last_hs_ts.map_or(ts, |prev| prev.max(ts)));
+    }
+
     /// Drops active, previous, and pending session state immediately (zeroizing keys).
     pub fn reset_session(&mut self) {
         self.current = None;
@@ -283,15 +292,16 @@ impl SessionEngine {
         {
             return ReceiveOutcome::silent();
         }
-        let sig_input = init_signature_payload(unsigned, &self.identity.node_id());
-        if !self.peer.verify(&sig_input, sig) {
-            return ReceiveOutcome::silent();
-        }
-        // Reject replayed HS_INIT messages with non-increasing timestamps.
+        // Reject replayed HS_INIT messages with non-increasing timestamps BEFORE running
+        // Ed25519 signature verification (update last_hs_ts only after signature verifies).
         if self
             .last_hs_ts
             .is_some_and(|prev| init.timestamp_ms <= prev)
         {
+            return ReceiveOutcome::silent();
+        }
+        let sig_input = init_signature_payload(unsigned, &self.identity.node_id());
+        if !self.peer.verify(&sig_input, sig) {
             return ReceiveOutcome::silent();
         }
         self.last_hs_ts = Some(init.timestamp_ms);

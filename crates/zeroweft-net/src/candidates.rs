@@ -54,8 +54,9 @@ pub fn collect_host_candidates(port: u16, max_host: usize) -> Vec<SocketAddr> {
     out
 }
 
-/// Merges candidate endpoints in priority order (`reflexive`, `upnp`, `explicit`, `host`),
-/// deduplicating and capping at [`MAX_ANNOUNCEMENT_ADDRS`] (8).
+/// Merges candidate endpoints in priority order (`host`, `explicit`, `reflexive`, `upnp`)
+/// so same-LAN peers prefer direct LAN over NAT hairpinning, deduplicating and capping
+/// at [`MAX_ANNOUNCEMENT_ADDRS`] (8).
 pub fn merge_candidates(
     reflexive: Option<SocketAddr>,
     upnp: Option<SocketAddr>,
@@ -63,11 +64,12 @@ pub fn merge_candidates(
     host: &[SocketAddr],
 ) -> Vec<SocketAddr> {
     let mut out = Vec::with_capacity(MAX_ANNOUNCEMENT_ADDRS);
-    for addr in reflexive
-        .into_iter()
-        .chain(upnp)
+    for addr in host
+        .iter()
+        .copied()
         .chain(explicit.iter().copied())
-        .chain(host.iter().copied())
+        .chain(reflexive)
+        .chain(upnp)
     {
         if !out.contains(&addr) {
             out.push(addr);
