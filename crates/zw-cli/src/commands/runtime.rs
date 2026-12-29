@@ -1,0 +1,546 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use zeroweft_core::derive_node_ipv6;
+use zeroweft_net::{
+    bind_dual_stack, collect_host_candidates, delete_port_mapping, discover_reflexive_addr,
+    probe_relay_latency, query_ipc_snapshot, stun_servers_from_env, try_upnp_port_mapping,
+    DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel,
+    TunnelConfig, TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT,
+    MAX_HOST_CANDIDATES,
+};
+use zeroweft_tun::{RealTun, TunConfig};
+
+use crate::commands::{build_host_entries, ipc_socket_path, unix_now};
+use crate::config::{
+    check_ipv4_collisions, endpoint_cache_path, load_blocklist, load_config, load_delegation,
+    load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity, parse_network_secret,
+    parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
+    PeerFileConfig,
+};
+use crate::hosts;
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
+    let cfg = load_config(&config_path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    let addresses = resolve_addresses(&cfg.interface, &identity);
+    let listen_port = resolve_listen_port(&cfg.interface);
+    let peers = parse_peers(&cfg.peer)?;
+    check_ipv4_collisions(&addresses, &peers)?;
+    let cache_path = endpoint_cache_path(&config_path);
+
+    let tun = RealTun::create(&TunConfig {
+        name: cfg.interface.name.clone(),
+        mtu: cfg.interface.mtu,
+        addresses,
+    })
+    .map_err(|e| format!("failed to create TUN device: {e}"))?;
+
+    let socket = bind_dual_stack(listen_port)
+        .map_err(|e| format!("failed to bind UDP port {listen_port}: {e}"))?;
+
+    let tun_name = tun.name().unwrap_or_else(|_| "unknown".to_string());
+    let local_addr = socket
+        .local_addr()
+        .map_err(|e| format!("failed to inspect socket address: {e}"))?;
+
+    // Best-effort sync of `.zw.internal` peer names (non-fatal if /etc/hosts is read-only).
+    let host_entries = build_host_entries(&cfg.peer);
+    if !host_entries.is_empty() {
+        let hosts_path = hosts::default_hosts_path();
+        match hosts::sync_hosts_block(&hosts_path, &host_entries) {
+            Ok(()) => println!(
+                "hosts: synced {} .zw.internal entries to {}",
+                host_entries.len(),
+                hosts_path.display()
+            ),
+            Err(e) => eprintln!(
+                "warning: skipping hosts sync for {} ({e})",
+                hosts_path.display()
+            ),
+        }
+    }
+
+    println!(
+        "zeroweft up: node_id={} tun={} listen={} mtu={} peers={}",
+        hex::encode(identity.node_id()),
+        tun_name,
+        local_addr,
+        cfg.interface.mtu,
+        peers.len()
+    );
+
+    let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
+    let node_cert = load_node_cert(&cfg.discovery)?;
+    let delegation = load_delegation(&cfg.discovery)?;
+    if let (Some(ref admin_pk), Some(ref cert)) = (admin_pubkey, &node_cert) {
+        if cert.node_id != identity.node_id() {
+            return Err("local node_cert does not match interface NodeID".to_string());
+        }
+        let valid = match delegation {
+            Some(ref d) => cert.verify_delegated(admin_pk, d, unix_now()),
+            None => cert.verify(admin_pk, unix_now()),
+        };
+        if !valid {
+            return Err("local node_cert is invalid or expired".to_string());
+        }
+    }
+    let roster = load_roster_bundle(&cfg.discovery)?;
+
+    let mut tunnel_cfg = TunnelConfig::new(identity, peers);
+    tunnel_cfg.endpoint_cache_path = Some(cache_path);
+    tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
+    tunnel_cfg.event_log_path = event_log;
+    tunnel_cfg.admin_pubkey = admin_pubkey;
+    tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
+    tunnel_cfg.node_cert = node_cert;
+    tunnel_cfg.delegation = delegation;
+    tunnel_cfg.roster = roster;
+    tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
+    tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;
+    tunnel_cfg.relay_peers = parse_relay_peers(&cfg.peer)?;
+    tunnel_cfg.accept_routes = cfg.interface.accept_routes;
+
+    let network_secret = parse_network_secret(&cfg.discovery)?;
+    let network_epoch = cfg.discovery.network_epoch;
+    let mut multi = MultiDiscovery::new();
+    if cfg.discovery.dht {
+        match DhtDiscovery::new() {
+            Ok(mut dht) => {
+                if let Some(secret) = network_secret {
+                    dht = dht
+                        .with_network_secret(secret)
+                        .with_network_epoch(network_epoch);
+                }
+                println!("discovery: Mainline DHT (BEP 44) enabled");
+                multi.push(dht);
+            }
+            Err(e) => {
+                eprintln!("warning: DHT discovery unavailable ({e}), continuing without DHT");
+            }
+        }
+    }
+    if !cfg.discovery.nostr_relays.is_empty() {
+        println!(
+            "discovery: Nostr relays enabled ({})",
+            cfg.discovery.nostr_relays.len()
+        );
+        let mut nostr = NostrDiscovery::new(cfg.discovery.nostr_relays.clone());
+        if let Some(secret) = network_secret {
+            nostr = nostr
+                .with_network_secret(secret)
+                .with_network_epoch(network_epoch);
+        }
+        multi.push(nostr);
+    }
+
+    if !multi.is_empty() {
+        tunnel_cfg.enable_stun = true;
+        let mut tunnel = Tunnel::with_discovery(tun, socket, tunnel_cfg, multi);
+        tunnel
+            .run(shutdown_signal())
+            .await
+            .map_err(|e| format!("tunnel exited with error: {e}"))?;
+    } else {
+        let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
+        tunnel
+            .run(shutdown_signal())
+            .await
+            .map_err(|e| format!("tunnel exited with error: {e}"))?;
+    }
+
+    println!("zeroweft shut down cleanly.");
+    Ok(())
+}
+
+pub async fn cmd_relay(listen: String) -> Result<(), String> {
+    let server = RelayServer::bind(&listen)
+        .await
+        .map_err(|e| format!("failed to bind relay on {listen}: {e}"))?;
+    let local = server
+        .local_addr()
+        .map_err(|e| format!("failed to inspect relay addr: {e}"))?;
+    println!("zeroweft blind relay listening on ws://{local}");
+    server
+        .run(shutdown_signal())
+        .await
+        .map_err(|e| format!("relay exited with error: {e}"))?;
+    Ok(())
+}
+
+pub fn cmd_stats(event_log: Option<PathBuf>, config: Option<PathBuf>) -> Result<(), String> {
+    let path = match event_log {
+        Some(p) => p,
+        None => {
+            let config_path = resolve_config_path(config)?;
+            config_path
+                .parent()
+                .map(|d| d.join("events.jsonl"))
+                .unwrap_or_else(|| PathBuf::from("events.jsonl"))
+        }
+    };
+    let stats = zeroweft_net::summarize_event_log(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if stats.total == 0 {
+        println!(
+            "no events in {} (run `zw up --event-log {}` first)",
+            path.display(),
+            path.display()
+        );
+        return Ok(());
+    }
+    println!("events: {} total", stats.total);
+    for (event, count) in &stats.counts {
+        println!("  {event}: {count}");
+    }
+    let lookups = stats.discovery_ok + stats.discovery_fail;
+    if lookups > 0 {
+        println!(
+            "discovery success: {:.1}% ({}/{})",
+            stats.discovery_ok as f64 * 100.0 / lookups as f64,
+            stats.discovery_ok,
+            lookups
+        );
+    }
+    if let Some(p95) = stats.rtt_p95_ms {
+        println!("handshake rtt p95: {p95:.1} ms");
+    }
+    Ok(())
+}
+
+pub async fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
+    let cfg = load_config(&config_path)?;
+    let sock = ipc_socket_path(&config_path);
+    let names = peer_name_map(&cfg.peer);
+
+    if let Ok(snapshot) = query_ipc_snapshot(&sock).await {
+        print_live_snapshot(&snapshot, &names);
+        return Ok(());
+    }
+
+    let identity = parse_identity(&cfg.interface)?;
+    let node_id = identity.node_id();
+    let addresses = resolve_addresses(&cfg.interface, &identity);
+    let listen_port = resolve_listen_port(&cfg.interface);
+    let peers = parse_peers(&cfg.peer)?;
+    check_ipv4_collisions(&addresses, &peers)?;
+    let cache_path = endpoint_cache_path(&config_path);
+    let cache = EndpointCache::load(&cache_path).unwrap_or_default();
+
+    println!("status: offline (no IPC socket at {})", sock.display());
+    println!("interface:");
+    println!("  config:            {}", config_path.display());
+    println!("  node_id:           {}", hex::encode(node_id));
+    println!("  derived_ipv6:      {}", derive_node_ipv6(&node_id));
+    let addrs: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+    println!("  address:           {}", addrs.join(", "));
+    println!("  listen_port:       {listen_port}");
+    println!("  mtu:               {}", cfg.interface.mtu);
+    println!("  endpoint_cache:    {}", cache_path.display());
+
+    println!("peers ({}):", peers.len());
+    for (file_peer, peer) in cfg.peer.iter().zip(peers.iter()) {
+        let allowed: Vec<String> = peer.allowed_ips.iter().map(ToString::to_string).collect();
+        let cached = cache.get(&peer.node_id);
+        let configured = peer
+            .endpoint
+            .map_or_else(|| "none".to_string(), |a| a.to_string());
+        let cached_str = cached.map_or_else(|| "none".to_string(), |a| a.to_string());
+        match file_peer.name {
+            Some(ref alias) => println!("  - {alias} ({})", hex::encode(peer.node_id)),
+            None => println!("  - {}", hex::encode(peer.node_id)),
+        }
+        println!("      allowed_ips:   {}", allowed.join(", "));
+        println!("      endpoint:      {configured}");
+        println!("      cached_ep:     {cached_str}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_top(config: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
+    let cfg = load_config(&config_path)?;
+    let sock = ipc_socket_path(&config_path);
+    let names = peer_name_map(&cfg.peer);
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = interval.tick() => {
+                print!("\x1b[2J\x1b[H");
+                match query_ipc_snapshot(&sock).await {
+                    Ok(snapshot) => print_live_snapshot(&snapshot, &names),
+                    Err(e) => {
+                        println!("zeroweft top: waiting for tunnel IPC at {} ({e})", sock.display());
+                    }
+                }
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn peer_name_map(peers: &[PeerFileConfig]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for p in peers {
+        if let Some(ref name) = p.name {
+            map.insert(p.public_key.to_ascii_lowercase(), name.clone());
+        }
+    }
+    map
+}
+
+fn print_live_snapshot(snapshot: &TunnelStatusSnapshot, names: &HashMap<String, String>) {
+    let short_self = snapshot.node_id.get(..12).unwrap_or(&snapshot.node_id);
+    let bl = snapshot
+        .blocklist_version
+        .map_or_else(|| "none".to_string(), |v| format!("v{v}"));
+    println!(
+        "zeroweft up  node={short_self}  listen={}  uptime={}s  blocklist={bl}",
+        snapshot.listen_addr, snapshot.uptime_secs
+    );
+    println!(
+        "{:<22} {:<16} {:<26} {:<9} {:<20} {:<18} LAST RX",
+        "PEER", "VIRTUAL IP", "PATH", "RTT", "RATE (TX/RX)", "TOTAL (TX/RX)"
+    );
+    for p in &snapshot.peers {
+        let short_id = p.node_id.get(..8).unwrap_or(&p.node_id);
+        let label = match names.get(&p.node_id.to_ascii_lowercase()) {
+            Some(name) => format!("{name} ({short_id})"),
+            None => short_id.to_string(),
+        };
+        let vip = p.allowed_ips.first().map_or("-", String::as_str);
+        let path = match &p.path {
+            PathKind::Direct(addr) => format!("direct ⇄ {addr}"),
+            PathKind::Relayed(url) => format!("relayed ⇢ {url}"),
+            PathKind::Offline => "offline".to_string(),
+        };
+        let rtt = p
+            .rtt_ms
+            .map_or_else(|| "-".to_string(), |ms| format!("{ms:.1}ms"));
+        let rate = format!("{}/{}", format_rate(p.tx_bps), format_rate(p.rx_bps));
+        let total = format!("{}/{}", format_bytes(p.tx_bytes), format_bytes(p.rx_bytes));
+        let last_rx = p
+            .last_rx_age_secs
+            .map_or_else(|| "never".to_string(), |s| format!("{s}s ago"));
+        let suffix = if p.revoked { " [REVOKED]" } else { "" };
+        println!(
+            "{:<22} {:<16} {:<26} {:<9} {:<20} {:<18} {}{}",
+            label, vip, path, rtt, rate, total, last_rx, suffix
+        );
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1}GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1}MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1}KiB", b / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_rate(bps: u64) -> String {
+    format!("{}/s", format_bytes(bps))
+}
+
+pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
+    println!("zeroweft doctor");
+    println!("---------------");
+
+    // 1. Config file existence & Unix 0600 permission check.
+    let config_path = resolve_config_path(config)?;
+    let cfg_opt = if config_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&config_path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if mode == 0o600 {
+                println!("[ok] config: {} (mode 0600)", config_path.display());
+            } else {
+                println!(
+                    "[warn] config: {} (mode {:04o}; expected 0600)",
+                    config_path.display(),
+                    mode
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            println!("[ok] config: {}", config_path.display());
+        }
+        match load_config(&config_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                println!("[fail] config parse: {e}");
+                None
+            }
+        }
+    } else {
+        println!("[warn] config: {} not found", config_path.display());
+        None
+    };
+
+    // 2. Local dual-stack UDP bind + STUN NAT heuristic against 2 independent servers.
+    let listen_port = cfg_opt
+        .as_ref()
+        .map(|c| resolve_listen_port(&c.interface))
+        .unwrap_or(0);
+    match bind_dual_stack(listen_port).or_else(|_| bind_dual_stack(0)) {
+        Ok(socket) => {
+            let local = socket.local_addr().ok();
+            let port = local.map(|a| a.port()).unwrap_or(0);
+            println!(
+                "[ok] udp bind: {}",
+                local.map_or_else(|| "unknown".into(), |a| a.to_string())
+            );
+
+            let stun_list = stun_servers_from_env();
+            let s1 = stun_list
+                .first()
+                .map(String::as_str)
+                .unwrap_or("stun.l.google.com:19302");
+            let s2 = stun_list
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("stun.cloudflare.com:3478");
+            let r1 = discover_reflexive_addr(&socket, &[s1], DEFAULT_STUN_TIMEOUT).await;
+            let r2 = if stun_list.len() >= 2 {
+                discover_reflexive_addr(&socket, &[s2], DEFAULT_STUN_TIMEOUT).await
+            } else {
+                None
+            };
+            match (r1, r2) {
+                (Some(a1), Some(a2)) if a1.port() == a2.port() => {
+                    println!(
+                        "[ok] stun: {s1} -> {a1}, {s2} -> {a2} (Cone NAT / hole-punch friendly)"
+                    );
+                }
+                (Some(a1), Some(a2)) => {
+                    println!(
+                        "[warn] stun: {s1} -> {a1}, {s2} -> {a2} (Symmetric NAT / relay recommended)"
+                    );
+                }
+                (Some(a1), None) if stun_list.len() == 1 => {
+                    println!("[ok] stun: {s1} -> {a1}");
+                }
+                (Some(a1), None) => {
+                    println!("[warn] stun: {s1} -> {a1}, {s2} -> timeout (NAT type inconclusive)");
+                }
+                (None, Some(a2)) => {
+                    println!("[warn] stun: {s1} -> timeout, {s2} -> {a2} (NAT type inconclusive)");
+                }
+                (None, None) => {
+                    println!("[warn] stun: both servers timed out (UDP blocked or offline)");
+                }
+            }
+
+            // 4. Local host NIC candidates + UPnP IGD gateway presence check.
+            let candidates = collect_host_candidates(port, MAX_HOST_CANDIDATES);
+            if candidates.is_empty() {
+                println!("[warn] host candidates: none found");
+            } else {
+                println!(
+                    "[ok] host candidates ({}): {:?}",
+                    candidates.len(),
+                    candidates
+                );
+            }
+            if let Some(lease) = try_upnp_port_mapping(port, DEFAULT_UPNP_TIMEOUT).await {
+                println!("[ok] upnp igd: mapped external {}", lease.external_addr);
+                delete_port_mapping(&lease, DEFAULT_UPNP_TIMEOUT).await;
+            } else {
+                println!("[info] upnp igd: no gateway mapping available");
+            }
+        }
+        Err(e) => {
+            println!("[fail] udp bind: {e}");
+        }
+    }
+
+    // 3. Nostr relay TCP/WSS reachability & connect latency.
+    if let Some(ref cfg) = cfg_opt {
+        if cfg.discovery.nostr_relays.is_empty() {
+            println!("[info] nostr relays: none configured");
+        } else {
+            for relay in &cfg.discovery.nostr_relays {
+                match probe_relay_latency(relay, Duration::from_secs(4)).await {
+                    Ok(elapsed) => {
+                        println!(
+                            "[ok] relay {relay}: connected in {} ms",
+                            elapsed.as_millis()
+                        );
+                    }
+                    Err(e) => {
+                        println!("[warn] relay {relay}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Live IPC socket reachability and connected peer summary.
+    let sock = ipc_socket_path(&config_path);
+    match query_ipc_snapshot(&sock).await {
+        Ok(snapshot) => {
+            let established = snapshot
+                .peers
+                .iter()
+                .filter(|p| !matches!(p.path, PathKind::Offline))
+                .count();
+            println!(
+                "[ok] ipc: {} (uptime={}s, peers={}/{})",
+                sock.display(),
+                snapshot.uptime_secs,
+                established,
+                snapshot.peers.len()
+            );
+        }
+        Err(_) => {
+            println!(
+                "[info] ipc: offline (no tunnel running at {})",
+                sock.display()
+            );
+        }
+    }
+
+    Ok(())
+}

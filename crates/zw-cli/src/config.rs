@@ -13,6 +13,7 @@ use zeroweft_net::{AclRule, PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub interface: InterfaceConfig,
     #[serde(default)]
@@ -22,6 +23,7 @@ pub struct FileConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     #[serde(default)]
     pub dht: bool,
@@ -45,6 +47,7 @@ fn default_network_epoch() -> u32 {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     pub name: Option<String>,
     pub private_key: String,
@@ -59,6 +62,7 @@ pub struct InterfaceConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerFileConfig {
     pub public_key: String,
     pub name: Option<String>,
@@ -419,5 +423,25 @@ mod tests {
             },
         ];
         assert!(check_ipv4_collisions(&local, &peers).is_err());
+    }
+
+    #[test]
+    fn deny_unknown_fields_rejects_typos_in_all_sections() {
+        let key = hex::encode([0x11u8; 32]);
+
+        let top_level = format!("[interface]\nprivate_key = \"{key}\"\n[bogus]\nfoo = 1\n");
+        assert!(toml::from_str::<FileConfig>(&top_level).is_err());
+
+        let iface = format!("[interface]\nprivate_key = \"{key}\"\nlistn_port = 51877\n");
+        assert!(toml::from_str::<FileConfig>(&iface).is_err());
+
+        let discovery =
+            format!("[interface]\nprivate_key = \"{key}\"\n[discovery]\nunknown_key = true\n");
+        assert!(toml::from_str::<FileConfig>(&discovery).is_err());
+
+        let peer = format!(
+            "[interface]\nprivate_key = \"{key}\"\n[[peer]]\npublic_key = \"{key}\"\nendpont = \"127.0.0.1:1234\"\n"
+        );
+        assert!(toml::from_str::<FileConfig>(&peer).is_err());
     }
 }
