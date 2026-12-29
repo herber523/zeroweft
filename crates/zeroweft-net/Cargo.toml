@@ -5,3 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hex.workspace = true
+ipnet.workspace = true
+rand_core.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+zeroweft-core.workspace = true
+zeroweft-tun.workspace = true

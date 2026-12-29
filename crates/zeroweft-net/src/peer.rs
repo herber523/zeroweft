@@ -1,0 +1,133 @@
+//! Peer table and longest-prefix L3 routing (`allowed_ips`).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
+
+use ipnet::IpNet;
+use zeroweft_core::{Identity, NodeId, PeerConfig, SessionEngine};
+
+/// Static peer configuration passed into [`Tunnel`](crate::Tunnel).
+#[derive(Debug, Clone)]
+pub struct PeerSpec {
+    pub node_id: NodeId,
+    pub x25519_public: [u8; 32],
+    pub allowed_ips: Vec<IpNet>,
+    pub endpoint: Option<SocketAddr>,
+}
+
+/// Runtime state for a single configured peer.
+pub struct PeerEntry {
+    pub node_id: NodeId,
+    pub allowed_ips: Vec<IpNet>,
+    pub endpoint: Option<SocketAddr>,
+    pub engine: SessionEngine,
+    pub last_handshake_attempt: Option<Instant>,
+    pub last_rx: Option<Instant>,
+    pub last_tx: Option<Instant>,
+    pub established_at: Option<Instant>,
+}
+
+/// Stores configured peers, O(1) session-index reverse mapping, and L3 CIDR routes.
+pub struct PeerTable {
+    peers: HashMap<NodeId, PeerEntry>,
+    index_map: HashMap<u32, NodeId>,
+}
+
+impl PeerTable {
+    pub fn new(identity: &Identity, specs: Vec<PeerSpec>) -> Self {
+        let mut peers = HashMap::with_capacity(specs.len());
+        for spec in specs {
+            let engine = SessionEngine::new(
+                identity.clone(),
+                PeerConfig {
+                    node_id: spec.node_id,
+                    x25519_public: spec.x25519_public,
+                },
+            );
+            peers.insert(
+                spec.node_id,
+                PeerEntry {
+                    node_id: spec.node_id,
+                    allowed_ips: spec.allowed_ips,
+                    endpoint: spec.endpoint,
+                    engine,
+                    last_handshake_attempt: None,
+                    last_rx: None,
+                    last_tx: None,
+                    established_at: None,
+                },
+            );
+        }
+        Self {
+            peers,
+            index_map: HashMap::new(),
+        }
+    }
+
+    pub fn get(&self, node_id: &NodeId) -> Option<&PeerEntry> {
+        self.peers.get(node_id)
+    }
+
+    pub fn get_mut(&mut self, node_id: &NodeId) -> Option<&mut PeerEntry> {
+        self.peers.get_mut(node_id)
+    }
+
+    pub fn peer_ids(&self) -> Vec<NodeId> {
+        self.peers.keys().copied().collect()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut PeerEntry> {
+        self.peers.values_mut()
+    }
+
+    /// Registers a local session index (`active`, `previous`, or `pending`) for O(1) dispatch.
+    pub fn register_index(&mut self, index: u32, node_id: NodeId) {
+        self.index_map.insert(index, node_id);
+    }
+
+    /// Removes a stale local session index from the reverse map.
+    pub fn unregister_index(&mut self, index: u32) {
+        self.index_map.remove(&index);
+    }
+
+    /// Looks up the peer owning a local `receiver_index`.
+    pub fn node_id_by_index(&self, index: u32) -> Option<NodeId> {
+        self.index_map.get(&index).copied()
+    }
+
+    /// Longest-prefix match lookup for an L3 destination IP address.
+    pub fn route_by_dst_ip(&self, dst: IpAddr) -> Option<NodeId> {
+        let mut best: Option<(u8, NodeId)> = None;
+        for entry in self.peers.values() {
+            for net in &entry.allowed_ips {
+                if net.contains(&dst) {
+                    let prefix = net.prefix_len();
+                    if best.is_none_or(|(best_prefix, _)| prefix > best_prefix) {
+                        best = Some((prefix, entry.node_id));
+                    }
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Syncs `index_map` entries for a peer after a handshake initiation or completion.
+    pub fn sync_peer_indices(&mut self, node_id: NodeId) {
+        let Some(entry) = self.peers.get(&node_id) else {
+            return;
+        };
+        let active = entry.engine.active_session_index();
+        let prev = entry.engine.previous_session_index();
+        let pending = entry.engine.pending_session_index();
+        self.index_map.retain(|idx, id| {
+            if *id != node_id {
+                return true;
+            }
+            active == Some(*idx) || prev == Some(*idx) || pending == Some(*idx)
+        });
+        for idx in [active, prev, pending].into_iter().flatten() {
+            self.index_map.insert(idx, node_id);
+        }
+    }
+}

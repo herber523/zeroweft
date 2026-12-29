@@ -113,8 +113,32 @@ impl SessionEngine {
         self.previous.as_ref().map(|s| s.keys.local_index)
     }
 
+    pub fn pending_session_index(&self) -> Option<u32> {
+        self.pending.as_ref().map(|p| p.local_index)
+    }
+
+    pub fn has_pending_handshake(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn evict_stale_chunks(&mut self, now_ms: u64) {
         self.reassembler.evict_stale(now_ms);
+    }
+
+    /// Processes a pre-reassembled `HS_INIT` or `HS_RESP` message body directly.
+    ///
+    /// Useful when the outer UDP transport reassembles chunks per remote address
+    /// and dispatches the completed message to the matching peer's `SessionEngine`.
+    pub fn handle_reassembled_handshake(
+        &mut self,
+        raw: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
+        match raw.first().copied() {
+            Some(HS_MSG_INIT) => self.handle_hs_init(raw, rng),
+            Some(HS_MSG_RESP) => self.handle_hs_resp(raw),
+            _ => ReceiveOutcome::silent(),
+        }
     }
 
     /// Initiates a fresh hybrid X25519 + ML-KEM-768 handshake and returns the

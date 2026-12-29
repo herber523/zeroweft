@@ -11,5 +11,11 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 hex.workspace = true
+ipnet.workspace = true
 rand_core.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
 zeroweft-core.workspace = true
+zeroweft-net.workspace = true
+zeroweft-tun.workspace = true
