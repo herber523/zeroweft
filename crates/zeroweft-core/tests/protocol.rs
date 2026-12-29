@@ -391,28 +391,37 @@ fn simultaneous_handshake_glare_converges_deterministically() {
     let low_cfg = low_id.public_config();
     let high_cfg = high_id.public_config();
 
-    let mut low = SessionEngine::new(low_id, high_cfg);
-    let mut high = SessionEngine::new(high_id, low_cfg);
+    // Case 1: Both HS_INIT cross in flight -> both converge to High's initiated session.
+    let mut low = SessionEngine::new(low_id.clone(), high_cfg);
+    let mut high = SessionEngine::new(high_id.clone(), low_cfg);
 
-    // Both peers simultaneously initiate handshakes that cross in flight.
     let low_init = low.initiate_handshake(1_000, &mut OsRng);
     let high_init = high.initiate_handshake(1_000, &mut OsRng);
     assert!(low.has_pending_handshake());
     assert!(high.has_pending_handshake());
 
-    // High NodeId ignores the colliding inbound HS_INIT so its outbound wins.
-    let mut high_outbound = Vec::new();
+    // High NodeId answers the inbound HS_INIT (never drops it) AND keeps pending intact.
+    let mut high_resp = Vec::new();
+    let mut high_answered = false;
     for pkt in low_init {
         let out = high.receive_packet(&pkt, 1_001, &mut OsRng);
-        assert_eq!(out.event, ReceiveEvent::None);
-        high_outbound.extend(out.outbound);
+        if matches!(
+            out.event,
+            ReceiveEvent::HandshakeComplete {
+                is_rekey: false,
+                ..
+            }
+        ) {
+            high_answered = true;
+        }
+        high_resp.extend(out.outbound);
     }
-    assert!(high_outbound.is_empty());
+    assert!(high_answered);
+    assert!(high.is_established());
     assert!(high.has_pending_handshake());
-    assert!(!high.is_established());
+    assert_eq!(high_resp.len(), 2);
 
-    // Low NodeId yields cleanly: clears its pending handshake, accepts inbound,
-    // and replies with HS_RESP.
+    // Low NodeId yields: clears its pending handshake, accepts High's HS_INIT, replies with HS_RESP.
     let mut low_resp = Vec::new();
     let mut low_established = false;
     for pkt in high_init {
@@ -433,32 +442,61 @@ fn simultaneous_handshake_glare_converges_deterministically() {
     assert!(!low.has_pending_handshake());
     assert_eq!(low_resp.len(), 2);
 
-    // High NodeId processes HS_RESP and completes the handshake.
-    let mut high_established = false;
+    // Late HS_RESP arriving at Low must NOT overwrite Low's responder session.
+    for pkt in high_resp {
+        let out = low.receive_packet(&pkt, 1_003, &mut OsRng);
+        assert_eq!(out.event, ReceiveEvent::None);
+    }
+
+    // High NodeId receives Low's HS_RESP and promotes smoothly (responder session shifts to previous).
+    let mut high_promoted = false;
     for pkt in low_resp {
-        let out = high.receive_packet(&pkt, 1_003, &mut OsRng);
-        if matches!(
-            out.event,
-            ReceiveEvent::HandshakeComplete {
-                is_rekey: false,
-                ..
-            }
-        ) {
-            high_established = true;
+        let out = high.receive_packet(&pkt, 1_004, &mut OsRng);
+        if matches!(out.event, ReceiveEvent::HandshakeComplete { .. }) {
+            high_promoted = true;
         }
     }
-    assert!(high_established);
-    assert!(high.is_established());
+    assert!(high_promoted);
+    assert!(high.previous_session_index().is_some());
 
-    // Verify bidirectional encrypted traffic works seamlessly.
+    // Bidirectional encrypted traffic works seamlessly on the converged session.
     let f_l2h = low.encrypt_data(b"low-to-high").unwrap();
     assert_eq!(
-        high.receive_packet(&f_l2h, 1_004, &mut OsRng).event,
+        high.receive_packet(&f_l2h, 1_005, &mut OsRng).event,
         ReceiveEvent::Data(b"low-to-high".to_vec())
     );
     let f_h2l = high.encrypt_data(b"high-to-low").unwrap();
     assert_eq!(
-        low.receive_packet(&f_h2l, 1_005, &mut OsRng).event,
+        low.receive_packet(&f_h2l, 1_006, &mut OsRng).event,
         ReceiveEvent::Data(b"high-to-low".to_vec())
+    );
+
+    // Case 2: High's outbound HS_INIT is dropped by Low's closed Cone NAT ->
+    // High STILL answers Low's HS_INIT so the session establishes with zero deadlock.
+    let mut low2 = SessionEngine::new(low_id, high_cfg);
+    let mut high2 = SessionEngine::new(high_id, low_cfg);
+    let low2_init = low2.initiate_handshake(2_000, &mut OsRng);
+    let _dropped_high2_init = high2.initiate_handshake(2_000, &mut OsRng);
+
+    let mut high2_resp = Vec::new();
+    for pkt in low2_init {
+        high2_resp.extend(high2.receive_packet(&pkt, 2_001, &mut OsRng).outbound);
+    }
+    assert!(high2.is_established());
+    assert_eq!(high2_resp.len(), 2);
+
+    for pkt in high2_resp {
+        low2.receive_packet(&pkt, 2_002, &mut OsRng);
+    }
+    assert!(low2.is_established());
+    let f1 = low2.encrypt_data(b"nat-l2h").unwrap();
+    assert_eq!(
+        high2.receive_packet(&f1, 2_003, &mut OsRng).event,
+        ReceiveEvent::Data(b"nat-l2h".to_vec())
+    );
+    let f2 = high2.encrypt_data(b"nat-h2l").unwrap();
+    assert_eq!(
+        low2.receive_packet(&f2, 2_004, &mut OsRng).event,
+        ReceiveEvent::Data(b"nat-h2l".to_vec())
     );
 }
