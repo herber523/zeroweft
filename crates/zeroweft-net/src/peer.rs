@@ -50,6 +50,7 @@ pub struct PeerEntry {
     pub last_rate_sample: Option<Instant>,
     pub last_rtt_probe_tx: Option<Instant>,
     pub rtt_ms: Option<f32>,
+    pub cookie_received_at: Option<Instant>,
 }
 
 impl PeerEntry {
@@ -136,6 +137,7 @@ impl PeerTable {
                     last_rate_sample: None,
                     last_rtt_probe_tx: None,
                     rtt_ms: None,
+                    cookie_received_at: None,
                 },
             );
         }
@@ -214,6 +216,7 @@ impl PeerTable {
                     last_rate_sample: None,
                     last_rtt_probe_tx: None,
                     rtt_ms: None,
+                    cookie_received_at: None,
                 },
             );
             added.push(entry.node_id);
@@ -315,6 +318,8 @@ impl PeerTable {
             entry.last_handshake_attempt = None;
             entry.last_discovery_lookup = None;
             entry.lookup_failures = 0;
+            entry.cookie_received_at = None;
+            entry.engine.set_cookie(None);
         }
         self.index_map.retain(|_, id| *id != node_id);
     }

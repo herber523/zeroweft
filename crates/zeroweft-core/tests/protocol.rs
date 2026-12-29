@@ -46,7 +46,7 @@ fn establish(initiator: &mut SessionEngine, responder: &mut SessionEngine, now_m
 fn wire_format_sizes_and_chunking() {
     let (mut init, _resp) = new_pair();
     let init_chunks = init.initiate_handshake(1_000, &mut OsRng);
-    assert_eq!(HS_INIT_LEN, 1373);
+    assert_eq!(HS_INIT_LEN, 1390);
     assert_eq!(HS_RESP_LEN, 1241);
     assert_eq!(KEEPALIVE_LEN, 13);
     assert_eq!(init_chunks.len(), 2);
@@ -57,6 +57,14 @@ fn wire_format_sizes_and_chunking() {
     );
     assert_eq!(init_chunks[0][0], PacketType::HandshakeChunk as u8);
     assert_eq!(init_chunks[1][0], PacketType::HandshakeChunk as u8);
+
+    // Unknown suite_id (e.g., reserved 0x02 for future ML-DSA) must be rejected.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&init_chunks[0][CHUNK_HEADER_LEN..]);
+    raw.extend_from_slice(&init_chunks[1][CHUNK_HEADER_LEN..]);
+    assert!(zeroweft_core::HsInit::decode(&raw).is_ok());
+    raw[1] = 0x02;
+    assert!(zeroweft_core::HsInit::decode(&raw).is_err());
 }
 
 #[test]
@@ -188,10 +196,10 @@ fn replay_window_and_data_replay_rejection() {
 fn invalid_mac1_silently_dropped() {
     let (mut init, mut resp) = new_pair();
 
-    // Corrupt last byte of HS_INIT (inside MAC1).
+    // Corrupt last byte of MAC1 in Wire v2 HS_INIT (preceding 16-byte MAC2).
     let mut init_chunks = init.initiate_handshake(100, &mut OsRng);
-    let last_idx = init_chunks[1].len() - 1;
-    init_chunks[1][last_idx] ^= 0xFF;
+    let mac1_idx = init_chunks[1].len() - 17;
+    init_chunks[1][mac1_idx] ^= 0xFF;
 
     for pkt in init_chunks {
         let out = resp.receive_packet(&pkt, 100, &mut OsRng);

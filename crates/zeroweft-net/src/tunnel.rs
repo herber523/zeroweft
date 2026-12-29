@@ -12,11 +12,11 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    encode_roster_meta_gossip, encode_roster_page_gossip, BlocklistError,
-    BlocklistGossipReassembler, BlocklistState, ChunkReassembler, DelegationCert, HandshakeChunk,
-    Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterGossipReassembler, RosterMeta,
-    RosterPage, RosterVerifier, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
-    ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
+    encode_roster_meta_gossip, encode_roster_page_gossip, verify_mac1, verify_mac2, BlocklistError,
+    BlocklistGossipReassembler, BlocklistState, ChunkReassembler, CookieGuard, CookieReply,
+    DelegationCert, HandshakeChunk, HsInit, Identity, NodeCert, NodeId, PacketType, ReceiveEvent,
+    RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist, HS_MSG_INIT,
+    HS_MSG_RESP, PEER_RELAY_HEADER_LEN, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -84,6 +84,13 @@ pub fn lookup_backoff_for_failures(failures: u32, base_interval: Duration) -> Du
 /// Default renewal interval for UPnP IGD UDP port mappings (half of the 3600s lease).
 pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 
+/// Default number of active handshake reassemblers above which stateless `CookieReply`
+/// challenges are enforced before running `Ed25519` + `ML-KEM-768` verification.
+pub const DEFAULT_COOKIE_LOAD_THRESHOLD: usize = 64;
+
+/// Lifetime of a received stateless DoS-protection cookie.
+const COOKIE_TTL: Duration = Duration::from_secs(120);
+
 const MAX_REASSEMBLERS: usize = 256;
 const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
@@ -124,6 +131,7 @@ pub struct TunnelConfig {
     pub enable_peer_relay: bool,
     pub relay_peers: HashMap<NodeId, NodeId>,
     pub event_log_path: Option<PathBuf>,
+    pub cookie_load_threshold: usize,
 }
 
 impl TunnelConfig {
@@ -154,6 +162,7 @@ impl TunnelConfig {
             enable_peer_relay: false,
             relay_peers: HashMap::new(),
             event_log_path: None,
+            cookie_load_threshold: DEFAULT_COOKIE_LOAD_THRESHOLD,
         }
     }
 }
@@ -256,6 +265,8 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     latest_blocklist: Option<SignedBlocklist>,
     roster_verifier: Option<RosterVerifier>,
     latest_roster: Option<(RosterMeta, Vec<RosterPage>)>,
+    cookie_guard: CookieGuard,
+    cookie_load_threshold: usize,
     started_at: Instant,
     keepalive_interval: Duration,
     rekey_interval: Duration,
@@ -423,6 +434,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             latest_blocklist,
             roster_verifier,
             latest_roster,
+            cookie_guard: CookieGuard::new(&mut OsRng, 0),
+            cookie_load_threshold: config.cookie_load_threshold,
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -811,7 +824,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             Some(PacketType::CertPresent) => {
                 self.handle_cert_present(packet, src, now);
             }
-            Some(PacketType::CookieReply) | None => {}
+            Some(PacketType::CookieReply) => {
+                self.handle_cookie_reply(packet, src, now).await;
+            }
+            None => {}
         }
     }
 
@@ -925,6 +941,30 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             return;
         };
 
+        // Under handshake load, enforce stateless CookieReply (0x04) before running
+        // expensive Ed25519 signature verification or ML-KEM-768 encapsulation.
+        if raw.first() == Some(&HS_MSG_INIT)
+            && self.reassemblers.len() >= self.cookie_load_threshold
+        {
+            let Ok(init) = HsInit::decode(&raw) else {
+                return;
+            };
+            let (_, mac1_body, _, mac1, mac2_body, mac2) = HsInit::split_raw(&raw);
+            if !verify_mac1(&self.identity.node_id(), mac1_body, mac1) {
+                return;
+            }
+            let src_ip = ip_bytes(src.ip());
+            self.cookie_guard.maybe_rotate(&mut OsRng, now_ms);
+            let expected_cookie = self.cookie_guard.issue_cookie(&src_ip, init.sender_index);
+            if !verify_mac2(&expected_cookie, mac2_body, mac2) {
+                let reply = self
+                    .cookie_guard
+                    .build_reply(&src_ip, init.sender_index, mac1);
+                let _ = send_udp(&self.socket, &reply.encode(), src).await;
+                return;
+            }
+        }
+
         let Some(node_id) = self.resolve_handshake_peer(&raw, Some(src)) else {
             return;
         };
@@ -937,6 +977,43 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         };
         let outcome = peer.engine.handle_reassembled_handshake(&raw, &mut OsRng);
         self.apply_outcome(node_id, src, now, outcome).await;
+    }
+
+    async fn handle_cookie_reply(&mut self, packet: &[u8], src: SocketAddr, now: Instant) {
+        let Ok(reply) = CookieReply::decode(packet) else {
+            return;
+        };
+        let Some(node_id) = self.peers.node_id_by_index(reply.receiver_index) else {
+            return;
+        };
+        if self.is_revoked(&node_id) {
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(&node_id) else {
+            return;
+        };
+        if let Some(last_mac1) = peer.engine.pending_mac1() {
+            if !verify_mac2(&reply.cookie, &last_mac1, &reply.mac2) {
+                return;
+            }
+        }
+        peer.cookie_received_at = Some(now);
+        let chunks = peer.engine.retry_handshake_with_cookie(
+            reply.cookie,
+            reply.receiver_index,
+            unix_now_ns(),
+            &mut OsRng,
+        );
+        peer.last_handshake_attempt = Some(now);
+        peer.last_tx = Some(now);
+        let cert_frame = self.cert_frame();
+        self.peers.sync_peer_indices(node_id);
+        if let Some(frame) = cert_frame {
+            let _ = send_udp(&self.socket, &frame, src).await;
+        }
+        for pkt in chunks {
+            let _ = send_udp(&self.socket, &pkt, src).await;
+        }
     }
 
     async fn handle_indexed_packet(
@@ -1356,6 +1433,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 continue;
             };
             peer.engine.evict_stale_chunks(now_ms);
+            if peer
+                .cookie_received_at
+                .is_some_and(|t| now.duration_since(t) >= COOKIE_TTL)
+            {
+                peer.cookie_received_at = None;
+                peer.engine.set_cookie(None);
+            }
 
             if !peer.engine.is_established() {
                 let targets = probe_targets(peer.endpoint, &peer.candidate_endpoints);
@@ -1457,8 +1541,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     fn resolve_handshake_peer(&mut self, raw: &[u8], src: Option<SocketAddr>) -> Option<NodeId> {
         match raw.first().copied() {
-            Some(HS_MSG_INIT) if raw.len() >= 37 => {
-                let node_id: NodeId = raw[5..37].try_into().ok()?;
+            Some(HS_MSG_INIT) if raw.len() >= 38 => {
+                let node_id: NodeId = raw[6..38].try_into().ok()?;
                 if self.peers.get(&node_id).is_some() {
                     return Some(node_id);
                 }
@@ -1831,6 +1915,13 @@ fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec
         }
     }
     out
+}
+
+fn ip_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
 }
 
 #[cfg(test)]

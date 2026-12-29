@@ -18,9 +18,9 @@ pub type NodeId = [u8; 32];
 pub const MAC1_LEN: usize = 16;
 
 const MAC1_LABEL: &[u8] = b"zeroweft-v1-mac1";
-const TRANSCRIPT_INIT_LABEL: &[u8] = b"zeroweft-v1-hs-init-sig";
-const TRANSCRIPT_RESP_LABEL: &[u8] = b"zeroweft-v1-hs-resp-sig";
-const KDF_CONTEXT: &str = "zeroweft-v1-session-keys";
+const TRANSCRIPT_INIT_LABEL: &[u8] = b"zeroweft-v2-hs-init-sig";
+const TRANSCRIPT_RESP_LABEL: &[u8] = b"zeroweft-v2-hs-resp-sig";
+const KDF_CONTEXT: &str = "zeroweft-v2-session-keys";
 const NODE_IPV4_LABEL: &[u8] = b"zeroweft-v1-ipv4";
 const NODE_IPV6_LABEL: &[u8] = b"zeroweft-v1-ipv6";
 
@@ -265,18 +265,30 @@ impl CookieGuard {
 }
 
 /// Builds the domain-separated message signed by the initiator in `HS_INIT`.
-pub(crate) fn init_signature_payload(init_unsigned: &[u8], responder_node_id: &NodeId) -> [u8; 32] {
+/// Binds `suite_id` explicitly to prevent suite downgrade attacks.
+pub(crate) fn init_signature_payload(
+    suite_id: u8,
+    init_unsigned: &[u8],
+    responder_node_id: &NodeId,
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(TRANSCRIPT_INIT_LABEL);
+    h.update(&[suite_id]);
     h.update(responder_node_id);
     h.update(init_unsigned);
     *h.finalize().as_bytes()
 }
 
 /// Builds the domain-separated message signed by the responder in `HS_RESP`.
-pub(crate) fn resp_signature_payload(init_body: &[u8], resp_unsigned: &[u8]) -> [u8; 32] {
+/// Binds `suite_id` explicitly to prevent suite downgrade attacks.
+pub(crate) fn resp_signature_payload(
+    suite_id: u8,
+    init_body: &[u8],
+    resp_unsigned: &[u8],
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(TRANSCRIPT_RESP_LABEL);
+    h.update(&[suite_id]);
     h.update(init_body);
     h.update(resp_unsigned);
     *h.finalize().as_bytes()
@@ -301,8 +313,9 @@ pub struct SessionKeys {
 }
 
 impl SessionKeys {
-    /// Derives directional send/receive AEAD keys using BLAKE3 KDF.
+    /// Derives directional send/receive AEAD keys using BLAKE3 KDF bound to `suite_id`.
     pub fn derive(
+        suite_id: u8,
         is_initiator: bool,
         local_index: u32,
         remote_index: u32,
@@ -311,6 +324,7 @@ impl SessionKeys {
         resp_body: &[u8],
     ) -> Self {
         let mut h = blake3::Hasher::new_derive_key(KDF_CONTEXT);
+        h.update(&[suite_id]);
         h.update(&secrets.x25519_ephemeral);
         h.update(&secrets.x25519_static);
         h.update(&secrets.mlkem_shared);

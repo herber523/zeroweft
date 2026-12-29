@@ -1,4 +1,4 @@
-# zeroweft Wire & Cryptographic Specification (v1)
+# zeroweft Wire & Cryptographic Specification (v2)
 
 All multi-byte integers are encoded in **big-endian (network byte order)**.
 
@@ -37,27 +37,31 @@ Offset  Size      Field
 
 ## 3. Logical Handshake Messages (reassembled)
 
-### `HS_INIT` (`msg_type = 0x01`, total = `1373 B`)
+### `HS_INIT` (`msg_type = 0x01`, Wire v2, total = `1390 B`)
 
-Split into 2 UDP datagrams: `1005 B` + `378 B`.
+Split into 2 UDP datagrams: `1005 B` + `395 B`.
 
 ```text
 Offset  Size   Field
 0       1      msg_type = 0x01
-1       4      sender_index (u32 BE)
-5       32     initiator_node_id (Ed25519 pubkey)
-37      32     initiator_static_x25519
-69      32     ephemeral_x25519
-101     1184   mlkem_ek (ML-KEM-768 / FIPS 203 encapsulation key)
-1285    8      timestamp_ns (u64 BE, Unix nanoseconds, strictly monotonic per peer like TAI64N)
-1293    64     signature (Ed25519 by initiator)
-1357    16     mac1 (BLAKE3 keyed MAC under responder NodeID)
+1       1      suite_id (0x01 = X25519 + ML-KEM-768 + Ed25519; 0x02 reserved for ML-DSA)
+2       4      sender_index (u32 BE)
+6       32     initiator_node_id (Ed25519 pubkey)
+38      32     initiator_static_x25519
+70      32     ephemeral_x25519
+102     1184   mlkem_ek (ML-KEM-768 / FIPS 203 encapsulation key)
+1286    8      timestamp_ns (u64 BE, Unix nanoseconds, strictly monotonic per peer like TAI64N)
+1294    64     signature (Ed25519 by initiator)
+1358    16     mac1 (BLAKE3 keyed MAC under responder NodeID)
+1374    16     mac2 (all-zero or BLAKE3_keyed(cookie, HS_INIT[0..1374])[0..16])
 ```
 
-- **Signature payload:** `BLAKE3("zeroweft-v1-hs-init-sig" || responder_node_id || HS_INIT[0..1293])`.
-  Binds both static `NodeID`s, `sender_index`, `ephemeral_x25519`, `mlkem_ek`, and `timestamp_ns`.
-- **MAC1:** `BLAKE3_keyed(key = BLAKE3("zeroweft-v1-mac1" || responder_node_id), msg = HS_INIT[0..1357])[0..16]`.
-- **Replay protection:** After MAC1 and peer identity checks pass, the responder rejects `timestamp_ns <= last_hs_ts` before Ed25519 verification, and updates `last_hs_ts = timestamp_ns` only after Ed25519 verification succeeds.
+- **Signature payload:** `BLAKE3("zeroweft-v2-hs-init-sig" || suite_id || responder_node_id || HS_INIT[0..1294])`.
+  Binds `suite_id`, both static `NodeID`s, `sender_index`, `ephemeral_x25519`, `mlkem_ek`, and `timestamp_ns` to prevent downgrade attacks.
+- **MAC1:** `BLAKE3_keyed(key = BLAKE3("zeroweft-v1-mac1" || responder_node_id), msg = HS_INIT[0..1358])[0..16]`.
+- **MAC2:** All-zero when no stateless cookie is held; otherwise `BLAKE3_keyed(cookie || [0u8; 16], msg = HS_INIT[0..1374])[0..16]`.
+- **Stateless `CookieReply` (`0x04`, `37 B`) retry flow:** Under handshake load (`reassemblers.len() >= cookie_load_threshold`, default `64`), the responder verifies `mac1` first and checks `mac2` against a rotating-secret cookie bound to `(src_ip, sender_index)`. If `mac2` is absent or invalid, it replies with `CookieReply = [0x04][receiver_index: 4 B][cookie: 16 B][mac2: 16 B]` (`mac2 = BLAKE3_keyed(cookie, HS_INIT.mac1)`) before running `Ed25519` or `ML-KEM-768`. The initiator stores the cookie (TTL `120s`) and immediately retries `HS_INIT` reusing `receiver_index` with a valid `mac2`.
+- **Replay protection:** After MAC1, optional MAC2, and peer identity checks pass, the responder rejects `timestamp_ns <= last_hs_ts` before Ed25519 verification, and updates `last_hs_ts = timestamp_ns` only after Ed25519 verification succeeds.
 
 ### `HS_RESP` (`msg_type = 0x02`, total = `1241 B`)
 
@@ -75,19 +79,20 @@ Offset  Size   Field
 1225    16     mac1 (BLAKE3 keyed MAC under initiator NodeID)
 ```
 
-- **Signature payload:** `BLAKE3("zeroweft-v1-hs-resp-sig" || HS_INIT[0..1357] || HS_RESP[0..1161])`.
-  Binds the full `HS_INIT` and `HS_RESP` transcript.
+- **Signature payload:** `BLAKE3("zeroweft-v2-hs-resp-sig" || suite_id || HS_INIT[0..1374] || HS_RESP[0..1161])`.
+  Binds `suite_id` and the full `HS_INIT` (up to and including `mac1`, excluding `mac2`) and `HS_RESP` transcript.
 - **MAC1:** `BLAKE3_keyed(key = BLAKE3("zeroweft-v1-mac1" || initiator_node_id), msg = HS_RESP[0..1225])[0..16]`.
 
 ### Session Key KDF
 
 ```text
 okm[0..64] = BLAKE3_derive_key(
-    context = "zeroweft-v1-session-keys",
-    input   = x25519_ephemeral (32 B)
+    context = "zeroweft-v2-session-keys",
+    input   = suite_id         (1 B)
+           || x25519_ephemeral (32 B)
            || x25519_static    (32 B)
            || mlkem_shared     (32 B)
-           || HS_INIT[0..1357]
+           || HS_INIT[0..1374]
            || HS_RESP[0..1225]
 )
 initiator_to_responder_key = okm[0..32]
