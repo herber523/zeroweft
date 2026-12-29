@@ -54,7 +54,10 @@ fn ed25519_to_x25519_dh_agreement() {
 
     let ct = eng_a.encrypt_data(b"single-key-handshake-ok").unwrap();
     let got = eng_b.receive_packet(&ct, 3, &mut OsRng);
-    assert_eq!(got.event, ReceiveEvent::Data(b"single-key-handshake-ok".to_vec()));
+    assert_eq!(
+        got.event,
+        ReceiveEvent::Data(b"single-key-handshake-ok".to_vec())
+    );
 }
 
 #[test]
@@ -70,7 +73,11 @@ fn deterministic_ipv4_and_ipv6_derivation() {
     assert_ne!(v4_a1, v4_b);
     let o = v4_a1.octets();
     assert_eq!(o[0], 100);
-    assert!((64..=127).contains(&o[1]), "second octet out of /10: {}", o[1]);
+    assert!(
+        (64..=127).contains(&o[1]),
+        "second octet out of /10: {}",
+        o[1]
+    );
     assert!((1..=254).contains(&o[3]), "fourth octet on edge: {}", o[3]);
 
     let v6_a1 = derive_node_ipv6(&id_a);

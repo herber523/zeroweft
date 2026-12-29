@@ -28,13 +28,7 @@ fn blocklist_cli_init_revoke_and_verify() {
 
     // revoke -> v2
     let out = Command::new(bin)
-        .args([
-            "blocklist",
-            "revoke",
-            "--key",
-            &admin_priv,
-            "--in",
-        ])
+        .args(["blocklist", "revoke", "--key", &admin_priv, "--in"])
         .arg(&bl_path)
         .args(["--node", &revoked_hex])
         .output()

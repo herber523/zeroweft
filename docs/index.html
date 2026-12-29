@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>zeroweft — Post-Quantum, Zero-Server L3 Mesh VPN</title>
-  <meta name="description" content="Post-quantum, zero-server L3 mesh VPN written in pure Rust. Hybrid X25519 + ML-KEM-768, encrypted Mainline DHT + Nostr discovery, deterministic virtual IPs.">
+  <title>zeroweft — Post-Quantum L3 Mesh VPN (No Coordination Server)</title>
+  <meta name="description" content="Post-quantum L3 mesh VPN written in pure Rust with no coordination server. Hybrid X25519 + ML-KEM-768 (FIPS 203 algorithm), encrypted Mainline DHT + Nostr discovery, deterministic virtual IPs.">
   <style>
     :root {
       --bg: #07090d;
@@ -401,10 +401,10 @@
   <main class="container">
     <section class="hero">
       <div>
-        <div class="badge">PURE RUST &bull; FIPS 203 ML-KEM-768 &bull; ZERO-SERVER</div>
+        <div class="badge">PURE RUST &bull; ML-KEM-768 (FIPS 203 ALGO) &bull; NO COORDINATION SERVER</div>
         <h1>A <span class="gradient">post-quantum</span> L3 mesh VPN with no coordination server.</h1>
         <p class="lead">
-          zeroweft establishes hybrid <code>X25519 + ML-KEM-768</code> tunnels directly between peers using encrypted Mainline DHT and Nostr discovery, deterministic virtual IPs, and zero central infrastructure.
+          zeroweft establishes hybrid <code>X25519 + ML-KEM-768</code> tunnels directly between peers using encrypted Mainline DHT, Nostr relays, STUN, optional blind relay fallback, and deterministic virtual IPs—with no central coordination server.
         </p>
         <div class="actions">
           <a class="btn btn-primary" href="#quickstart">Get Started</a>
@@ -450,11 +450,11 @@ discovery: lookup 3f82c1d0 found 1 candidate(s)
       <div class="grid">
         <article class="card">
           <h3>Hybrid PQ Handshake <span class="tag">X25519 + ML-KEM-768</span></h3>
-          <p>Combines classical X25519 with FIPS 203 ML-KEM-768, Ed25519 identity signatures, WireGuard-style stateless BLAKE3 MAC1 DoS protection, 64-bit replay window, and zero-drop in-band rekeying.</p>
+          <p>Combines classical X25519 with ML-KEM-768 (FIPS 203 algorithm), Ed25519 identity signatures, WireGuard-style stateless BLAKE3 MAC1 DoS protection, 64-bit replay window, and zero-drop in-band rekeying.</p>
         </article>
         <article class="card">
           <h3>Encrypted Discovery <span class="tag">DHT + Nostr WSS</span></h3>
-          <p>Publishes ChaCha20Poly1305-encrypted announcements simultaneously to Mainline DHT (BEP 44) and Nostr relays (kind 30078 over TLS/443) using blinded 32-hex <code>d</code> tags and ephemeral BIP-340 Schnorr keys.</p>
+          <p>When <code>network_secret</code> is set, seals announcements with ChaCha20Poly1305 and publishes to Mainline DHT (BEP 44) and Nostr relays (kind 30078 over TLS/443) using blinded 32-hex <code>d</code>/<code>t</code> tags and ephemeral BIP-340 Schnorr keys.</p>
         </article>
         <article class="card">
           <h3>Single-Key Virtual IPs <span class="tag">100.64/10 + fd7a::/16</span></h3>

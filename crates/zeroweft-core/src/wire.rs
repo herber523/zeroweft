@@ -72,8 +72,8 @@
 //! 5       8      counter (u64 BE)
 //! ```
 
-pub use crate::crypto::MAC1_LEN;
 use crate::crypto::NodeId;
+pub use crate::crypto::MAC1_LEN;
 use crate::CoreError;
 
 /// Maximum payload carried by a single `HandshakeChunk` UDP datagram.
@@ -351,13 +351,22 @@ impl DataFrameHeader {
             return Err(CoreError::InvalidWire("data frame too short"));
         }
         if packet[0] != PacketType::DataFrame as u8 {
-            return Err(CoreError::InvalidWire("unexpected packet type for data frame"));
+            return Err(CoreError::InvalidWire(
+                "unexpected packet type for data frame",
+            ));
         }
         let receiver_index = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
         let counter = u64::from_be_bytes(packet[5..13].try_into().unwrap());
         let aad = &packet[..DATA_HEADER_LEN];
         let ciphertext = &packet[DATA_HEADER_LEN..];
-        Ok((Self { receiver_index, counter }, aad, ciphertext))
+        Ok((
+            Self {
+                receiver_index,
+                counter,
+            },
+            aad,
+            ciphertext,
+        ))
     }
 }
 
@@ -382,7 +391,9 @@ impl Keepalive {
             return Err(CoreError::InvalidWire("keepalive length mismatch"));
         }
         if packet[0] != PacketType::Keepalive as u8 {
-            return Err(CoreError::InvalidWire("unexpected packet type for keepalive"));
+            return Err(CoreError::InvalidWire(
+                "unexpected packet type for keepalive",
+            ));
         }
         let receiver_index = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
         let counter = u64::from_be_bytes(packet[5..13].try_into().unwrap());

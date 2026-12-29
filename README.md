@@ -1,6 +1,6 @@
 # zeroweft
 
-Post-quantum, zero-server L3 VPN written in pure Rust (`zw` CLI).
+Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination server. Uses public STUN, Mainline DHT (BEP 44), Nostr relays, and an optional zero-knowledge blind relay for discovery and NAT traversal.
 
 ## Architecture
 
@@ -8,7 +8,7 @@ Post-quantum, zero-server L3 VPN written in pure Rust (`zw` CLI).
 crates/
 ├── zeroweft-core/   # Pure zero-I/O cryptographic state machine
 │                    # - Single Ed25519 identity -> derived X25519 + deterministic v4/v6 IPs
-│                    # - Hybrid KEM: X25519 + ML-KEM-768 (FIPS 203)
+│                    # - Hybrid KEM: X25519 + ML-KEM-768 (FIPS 203 algorithm)
 │                    # - Data plane AEAD: ChaCha20Poly1305
 │                    # - KDF/MAC1: BLAKE3 + zeroize secret wiping
 │                    # - Chunked handshake (<= 1000 B/chunk, zero IP frag)
@@ -44,7 +44,9 @@ zw init
 zw id
 ```
 
-`zw init` generates a single Ed25519 keypair and writes a minimal `node.toml` with `dht = true`. X25519 static keys and deterministic virtual IPs (`100.64.0.0/10` IPv4 and `fd7a::/16` IPv6) are derived automatically from the NodeID.
+`zw init` generates a single Ed25519 keypair and writes a minimal `node.toml` (mode `0600` on Unix) with `dht = true`, default public Nostr relays (`wss://relay.damus.io`, `wss://nos.lol`, `wss://relay.primal.net`), and a random `network_secret`. When `network_secret` is set, discovery announcements are encrypted with `ChaCha20Poly1305` (key derived via `blake3::derive_key("zeroweft-announce-aead-v1", &network_secret)`) and Nostr `d`/`t` tags are blinded with `blake3::keyed_hash`. X25519 static keys and deterministic virtual IPs (`100.64.0.0/10` IPv4 and `fd7a::/16` IPv6) are derived automatically from the NodeID.
+
+On Unix, `zw` refuses to load a config containing `private_key` if group/other permission bits are set (`chmod 600 <path>`).
 
 ### 2. Add a peer
 

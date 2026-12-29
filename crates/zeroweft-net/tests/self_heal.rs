@@ -8,9 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, RwLock};
 use tokio::time::timeout;
 use zeroweft_core::Identity;
-use zeroweft_net::{
-    Discovery, MockDiscovery, PeerAnnouncement, PeerSpec, Tunnel, TunnelConfig,
-};
+use zeroweft_net::{Discovery, MockDiscovery, PeerAnnouncement, PeerSpec, Tunnel, TunnelConfig};
 use zeroweft_tun::MockTun;
 
 fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {

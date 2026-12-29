@@ -171,8 +171,7 @@ impl BlocklistState {
 }
 
 fn signing_payload(version: u64, issued_at: u64, revoked_nodes: &[NodeId]) -> Vec<u8> {
-    let mut buf =
-        Vec::with_capacity(BLOCKLIST_DOMAIN.len() + 8 + 8 + 4 + revoked_nodes.len() * 32);
+    let mut buf = Vec::with_capacity(BLOCKLIST_DOMAIN.len() + 8 + 8 + 4 + revoked_nodes.len() * 32);
     buf.extend_from_slice(BLOCKLIST_DOMAIN);
     buf.extend_from_slice(&version.to_be_bytes());
     buf.extend_from_slice(&issued_at.to_be_bytes());

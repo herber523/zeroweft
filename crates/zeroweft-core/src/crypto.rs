@@ -253,11 +253,7 @@ impl SessionKeys {
         r2i.copy_from_slice(&okm[32..64]);
         okm.zeroize();
 
-        let (send_key, recv_key) = if is_initiator {
-            (i2r, r2i)
-        } else {
-            (r2i, i2r)
-        };
+        let (send_key, recv_key) = if is_initiator { (i2r, r2i) } else { (r2i, i2r) };
 
         Self {
             local_index,

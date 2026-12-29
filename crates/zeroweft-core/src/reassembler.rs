@@ -104,10 +104,7 @@ impl ChunkReassembler {
     }
 
     fn evict_oldest(&mut self) {
-        if let Some((&oldest_id, _)) = self
-            .pending
-            .iter()
-            .min_by_key(|(_, msg)| msg.created_at_ms)
+        if let Some((&oldest_id, _)) = self.pending.iter().min_by_key(|(_, msg)| msg.created_at_ms)
         {
             self.pending.remove(&oldest_id);
         }

@@ -22,11 +22,15 @@ use zeroweft_tun::{RealTun, TunConfig};
 use crate::config::{
     decode_key32, endpoint_cache_path, load_blocklist, load_config, parse_admin_pubkey,
     parse_identity, parse_network_secret, parse_peers, resolve_addresses, resolve_config_path,
-    resolve_listen_port,
+    resolve_listen_port, set_private_permissions,
 };
 
 #[derive(Parser)]
-#[command(name = "zw", version, about = "zeroweft post-quantum zero-server L3 VPN")]
+#[command(
+    name = "zw",
+    version,
+    about = "zeroweft post-quantum zero-server L3 VPN"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -196,6 +200,7 @@ fn cmd_init(
         hex::encode(identity.ed25519_secret_bytes())
     );
     fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    set_private_permissions(&path)?;
 
     println!("initialized {}", path.display());
     println!("node_id:        {}", hex::encode(node_id));
@@ -239,7 +244,10 @@ fn cmd_add(
     for existing in &cfg.peer {
         if let Ok(existing_id) = decode_key32(&existing.public_key, "peer.public_key") {
             if existing_id == node_id {
-                return Err(format!("peer {normalized} already exists in {}", path.display()));
+                return Err(format!(
+                    "peer {normalized} already exists in {}",
+                    path.display()
+                ));
             }
         }
     }
@@ -258,6 +266,7 @@ fn cmd_add(
         .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     file.write_all(block.as_bytes())
         .map_err(|e| format!("failed to update {}: {e}", path.display()))?;
+    set_private_permissions(&path)?;
 
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
@@ -428,8 +437,8 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             let admin = Identity::from_ed25519_bytes(secret);
             let node_id: NodeId = decode_key32(&node, "node")?;
 
-            let raw = fs::read(&input)
-                .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+            let raw =
+                fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
             let current = SignedBlocklist::decode(&raw)
                 .map_err(|e| format!("failed to decode {}: {e}", input.display()))?;
             if !current.verify(&admin.node_id()) {
@@ -455,14 +464,17 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
         }
         BlocklistAction::Verify { pubkey, input } => {
             let admin_pubkey: NodeId = decode_key32(&pubkey, "pubkey")?;
-            let raw = fs::read(&input)
-                .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+            let raw =
+                fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
             let list = SignedBlocklist::decode(&raw)
                 .map_err(|e| format!("failed to decode {}: {e}", input.display()))?;
             if !list.verify(&admin_pubkey) {
                 return Err("invalid blocklist signature".to_string());
             }
-            println!("valid: version={} issued_at={}", list.version, list.issued_at);
+            println!(
+                "valid: version={} issued_at={}",
+                list.version, list.issued_at
+            );
             println!("revoked ({}):", list.revoked_nodes.len());
             for node in list.revoked_nodes {
                 println!("  - {}", hex::encode(node));

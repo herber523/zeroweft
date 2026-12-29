@@ -51,7 +51,10 @@ fn zero_config_cli_init_id_add_status_flow() {
     assert!(out.status.success(), "add failed: {:?}", out);
     let add_stdout = String::from_utf8_lossy(&out.stdout);
     assert!(add_stdout.contains("laptop"), "{add_stdout}");
-    assert!(add_stdout.contains(&format!("{peer_ipv4}/32")), "{add_stdout}");
+    assert!(
+        add_stdout.contains(&format!("{peer_ipv4}/32")),
+        "{add_stdout}"
+    );
 
     // Duplicate add must fail cleanly.
     let dup = Command::new(bin)
@@ -75,7 +78,29 @@ fn zero_config_cli_init_id_add_status_flow() {
         status_stdout.contains(&format!("{peer_ipv4}/32")),
         "{status_stdout}"
     );
-    assert!(status_stdout.contains("listen_port:       0"), "{status_stdout}");
+    assert!(
+        status_stdout.contains("listen_port:       0"),
+        "{status_stdout}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Verify zw init wrote mode 0600.
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on node.toml, got {:o}", mode);
+
+        // Relaxing permissions to 0644 must cause zw id/status to fail with chmod hint.
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let bad = Command::new(bin)
+            .env("ZW_CONFIG", &cfg_path)
+            .arg("id")
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "expected failure for 0644 config");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(stderr.contains("chmod 600"), "unexpected stderr: {stderr}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

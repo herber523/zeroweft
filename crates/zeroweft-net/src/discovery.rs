@@ -33,10 +33,7 @@ const ENVELOPE_KEY_CONTEXT: &str = "zeroweft-announce-aead-v1";
 
 /// Encrypts a signed [`PeerAnnouncement`] with `ChaCha20Poly1305` under a key
 /// derived from `network_secret`: `[0x5A, 0x57][nonce: 12 B][ciphertext + 16 B tag]`.
-pub fn seal_announcement(
-    ann: &PeerAnnouncement,
-    network_secret: &[u8; 32],
-) -> io::Result<Vec<u8>> {
+pub fn seal_announcement(ann: &PeerAnnouncement, network_secret: &[u8; 32]) -> io::Result<Vec<u8>> {
     let key = blake3::derive_key(ENVELOPE_KEY_CONTEXT, network_secret);
     let cipher = ChaCha20Poly1305::new((&key).into());
     let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
@@ -92,7 +89,9 @@ pub fn open_announcement(raw: &[u8], network_secret: &[u8; 32]) -> io::Result<Pe
                 aad: &ENVELOPE_MAGIC,
             },
         )
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "announcement decryption failed"))?;
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "announcement decryption failed")
+        })?;
     PeerAnnouncement::decode(&plaintext)
 }
 
@@ -378,8 +377,7 @@ pub struct DhtDiscovery {
 impl DhtDiscovery {
     /// Creates a new Mainline DHT client with default timeout (5s).
     pub fn new() -> io::Result<Self> {
-        let dht = Dht::client()
-            .map_err(|e| io::Error::other(format!("dht init failed: {e}")))?;
+        let dht = Dht::client().map_err(|e| io::Error::other(format!("dht init failed: {e}")))?;
         Ok(Self {
             dht: Arc::new(dht),
             timeout: Duration::from_secs(5),
@@ -518,7 +516,14 @@ fn build_nostr_event(
     let signing_key = k256::schnorr::SigningKey::random(&mut OsRng);
     let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
-    let serialized = json!([0, pubkey_hex, created_at, NOSTR_KIND_APP_DATA, tags, content]);
+    let serialized = json!([
+        0,
+        pubkey_hex,
+        created_at,
+        NOSTR_KIND_APP_DATA,
+        tags,
+        content
+    ]);
     let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
     let id_hex = hex::encode(id_bytes);
 
@@ -615,10 +620,7 @@ async fn lookup_one_relay(
                     if let Some(ann) =
                         decode_for_network(&raw, &target_node_id, network_secret.as_ref())
                     {
-                        if best
-                            .as_ref()
-                            .is_none_or(|b| ann.timestamp > b.timestamp)
-                        {
+                        if best.as_ref().is_none_or(|b| ann.timestamp > b.timestamp) {
                             best = Some(ann);
                         }
                     }
@@ -701,7 +703,8 @@ impl<D: Discovery> BoxedDiscovery for D {
     fn lookup_boxed<'a>(
         &'a self,
         node_id: &'a NodeId,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Option<PeerAnnouncement>>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Option<PeerAnnouncement>>> + Send + 'a>>
+    {
         Box::pin(self.lookup(node_id))
     }
 }
