@@ -266,6 +266,19 @@ impl SessionEngine {
         Ok(frames)
     }
 
+    /// Encrypts an arbitrary small payload inside a `BlocklistGossip` frame
+    /// (used for enrollment first-claim announcements).
+    pub fn encrypt_gossip_payload(&mut self, payload: &[u8]) -> Result<Vec<u8>, CoreError> {
+        if payload.len() > crate::wire::MAX_GOSSIP_PAYLOAD {
+            return Err(CoreError::InvalidWire("gossip payload too large"));
+        }
+        let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;
+        slot.keys.encrypt_with_header(
+            |idx, ctr| DataFrameHeader::encode_with_type(PacketType::BlocklistGossip, idx, ctr),
+            payload,
+        )
+    }
+
     /// Produces a `Keepalive` packet for the active session.
     pub fn make_keepalive(&mut self) -> Result<Vec<u8>, CoreError> {
         let slot = self.current.as_mut().ok_or(CoreError::NotEstablished)?;

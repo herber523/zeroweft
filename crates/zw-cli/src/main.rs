@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use rand_core::{OsRng, RngCore};
 use zeroweft_core::{
-    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeCert,
-    NodeId, SignedBlocklist,
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
+    Identity, NodeCert, NodeId, SignedBlocklist,
 };
 use zeroweft_net::{
     bind_dual_stack, query_ipc_snapshot, DhtDiscovery, EndpointCache, MultiDiscovery,
@@ -22,9 +22,9 @@ use zeroweft_tun::{RealTun, TunConfig};
 
 use crate::config::{
     check_ipv4_collisions, decode_key32, endpoint_cache_path, load_blocklist, load_config,
-    load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity, parse_network_secret,
-    parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
-    set_private_permissions,
+    load_delegation, load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity,
+    parse_network_secret, parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path,
+    resolve_listen_port, set_private_permissions,
 };
 
 #[derive(Parser)]
@@ -73,6 +73,9 @@ enum Commands {
     Invite {
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Create a one-claim enrollment blob for a new named member (admin only)
+        #[arg(long)]
+        enroll: Option<String>,
     },
     /// Join a peer using a zw://v1/<node_id>/<network_secret>/<epoch> invite URI (or `-` for stdin)
     Join {
@@ -213,7 +216,7 @@ async fn main() {
             endpoint,
             config,
         } => cmd_add(peer_node_id, name, endpoint, config),
-        Commands::Invite { config } => cmd_invite(config),
+        Commands::Invite { config, enroll } => cmd_invite(config, enroll),
         Commands::Join { uri, name, config } => cmd_join(uri, name, config),
         Commands::Keygen => {
             cmd_keygen();
@@ -365,7 +368,43 @@ fn cmd_add(
     Ok(())
 }
 
-fn cmd_invite(config: Option<PathBuf>) -> Result<(), String> {
+fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let admin = parse_identity(&cfg.interface)?;
+    let secret = parse_network_secret(&cfg.discovery)?
+        .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
+    let enroll_identity = Identity::generate(&mut OsRng);
+    let mut id = [0u8; 16];
+    OsRng.fill_bytes(&mut id);
+    let now = unix_now();
+    let delegation = DelegationCert::sign(
+        &admin,
+        id,
+        enroll_identity.node_id(),
+        name.clone(),
+        now,
+        now + 900,
+    )
+    .map_err(|e| format!("failed to sign delegation: {e}"))?;
+    let blob = format!(
+        "{{\"admin\":\"{}\",\"secret\":\"{}\",\"epoch\":{},\"delegation\":\"{}\",\"enroll_key\":\"{}\",\"name\":\"{}\"}}",
+        hex::encode(admin.node_id()),
+        hex::encode(secret),
+        cfg.discovery.network_epoch,
+        hex::encode(delegation.encode()),
+        hex::encode(enroll_identity.ed25519_secret_bytes()),
+        name.replace('"', ""),
+    );
+    eprintln!("warning: enrollment blob for '{name}' is valid 15 minutes, first claim only; send privately.");
+    println!("zw://enroll/v1/{}", hex::encode(blob.as_bytes()));
+    Ok(())
+}
+
+fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>) -> Result<(), String> {
+    if let Some(name) = enroll {
+        return cmd_invite_enroll(config, name);
+    }
     let path = resolve_config_path(config)?;
     let cfg = load_config(&path)?;
     let identity = parse_identity(&cfg.interface)?;
@@ -384,6 +423,99 @@ fn cmd_invite(config: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_join_enroll(hex_blob: &str, config: Option<PathBuf>) -> Result<(), String> {
+    let raw = hex::decode(hex_blob).map_err(|_| "invalid enrollment blob".to_string())?;
+    let text = String::from_utf8(raw).map_err(|_| "invalid enrollment blob".to_string())?;
+    let get = |key: &str| -> Result<String, String> {
+        let pat = format!("\"{key}\":\"");
+        let start = text.find(&pat).ok_or("enrollment blob missing field")? + pat.len();
+        let end = text[start..].find('"').ok_or("enrollment blob malformed")? + start;
+        Ok(text[start..end].to_string())
+    };
+    let admin_id = decode_key32(&get("admin")?, "admin")?;
+    let secret = decode_key32(&get("secret")?, "secret")?;
+    let epoch: u32 = text
+        .split("\"epoch\":")
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .ok_or("enrollment blob missing epoch")?;
+    let delegation = DelegationCert::decode(
+        &hex::decode(get("delegation")?).map_err(|_| "invalid delegation".to_string())?,
+    )
+    .map_err(|e| format!("invalid delegation: {e}"))?;
+    if !delegation.verify(&admin_id, unix_now()) {
+        return Err("enrollment delegation invalid or expired (15 min window)".to_string());
+    }
+    let enroll_key = decode_key32(&get("enroll_key")?, "enroll_key")?;
+    let enroll_identity = Identity::from_ed25519_bytes(enroll_key);
+
+    let path = resolve_config_path(config)?;
+    if !path.exists() {
+        cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+    }
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    let now = unix_now();
+    let cert = NodeCert::sign(
+        &enroll_identity,
+        identity.node_id(),
+        delegation.name.clone(),
+        now,
+        now + 7 * 86_400,
+    )
+    .map_err(|e| format!("failed to self-sign cert: {e}"))?;
+    let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let cert_path = dir.join("node-cert.bin");
+    let delegation_path = dir.join("delegation.bin");
+    fs::write(&cert_path, cert.encode()).map_err(|e| format!("write cert: {e}"))?;
+    fs::write(&delegation_path, delegation.encode())
+        .map_err(|e| format!("write delegation: {e}"))?;
+
+    let raw_cfg = fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
+    let mut lines: Vec<String> = raw_cfg
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("network_secret")
+                && !t.starts_with("network_epoch")
+                && !t.starts_with("admin_pubkey")
+                && !t.starts_with("node_cert_path")
+                && !t.starts_with("delegation_path")
+        })
+        .map(ToString::to_string)
+        .collect();
+    if let Some(pos) = lines.iter().position(|l| l.trim() == "[discovery]") {
+        let fields = [
+            format!("delegation_path = \"{}\"", delegation_path.display()),
+            format!("node_cert_path = \"{}\"", cert_path.display()),
+            format!("admin_pubkey = \"{}\"", hex::encode(admin_id)),
+            format!("network_epoch = {epoch}"),
+            format!("network_secret = \"{}\"", hex::encode(secret)),
+        ];
+        for f in fields {
+            lines.insert(pos + 1, f);
+        }
+    }
+    fs::write(&path, format!("{}\n", lines.join("\n")))
+        .map_err(|e| format!("write config: {e}"))?;
+    set_private_permissions(&path)?;
+    println!(
+        "enrolled as '{}' (cert valid 7 days, first-claim); run `zw up`",
+        delegation.name
+    );
+    match cmd_add(
+        hex::encode(admin_id),
+        Some("admin".into()),
+        None,
+        Some(path),
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("already exists") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> Result<(), String> {
     let raw_uri = if uri == "-" {
         let mut buf = String::new();
@@ -394,6 +526,9 @@ fn cmd_join(uri: String, name: Option<String>, config: Option<PathBuf>) -> Resul
     } else {
         uri
     };
+    if let Some(hex_blob) = raw_uri.trim().strip_prefix("zw://enroll/v1/") {
+        return cmd_join_enroll(hex_blob, config);
+    }
     let rest = raw_uri.trim().strip_prefix("zw://v1/").ok_or_else(|| {
         "invalid invite URI: expected zw://v1/<node_id>/<secret>/<epoch>".to_string()
     })?;
@@ -528,6 +663,7 @@ async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(
     tunnel_cfg.admin_pubkey = admin_pubkey;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
     tunnel_cfg.node_cert = node_cert;
+    tunnel_cfg.delegation = load_delegation(&cfg.discovery)?;
     tunnel_cfg.roster = roster;
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
     tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;

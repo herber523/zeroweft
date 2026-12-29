@@ -12,9 +12,9 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, HandshakeChunk,
-    Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterMeta, RosterPage, RosterVerifier,
-    SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
+    BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, DelegationCert,
+    HandshakeChunk, Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterMeta, RosterPage,
+    RosterVerifier, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP, PEER_RELAY_HEADER_LEN,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -115,6 +115,7 @@ pub struct TunnelConfig {
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
     pub node_cert: Option<NodeCert>,
+    pub delegation: Option<DelegationCert>,
     pub roster: Option<(RosterMeta, Vec<RosterPage>)>,
     pub peer_certs: HashMap<NodeId, NodeCert>,
     pub relay_url: Option<String>,
@@ -144,6 +145,7 @@ impl TunnelConfig {
             admin_pubkey: None,
             blocklist: None,
             node_cert: None,
+            delegation: None,
             roster: None,
             peer_certs: HashMap::new(),
             relay_url: None,
@@ -234,7 +236,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     event_log: Option<crate::event_log::EventLog>,
     admin_pubkey: Option<NodeId>,
     node_cert: Option<NodeCert>,
-    pending_certs: HashMap<NodeId, (NodeCert, Instant)>,
+    pending_certs: HashMap<NodeId, (NodeCert, Option<DelegationCert>, Instant)>,
+    delegation: Option<DelegationCert>,
+    enroll_claims: HashMap<[u8; 16], NodeId>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
@@ -380,6 +384,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             admin_pubkey: config.admin_pubkey,
             node_cert: config.node_cert.clone(),
             pending_certs: HashMap::new(),
+            delegation: config.delegation.clone(),
+            enroll_claims: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
             enable_peer_relay: config.enable_peer_relay,
@@ -736,8 +742,23 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let Some(admin_pk) = self.admin_pubkey else {
             return;
         };
-        let Ok(cert) = NodeCert::decode(&packet[1..]) else {
+        if packet.len() < 3 {
             return;
+        }
+        let cert_len = u16::from_be_bytes([packet[1], packet[2]]) as usize;
+        if packet.len() < 3 + cert_len {
+            return;
+        }
+        let Ok(cert) = NodeCert::decode(&packet[3..3 + cert_len]) else {
+            return;
+        };
+        let delegation = if packet.len() > 3 + cert_len {
+            match DelegationCert::decode(&packet[3 + cert_len..]) {
+                Ok(d) => Some(d),
+                Err(_) => return,
+            }
+        } else {
+            None
         };
         if cert.node_id == self.identity.node_id() || self.is_revoked(&cert.node_id) {
             return;
@@ -746,21 +767,38 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if !PeerTable::verify_peer_cert(&cert, &admin_pk, &cert.node_id, now_secs) {
+        let verified = match &delegation {
+            Some(d) => cert.verify_delegated(&admin_pk, d, now_secs),
+            None => PeerTable::verify_peer_cert(&cert, &admin_pk, &cert.node_id, now_secs),
+        };
+        if !verified {
             return;
         }
+        if let Some(d) = &delegation {
+            if let Some(claimed) = self.enroll_claims.get(&d.id) {
+                if *claimed != cert.node_id {
+                    return;
+                }
+            }
+        }
         self.pending_certs
-            .retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(180));
+            .retain(|_, (_, _, t)| now.duration_since(*t) < Duration::from_secs(180));
         if self.pending_certs.len() >= 64 && !self.pending_certs.contains_key(&cert.node_id) {
             return;
         }
-        self.pending_certs.insert(cert.node_id, (cert, now));
+        self.pending_certs
+            .insert(cert.node_id, (cert, delegation, now));
     }
 
     fn cert_frame(&self) -> Option<Vec<u8>> {
         self.node_cert.as_ref().map(|c| {
+            let encoded = c.encode();
             let mut frame = vec![PacketType::CertPresent as u8];
-            frame.extend_from_slice(&c.encode());
+            frame.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&encoded);
+            if let Some(d) = &self.delegation {
+                frame.extend_from_slice(&d.encode());
+            }
             frame
         })
     }
@@ -891,10 +929,25 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                let reasm = self.gossip_reassemblers.entry(node_id).or_default();
-                if let Some(list) = reasm.insert(&bytes) {
-                    if self.apply_blocklist(&list).is_ok() {
-                        self.gossip_blocklist().await;
+                if bytes.starts_with(b"ZWCLAIM1") && bytes.len() == 8 + 16 + 32 {
+                    let id: [u8; 16] = bytes[8..24].try_into().unwrap();
+                    let claimant: NodeId = bytes[24..56].try_into().unwrap();
+                    match self.enroll_claims.get(&id) {
+                        None => {
+                            self.enroll_claims.insert(id, claimant);
+                        }
+                        Some(existing) if *existing != claimant => {
+                            // First claim wins; drop the later claimant if admitted here.
+                            self.peers.revoke_peer(claimant);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let reasm = self.gossip_reassemblers.entry(node_id).or_default();
+                    if let Some(list) = reasm.insert(&bytes) {
+                        if self.apply_blocklist(&list).is_ok() {
+                            self.gossip_blocklist().await;
+                        }
                     }
                 }
             }
@@ -910,6 +963,33 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 );
             }
             self.gossip_blocklist().await;
+            self.gossip_enroll_claims().await;
+        }
+    }
+
+    async fn gossip_enroll_claims(&mut self) {
+        let claims: Vec<([u8; 16], NodeId)> =
+            self.enroll_claims.iter().map(|(k, v)| (*k, *v)).collect();
+        if claims.is_empty() {
+            return;
+        }
+        let mut out = Vec::new();
+        for peer_id in self.peers.peer_ids() {
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                for (id, claimant) in &claims {
+                    let mut payload = b"ZWCLAIM1".to_vec();
+                    payload.extend_from_slice(id);
+                    payload.extend_from_slice(claimant);
+                    if let Ok(frame) = peer.engine.encrypt_gossip_payload(&payload) {
+                        if let Some(ep) = peer.endpoint {
+                            out.push((ep, frame));
+                        }
+                    }
+                }
+            }
+        }
+        for (ep, frame) in out {
+            let _ = send_udp(&self.socket, &frame, ep).await;
         }
     }
 
@@ -1207,11 +1287,25 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     return Some(node_id);
                 }
                 // Unknown peer: admit only with a fresh verified NodeCert.
-                let fresh = self.pending_certs.get(&node_id).is_some_and(|(_, t)| {
+                let fresh = self.pending_certs.get(&node_id).is_some_and(|(_, _, t)| {
                     Instant::now().duration_since(*t) < Duration::from_secs(180)
                 });
+                let delegation_id = self
+                    .pending_certs
+                    .get(&node_id)
+                    .and_then(|(_, d, _)| d.as_ref().map(|d| d.id));
+                if let Some(id) = delegation_id {
+                    if let Some(claimed) = self.enroll_claims.get(&id) {
+                        if *claimed != node_id {
+                            return None;
+                        }
+                    }
+                }
                 if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, Some(src))
                 {
+                    if let Some(id) = delegation_id {
+                        self.enroll_claims.insert(id, node_id);
+                    }
                     tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
                     if let Some(log) = self.event_log.as_mut() {
                         log.log(

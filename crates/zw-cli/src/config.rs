@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
 use zeroweft_core::{
-    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, Identity, NodeCert,
-    NodeId, RosterMeta, RosterPage, SignedBlocklist,
+    derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
+    Identity, NodeCert, NodeId, RosterMeta, RosterPage, SignedBlocklist,
 };
 use zeroweft_net::{PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
@@ -36,6 +36,7 @@ pub struct DiscoveryConfig {
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
     pub node_cert_path: Option<PathBuf>,
+    pub delegation_path: Option<PathBuf>,
     pub roster_path: Option<PathBuf>,
 }
 
@@ -257,6 +258,17 @@ pub fn load_node_cert(cfg: &DiscoveryConfig) -> Result<Option<NodeCert>, String>
     let cert = NodeCert::decode(&bytes)
         .map_err(|e| format!("failed to decode node_cert {}: {e}", path.display()))?;
     Ok(Some(cert))
+}
+
+pub fn load_delegation(cfg: &DiscoveryConfig) -> Result<Option<DelegationCert>, String> {
+    let Some(ref path) = cfg.delegation_path else {
+        return Ok(None);
+    };
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read delegation {}: {e}", path.display()))?;
+    let delegation = DelegationCert::decode(&bytes)
+        .map_err(|e| format!("failed to decode delegation {}: {e}", path.display()))?;
+    Ok(Some(delegation))
 }
 
 /// Loads a signed roster bundle encoded as:
