@@ -1,0 +1,9 @@
+homepage: "https://github.com/herber523/zeroweft"
+language: rust
+primary_contact: "herber523@gmail.com"
+auto_ccs: []
+sanitizers:
+  - address
+fuzzing_engines:
+  - libfuzzer
+main_repo: "https://github.com/herber523/zeroweft.git"

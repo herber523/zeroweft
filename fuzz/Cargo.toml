@@ -11,6 +11,7 @@ cargo-fuzz = true
 members = ["."]
 
 [dependencies]
+base64 = "0.22"
 libfuzzer-sys = "0.4"
 zeroweft-core = { path = "../crates/zeroweft-core" }
 zeroweft-net = { path = "../crates/zeroweft-net" }
@@ -38,4 +39,19 @@ doc = false
 [[bin]]
 name = "fuzz_roster_parse"
 path = "fuzz_targets/fuzz_roster_parse.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wire_v2_packets"
+path = "fuzz_targets/fuzz_wire_v2_packets.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_acl_packet"
+path = "fuzz_targets/fuzz_acl_packet.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_enroll_uri"
+path = "fuzz_targets/fuzz_enroll_uri.rs"
 doc = false

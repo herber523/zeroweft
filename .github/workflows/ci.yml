@@ -118,6 +118,12 @@ jobs:
         run: cargo fuzz run fuzz_cert_parse --fuzz-dir fuzz -- -max_total_time=10
       - name: Fuzz roster parser
         run: cargo fuzz run fuzz_roster_parse --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz wire v2 packets and reassembler
+        run: cargo fuzz run fuzz_wire_v2_packets --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz ACL L3/L4 packet parser
+        run: cargo fuzz run fuzz_acl_packet --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz compact enroll URI parser
+        run: cargo fuzz run fuzz_enroll_uri --fuzz-dir fuzz -- -max_total_time=10
 
   # Stage 3: slowest arm64 queue — run on main pushes and manual dispatch (skip PRs)
   test-macos:
