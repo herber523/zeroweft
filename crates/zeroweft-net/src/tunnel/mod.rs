@@ -833,15 +833,27 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     ) {
         let authenticated = !matches!(outcome.event, ReceiveEvent::None);
         let mut handshake_completed = false;
+        let mut relay_upgrade_ack: Option<Vec<u8>> = None;
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&node_id) {
+                let promoted_from_relay = peer.endpoint.is_none();
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
+                peer.path_suspect_since = None;
                 // First authenticated packet locks in the active path and updates EndpointCache.
                 if peer.endpoint != Some(src) {
                     peer.endpoint = Some(src);
                 }
                 self.endpoint_cache.set(node_id, src);
+                // Reply with one authenticated Keepalive when promoting off the relay so the
+                // remote peer also observes our direct UDP path in one RTT instead of waiting
+                // up to keepalive_interval (25s).
+                if promoted_from_relay && outcome.outbound.is_empty() {
+                    if let Ok(ka) = peer.engine.make_keepalive() {
+                        peer.last_tx = Some(now);
+                        relay_upgrade_ack = Some(ka);
+                    }
+                }
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     peer.candidate_endpoints.clear();
@@ -876,6 +888,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         for pkt in outcome.outbound {
             let _ = send_udp(&self.socket, &pkt, src).await;
         }
+        if let Some(ack) = relay_upgrade_ack {
+            let _ = send_udp(&self.socket, &ack, src).await;
+        }
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
@@ -900,6 +915,18 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     "handshake_ok",
                     serde_json::json!({"peer": hex::encode(&node_id[..4]), "rtt_ms": rtt_ms}),
                 );
+                if let Some(skew) = self
+                    .peers
+                    .get(&node_id)
+                    .and_then(|p| p.engine.last_peer_clock_skew_secs())
+                {
+                    if skew.abs() > 120 {
+                        log.log(
+                            "clock_skew",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4]), "skew_secs": skew}),
+                        );
+                    }
+                }
             }
             self.gossip_blocklist().await;
             self.gossip_roster().await;

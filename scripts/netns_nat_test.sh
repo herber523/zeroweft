@@ -23,7 +23,7 @@ cleanup() {
     for pid in "${PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
-    for ns in ns_peer_a ns_peer_b ns_nat_a ns_nat_b ns_wan; do
+    for ns in ns_peer_a ns_peer_b ns_nat_a ns_nat_b ns_nat_a2 ns_wan; do
         ip netns del "$ns" 2>/dev/null || true
     done
     rm -rf "$WORKDIR"
@@ -125,7 +125,8 @@ start_wan_services() {
 
     ip netns exec ns_wan "$ZW_BIN" relay --listen 203.0.113.1:51878 \
         >"$WORKDIR/relay.log" 2>&1 &
-    PIDS+=($!)
+    RELAY_PID=$!
+    PIDS+=("$RELAY_PID")
     sleep 0.5
 }
 
@@ -204,6 +205,7 @@ run_case() {
     local nat_b="$3"
     local relay_url="$4"
     local expect_path="$5"
+    local strict="${6:-0}" # 1 = connectivity failure is a hard FAIL even without expect_path
 
     echo "=== Case: $name ==="
     configure_nat ns_nat_a "$nat_a"
@@ -226,7 +228,7 @@ run_case() {
         status_out="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>&1 || true)"
         echo "$status_out"
         echo "INFO/FAIL: $name did not establish connectivity"
-        if [[ -n "$expect_path" ]]; then
+        if [[ -n "$expect_path" || "$strict" == "1" ]]; then
             dump_peer_logs
             stop_peers
             return 1
@@ -271,5 +273,309 @@ done
 [[ "$upgraded" -eq 1 ]] || { echo "FAIL: did not upgrade back to direct after unblocking UDP" >&2; dump_peer_logs; exit 1; }
 echo "PASS: UDP Blocked -> Unblocked ICE Upgrade"
 stop_peers
+
+# ---------------------------------------------------------------------------
+# Degradation layer: hostile link conditions on top of the same topology.
+# Each case must either keep connectivity (direct or relayed) or degrade
+# gracefully to the relay path. Cases whose tooling is unavailable on the
+# runner (tc/netem module, hashlimit) print SKIP instead of failing.
+# ---------------------------------------------------------------------------
+
+NETEM_OK=0
+if command -v tc >/dev/null 2>&1 \
+    && ip netns exec ns_wan tc qdisc add dev lo root netem delay 1ms 2>/dev/null; then
+    ip netns exec ns_wan tc qdisc del dev lo root 2>/dev/null || true
+    NETEM_OK=1
+else
+    echo "SKIP: tc/netem not available on this runner; netem degradation cases skipped"
+fi
+
+# Apply a netem qdisc on both NAT WAN egress interfaces.
+apply_netem() {
+    ip netns exec ns_nat_a tc qdisc replace dev veth_nata_wan root netem "$@"
+    ip netns exec ns_nat_b tc qdisc replace dev veth_natb_wan root netem "$@"
+}
+
+clear_degradation() {
+    ip netns exec ns_nat_a tc qdisc del dev veth_nata_wan root 2>/dev/null || true
+    ip netns exec ns_nat_b tc qdisc del dev veth_natb_wan root 2>/dev/null || true
+    for spec in "ns_peer_a veth_peera" "ns_peer_b veth_peerb" \
+                "ns_nat_a veth_nata_lan" "ns_nat_a veth_nata_wan" \
+                "ns_nat_b veth_natb_lan" "ns_nat_b veth_natb_wan"; do
+        ip netns exec ${spec%% *} ip link set dev ${spec##* } mtu 1500 2>/dev/null || true
+    done
+}
+
+if [[ "$NETEM_OK" -eq 1 ]]; then
+    # Case 5: 80ms delay + 30ms jitter each way. Direct hole punch and
+    # handshake must tolerate realistic WAN RTT; no relay to hide behind.
+    apply_netem delay 80ms 30ms
+    run_case "Degraded: delay 80ms jitter 30ms (NO RELAY)" cone cone "" "direct" 1
+    clear_degradation
+
+    # Case 6: 5% packet loss each way. Relay configured so the acceptable
+    # outcomes are direct-with-retransmits or graceful relay fallback;
+    # total connectivity loss is a FAIL.
+    apply_netem loss 5%
+    run_case "Degraded: loss 5% (relay fallback allowed)" cone cone \
+        "ws://203.0.113.1:51878" "" 1
+    clear_degradation
+fi
+
+# Case 7: MTU squeezed to 1280 on every link (PPPoE/tunnel-in-tunnel style).
+# Connectivity must survive; large inner packets must fragment or clamp,
+# not black-hole.
+echo "=== Case: Degraded: MTU 1280 everywhere ==="
+for spec in "ns_peer_a veth_peera" "ns_peer_b veth_peerb" \
+            "ns_nat_a veth_nata_lan" "ns_nat_a veth_nata_wan" \
+            "ns_nat_b veth_natb_lan" "ns_nat_b veth_natb_wan"; do
+    ip netns exec ${spec%% *} ip link set dev ${spec##* } mtu 1280
+done
+run_case "Degraded: MTU 1280 (NO RELAY)" cone cone "" "direct" 1
+clear_degradation
+
+# Case 8: conntrack UDP timeout cut to 2s (aggressive home-router mapping
+# expiry). Establish direct, idle past the timeout, then ping again:
+# keepalives must hold the mapping or the path must re-establish.
+echo "=== Case: Degraded: conntrack UDP timeout 2s + idle ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+ip netns exec ns_nat_a sysctl -qw net.netfilter.nf_conntrack_udp_timeout=2 || true
+ip netns exec ns_nat_b sysctl -qw net.netfilter.nf_conntrack_udp_timeout=2 || true
+write_peer_configs ""
+start_peers
+wait_for_ping 20 || { echo "FAIL: initial ping before idle failed" >&2; dump_peer_logs; exit 1; }
+sleep 8
+wait_for_ping 15 || { echo "FAIL: connectivity lost after idle past conntrack timeout" >&2; dump_peer_logs; exit 1; }
+echo "PASS: Degraded: conntrack UDP timeout 2s + idle"
+stop_peers
+
+# Case 9: UDP rate-limited at NAT A (ISP-style soft UDP throttling).
+# 20 pps is below handshake+keepalive bursts; acceptable outcomes are a
+# throttled direct path or fallback to the TCP/WebSocket relay.
+echo "=== Case: Degraded: UDP rate limit 20pps at NAT A ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+if ip netns exec ns_nat_a iptables -A FORWARD -p udp \
+        -m hashlimit --hashlimit-above 20/sec --hashlimit-burst 40 \
+        --hashlimit-mode srcip --hashlimit-name zw_udp_limit -j DROP 2>/dev/null; then
+    write_peer_configs "ws://203.0.113.1:51878"
+    start_peers
+    if wait_for_ping 30; then
+        "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" || true
+        echo "PASS: Degraded: UDP rate limit 20pps at NAT A"
+    else
+        echo "FAIL: no connectivity under UDP rate limit (relay fallback expected)" >&2
+        dump_peer_logs
+        stop_peers
+        exit 1
+    fi
+    stop_peers
+else
+    echo "SKIP: iptables hashlimit not available on this runner"
+fi
+
+# ---------------------------------------------------------------------------
+# Hostile layer: double NAT, mid-transfer mapping loss, reordering,
+# relay death, and clock skew.
+# ---------------------------------------------------------------------------
+
+# Case 10: Double NAT on side A. Insert a second NAT namespace between
+# ns_nat_a and the WAN: peer A -> NAT A (192.168.10/24) -> NAT A2
+# (172.16.10/24) -> WAN. Hole punching must cross two mappings, or the
+# relay fallback must carry it; no connectivity is a FAIL.
+echo "=== Case: Hostile: double NAT on side A ==="
+configure_nat ns_nat_b cone
+ip netns add ns_nat_a2
+ip netns exec ns_nat_a2 ip link set lo up
+ip netns exec ns_nat_a2 sysctl -qw net.ipv4.ip_forward=1
+ip netns exec ns_nat_a2 sysctl -qw net.netfilter.nf_conntrack_udp_timeout=5 || true
+# Move the WAN-facing interface from NAT A to the new outer NAT A2.
+ip netns exec ns_nat_a ip link set veth_nata_wan netns ns_nat_a2
+ip netns exec ns_nat_a2 ip addr add 203.0.113.10/24 dev veth_nata_wan
+ip netns exec ns_nat_a2 ip link set veth_nata_wan up
+# Link NAT A (inner) to NAT A2 (outer) on 172.16.10.0/24.
+ip link add veth_nata_mid type veth peer name veth_nata2_lan
+ip link set veth_nata_mid netns ns_nat_a
+ip link set veth_nata2_lan netns ns_nat_a2
+ip netns exec ns_nat_a ip addr add 172.16.10.2/24 dev veth_nata_mid
+ip netns exec ns_nat_a ip link set veth_nata_mid up
+ip netns exec ns_nat_a ip route add default via 172.16.10.1
+ip netns exec ns_nat_a2 ip addr add 172.16.10.1/24 dev veth_nata2_lan
+ip netns exec ns_nat_a2 ip link set veth_nata2_lan up
+# Inner NAT: masquerade toward A2, drop unsolicited inbound.
+ip netns exec ns_nat_a iptables -t nat -F
+ip netns exec ns_nat_a iptables -F
+ip netns exec ns_nat_a iptables -A INPUT -i veth_nata_mid -m conntrack --ctstate NEW -j DROP
+ip netns exec ns_nat_a sysctl -qw net.netfilter.nf_conntrack_udp_timeout=5 || true
+ip netns exec ns_nat_a iptables -t nat -A POSTROUTING -o veth_nata_mid -j MASQUERADE
+# Outer NAT: masquerade toward WAN, drop unsolicited inbound.
+ip netns exec ns_nat_a2 iptables -A INPUT -i veth_nata_wan -m conntrack --ctstate NEW -j DROP
+ip netns exec ns_nat_a2 iptables -t nat -A POSTROUTING -o veth_nata_wan -j MASQUERADE
+
+write_peer_configs "ws://203.0.113.1:51878"
+start_peers
+double_nat_ok=0
+if wait_for_ping 30; then
+    "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" || true
+    double_nat_ok=1
+fi
+stop_peers
+# Restore single-NAT topology regardless of outcome.
+ip netns exec ns_nat_a ip route del default via 172.16.10.1 2>/dev/null || true
+ip netns exec ns_nat_a ip link del veth_nata_mid 2>/dev/null || true
+ip netns exec ns_nat_a2 ip link set veth_nata_wan netns ns_nat_a
+ip netns exec ns_nat_a ip addr add 203.0.113.10/24 dev veth_nata_wan
+ip netns exec ns_nat_a ip link set veth_nata_wan up
+ip netns del ns_nat_a2 2>/dev/null || true
+[[ "$double_nat_ok" -eq 1 ]] || { echo "FAIL: no connectivity through double NAT" >&2; dump_peer_logs; exit 1; }
+echo "PASS: Hostile: double NAT on side A"
+
+# Case 11: NAT mapping destroyed mid-transfer. Establish direct, start a
+# continuous ping, then flush conntrack on both NATs (router reboot /
+# mapping reclamation). The path must re-establish without restarting peers.
+# If conntrack-tools is unavailable, fall back to changing NAT A's WAN
+# address mid-transfer, which invalidates the mapping just as hard.
+echo "=== Case: Hostile: mapping flushed mid-transfer ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+write_peer_configs ""
+start_peers
+wait_for_ping 20 || { echo "FAIL: initial ping before mapping flush failed" >&2; dump_peer_logs; exit 1; }
+ip netns exec ns_peer_a ping -i 0.2 -c 150 "$IP_B" >"$WORKDIR/midtransfer_ping.log" 2>&1 &
+PING_PID=$!
+sleep 2
+if ip netns exec ns_nat_a conntrack -F >/dev/null 2>&1; then
+    ip netns exec ns_nat_b conntrack -F >/dev/null 2>&1 || true
+    echo "mapping loss simulated via conntrack -F"
+    mapping_wait=20
+else
+    echo "conntrack-tools unavailable; simulating mapping loss via WAN address change"
+    ip netns exec ns_nat_a ip addr del 203.0.113.10/24 dev veth_nata_wan
+    ip netns exec ns_nat_a ip addr add 203.0.113.11/24 dev veth_nata_wan
+    mapping_wait=30
+fi
+recovered=0
+for _ in $(seq 1 "$mapping_wait"); do
+    if ip netns exec ns_peer_a ping -c 1 -W 1 "$IP_B" >/dev/null 2>&1; then
+        recovered=1
+        break
+    fi
+    sleep 1
+done
+kill "$PING_PID" 2>/dev/null || true
+wait "$PING_PID" 2>/dev/null || true
+if [[ "$recovered" -eq 1 ]]; then
+    echo "PASS: Hostile: mapping flushed mid-transfer"
+else
+    echo "FAIL: connectivity did not recover after mid-transfer mapping loss" >&2
+    dump_peer_logs
+    stop_peers
+    exit 1
+fi
+stop_peers
+# Restore NAT A WAN address if the fallback path changed it.
+ip netns exec ns_nat_a ip addr del 203.0.113.11/24 dev veth_nata_wan 2>/dev/null || true
+ip netns exec ns_nat_a ip addr add 203.0.113.10/24 dev veth_nata_wan 2>/dev/null || true
+
+if [[ "$NETEM_OK" -eq 1 ]]; then
+    # Case 12: Packet reordering + duplication (multipath / flaky Wi-Fi).
+    # Replay window and session handling must absorb both; relay fallback
+    # is acceptable, total loss is a FAIL.
+    apply_netem delay 20ms reorder 25% 50% duplicate 10%
+    run_case "Hostile: reorder 25% + duplicate 10% (relay fallback allowed)" \
+        cone cone "ws://203.0.113.1:51878" "" 1
+    clear_degradation
+else
+    echo "SKIP: reorder/duplicate case needs tc/netem"
+fi
+
+# Case 13: Relay dies mid-session. UDP blocked so traffic is relayed,
+# then the relay process is killed and UDP unblocked: peers must switch
+# to direct without restarting. Relay is restarted afterwards so later
+# cases and cleanup see a consistent state.
+echo "=== Case: Hostile: relay killed mid-session ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+ip netns exec ns_nat_a iptables -A FORWARD -p udp -j DROP
+write_peer_configs "ws://203.0.113.1:51878"
+start_peers
+wait_for_ping 20 || { echo "FAIL: initial relayed ping failed" >&2; dump_peer_logs; exit 1; }
+"$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" | grep -q "relayed" \
+    || { echo "FAIL: expected relayed path before relay kill" >&2; dump_peer_logs; exit 1; }
+kill "$RELAY_PID" 2>/dev/null || true
+sleep 2
+ip netns exec ns_nat_a iptables -D FORWARD -p udp -j DROP
+relay_death_ok=0
+for _ in $(seq 1 30); do
+    if ip netns exec ns_peer_a ping -c 1 -W 1 "$IP_B" >/dev/null 2>&1 \
+        && "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>/dev/null | grep -q "direct"; then
+        relay_death_ok=1
+        break
+    fi
+    sleep 1
+done
+stop_peers
+# Restart the relay for any later cases.
+ip netns exec ns_wan "$ZW_BIN" relay --listen 203.0.113.1:51878 \
+    >>"$WORKDIR/relay.log" 2>&1 &
+RELAY_PID=$!
+PIDS+=("$RELAY_PID")
+sleep 0.5
+[[ "$relay_death_ok" -eq 1 ]] \
+    || { echo "FAIL: did not switch to direct after relay death + UDP unblock" >&2; dump_peer_logs; exit 1; }
+echo "PASS: Hostile: relay killed mid-session"
+
+# Case 14: Clock skew on peer B (libfaketime, wall clock only).
+# +90s is inside the 120s HS_INIT future-skew tolerance (and ±300s cert
+# allowance) and must connect. +10m is outside both and must fail closed;
+# afterwards a correctly-clocked restart must connect again (no permanent
+# lockout from a poisoned timestamp floor). Without libfaketime this cannot
+# be simulated from netns (time namespaces do not offset CLOCK_REALTIME),
+# so SKIP rather than fake it.
+echo "=== Case: Hostile: clock skew on peer B ==="
+if command -v faketime >/dev/null 2>&1; then
+    configure_nat ns_nat_a cone
+    configure_nat ns_nat_b cone
+    write_peer_configs ""
+    # Phase 1: +90s skew, inside tolerance.
+    ip netns exec ns_peer_a env ZW_STUN_SERVERS=203.0.113.1:3478 \
+        "$ZW_BIN" up --config "$WORKDIR/peer_a/node.toml" >"$WORKDIR/peer_a.log" 2>&1 &
+    PID_A=$!
+    PIDS+=("$PID_A")
+    ip netns exec ns_peer_b env ZW_STUN_SERVERS=203.0.113.1:3478 DONT_FAKE_MONOTONIC=1 \
+        faketime '+90s' "$ZW_BIN" up --config "$WORKDIR/peer_b/node.toml" \
+        >"$WORKDIR/peer_b.log" 2>&1 &
+    PID_B=$!
+    PIDS+=("$PID_B")
+    wait_for_ping 20 || { echo "FAIL: +90s clock skew (inside 120s tolerance) did not connect" >&2; dump_peer_logs; stop_peers; exit 1; }
+    echo "clock skew +90s: connected as expected"
+    stop_peers
+    # Phase 2: +10m skew, outside tolerance: must fail closed.
+    ip netns exec ns_peer_a env ZW_STUN_SERVERS=203.0.113.1:3478 \
+        "$ZW_BIN" up --config "$WORKDIR/peer_a/node.toml" >"$WORKDIR/peer_a.log" 2>&1 &
+    PID_A=$!
+    PIDS+=("$PID_A")
+    ip netns exec ns_peer_b env ZW_STUN_SERVERS=203.0.113.1:3478 DONT_FAKE_MONOTONIC=1 \
+        faketime '+10m' "$ZW_BIN" up --config "$WORKDIR/peer_b/node.toml" \
+        >"$WORKDIR/peer_b.log" 2>&1 &
+    PID_B=$!
+    PIDS+=("$PID_B")
+    if wait_for_ping 12; then
+        echo "FAIL: +10m clock skew connected despite 120s future-skew bound" >&2
+        dump_peer_logs
+        stop_peers
+        exit 1
+    fi
+    echo "clock skew +10m: rejected as expected"
+    stop_peers
+    # Phase 3: correct clock again: no permanent lockout.
+    start_peers
+    wait_for_ping 20 || { echo "FAIL: no recovery after clock skew removed (timestamp floor poisoned?)" >&2; dump_peer_logs; stop_peers; exit 1; }
+    stop_peers
+    echo "PASS: Hostile: clock skew on peer B"
+else
+    echo "SKIP: libfaketime not available on this runner; clock skew case skipped"
+fi
 
 echo "All NAT matrix cases completed."

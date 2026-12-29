@@ -195,6 +195,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 }
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
+                peer.path_suspect_since = None;
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
                     handshake_completed = true;

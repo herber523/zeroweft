@@ -127,6 +127,7 @@ pub struct EventStats {
     pub discovery_ok: usize,
     pub discovery_fail: usize,
     pub rtt_p95_ms: Option<f64>,
+    pub max_clock_skew_secs: Option<i64>,
     pub first_ts_ms: Option<u64>,
     pub last_ts_ms: Option<u64>,
 }
@@ -159,6 +160,18 @@ pub fn summarize(path: &Path) -> io::Result<EventStats> {
                     }
                 }
                 "peer_stale" => stats.peer_stale += 1,
+                "clock_skew" => {
+                    if let Some(skew) = v.get("skew_secs").and_then(|s| s.as_i64()) {
+                        stats.max_clock_skew_secs =
+                            Some(stats.max_clock_skew_secs.map_or(skew, |m| {
+                                if skew.abs() > m.abs() {
+                                    skew
+                                } else {
+                                    m
+                                }
+                            }));
+                    }
+                }
                 "discovery_ok" => stats.discovery_ok += 1,
                 "discovery_fail" => stats.discovery_fail += 1,
                 _ => {}
