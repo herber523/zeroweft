@@ -11,7 +11,8 @@ pub mod wire;
 
 pub use blocklist::{
     BlocklistError, BlocklistGossipReassembler, BlocklistState, SignedBlocklist,
-    GOSSIP_PAGE_HEADER_LEN, GOSSIP_PAGE_MAGIC, MAX_GOSSIP_CHUNK_DATA, MAX_REVOKED_NODES,
+    GOSSIP_PAGE_HEADER_LEN, GOSSIP_PAGE_MAGIC, MAX_GOSSIP_CHUNK_DATA, MAX_GOSSIP_PAGES,
+    MAX_REVOKED_NODES,
 };
 pub use cert::{
     DelegationCert, NodeCert, MAX_CERT_FUTURE_SKEW_SECS, MAX_CERT_NAME_LEN,

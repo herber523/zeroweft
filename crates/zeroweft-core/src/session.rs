@@ -80,6 +80,9 @@ impl ReceiveOutcome {
     }
 }
 
+/// Maximum allowed future clock skew for `HS_INIT` timestamps (120 seconds in nanoseconds).
+pub const MAX_HS_FUTURE_SKEW_NS: u64 = 120_000_000_000;
+
 /// Pure per-peer session state machine supporting hybrid X25519 + ML-KEM-768
 /// handshakes, chunk reassembly, stateless MAC1 DoS protection, 64-bit replay
 /// protection, and zero-drop in-band rekeying.
@@ -94,7 +97,6 @@ pub struct SessionEngine {
     last_sent_hs_ts: u64,
     cookie: Option<[u8; 16]>,
     next_msg_id: u16,
-    next_index: u32,
 }
 
 impl SessionEngine {
@@ -110,7 +112,6 @@ impl SessionEngine {
             last_sent_hs_ts: 0,
             cookie: None,
             next_msg_id: 1,
-            next_index: 1,
         }
     }
 
@@ -173,8 +174,19 @@ impl SessionEngine {
         raw: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> ReceiveOutcome {
+        self.handle_reassembled_handshake_at(raw, None, rng)
+    }
+
+    /// Processes a pre-reassembled `HS_INIT` or `HS_RESP` message body, enforcing an
+    /// upper-bound timestamp check (`now_ns + 120s`) when `now_ns` is `Some`.
+    pub fn handle_reassembled_handshake_at(
+        &mut self,
+        raw: &[u8],
+        now_ns: Option<u64>,
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
         match raw.first().copied() {
-            Some(HS_MSG_INIT) => self.handle_hs_init(raw, rng),
+            Some(HS_MSG_INIT) => self.handle_hs_init_at(raw, now_ns, rng),
             Some(HS_MSG_RESP) => self.handle_hs_resp(raw),
             _ => ReceiveOutcome::silent(),
         }
@@ -187,7 +199,7 @@ impl SessionEngine {
         now_ms: u64,
         rng: &mut impl CryptoRngCore,
     ) -> Vec<Vec<u8>> {
-        let local_index = self.alloc_index();
+        let local_index = self.alloc_index(rng);
         self.initiate_handshake_inner(local_index, now_ms, rng)
     }
 
@@ -381,6 +393,15 @@ impl SessionEngine {
     }
 
     fn handle_hs_init(&mut self, raw: &[u8], rng: &mut impl CryptoRngCore) -> ReceiveOutcome {
+        self.handle_hs_init_at(raw, None, rng)
+    }
+
+    fn handle_hs_init_at(
+        &mut self,
+        raw: &[u8],
+        now_ns: Option<u64>,
+        rng: &mut impl CryptoRngCore,
+    ) -> ReceiveOutcome {
         let Ok(init) = HsInit::decode(raw) else {
             return ReceiveOutcome::silent();
         };
@@ -395,6 +416,12 @@ impl SessionEngine {
             || init.initiator_static_x25519 != self.peer.x25519_public
         {
             return ReceiveOutcome::silent();
+        }
+        // Reject far-future timestamps to prevent permanent peer lockout via poisoned floor.
+        if let Some(now) = now_ns {
+            if init.timestamp_ms > now.saturating_add(MAX_HS_FUTURE_SKEW_NS) {
+                return ReceiveOutcome::silent();
+            }
         }
         // Reject replayed HS_INIT messages with non-increasing timestamps BEFORE running
         // Ed25519 signature verification (update last_hs_ts only after signature verifies).
@@ -419,7 +446,7 @@ impl SessionEngine {
         let mut mlkem_shared = [0u8; 32];
         mlkem_shared.copy_from_slice(mlkem_ss.as_slice());
 
-        let resp_index = self.alloc_index();
+        let resp_index = self.alloc_index(rng);
         let msg_id = self.alloc_msg_id();
 
         let resp_eph = EphemeralSecret::random_from_rng(&mut *rng);
@@ -605,10 +632,23 @@ impl SessionEngine {
         is_rekey
     }
 
-    fn alloc_index(&mut self) -> u32 {
-        let idx = self.next_index;
-        self.next_index = self.next_index.wrapping_add(1).max(1);
-        idx
+    fn alloc_index(&mut self, rng: &mut impl CryptoRngCore) -> u32 {
+        loop {
+            let idx = rng.next_u32();
+            if idx != 0
+                && self
+                    .current
+                    .as_ref()
+                    .is_none_or(|s| s.keys.local_index != idx)
+                && self
+                    .previous
+                    .as_ref()
+                    .is_none_or(|s| s.keys.local_index != idx)
+                && self.pending.as_ref().is_none_or(|p| p.local_index != idx)
+            {
+                return idx;
+            }
+        }
     }
 
     fn alloc_msg_id(&mut self) -> u16 {

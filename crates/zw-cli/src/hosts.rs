@@ -112,12 +112,40 @@ pub fn render_hosts_content(existing: &str, entries: &[HostEntry]) -> String {
 }
 
 /// Atomically replaces the `# BEGIN ZEROWEFT` ... `# END ZEROWEFT` section in `hosts_path`.
+/// Refuses to follow symlinks and refuses to overwrite if `# BEGIN ZEROWEFT` lacks a matching
+/// `# END ZEROWEFT` marker (never deletes trailing content).
 pub fn sync_hosts_block(hosts_path: &Path, entries: &[HostEntry]) -> io::Result<()> {
+    match fs::symlink_metadata(hosts_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to modify symlinked hosts file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let existing = match fs::read_to_string(hosts_path) {
         Ok(content) => content,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    let mut in_block = false;
+    for line in existing.lines() {
+        let t = line.trim();
+        if t == BEGIN_MARKER {
+            in_block = true;
+        } else if t == END_MARKER {
+            in_block = false;
+        }
+    }
+    if in_block {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hosts file has '# BEGIN ZEROWEFT' without matching '# END ZEROWEFT'",
+        ));
+    }
     let updated = render_hosts_content(&existing, entries);
     let tmp = hosts_path.with_extension("zw.tmp");
     fs::write(&tmp, updated)?;

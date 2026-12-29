@@ -193,12 +193,8 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
     cfg_d.tick_interval = Duration::from_millis(50);
     cfg_d.handshake_retry_interval = Duration::from_millis(100);
 
-    let rc = RelayClient::connect(&relay_url, id_c.node_id())
-        .await
-        .unwrap();
-    let rd = RelayClient::connect(&relay_url, id_d.node_id())
-        .await
-        .unwrap();
+    let rc = RelayClient::connect(&relay_url, &id_c).await.unwrap();
+    let rd = RelayClient::connect(&relay_url, &id_d).await.unwrap();
     let mut tc = Tunnel::new(tun_c, sc, cfg_c);
     tc.attach_relay(rc);
     let mut td = Tunnel::new(tun_d, sd, cfg_d);

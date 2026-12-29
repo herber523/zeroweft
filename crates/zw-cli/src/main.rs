@@ -63,6 +63,9 @@ enum Commands {
     Id {
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Explicitly print network_secret (hidden by default)
+        #[arg(long)]
+        show_secret: bool,
     },
     /// Add a peer by NodeID (derives X25519 pubkey and virtual IP automatically)
     Add {
@@ -275,7 +278,10 @@ async fn main() {
             network_secret,
             force,
         } => cmd_init(config, network_secret, force),
-        Commands::Id { config } => cmd_id(config),
+        Commands::Id {
+            config,
+            show_secret,
+        } => cmd_id(config, show_secret),
         Commands::Add {
             peer_node_id,
             name,
@@ -361,7 +367,7 @@ fn cmd_init(
     Ok(())
 }
 
-fn cmd_id(config: Option<PathBuf>) -> Result<(), String> {
+fn cmd_id(config: Option<PathBuf>, show_secret: bool) -> Result<(), String> {
     let path = resolve_config_path(config)?;
     let cfg = load_config(&path)?;
     let identity = parse_identity(&cfg.interface)?;
@@ -372,8 +378,10 @@ fn cmd_id(config: Option<PathBuf>) -> Result<(), String> {
     println!("node_id: {}", hex::encode(node_id));
     println!("ipv4:    {ipv4}");
     println!("ipv6:    {ipv6}");
-    if let Some(ref secret) = cfg.discovery.network_secret {
-        println!("network_secret: {secret}");
+    if show_secret {
+        if let Some(ref secret) = cfg.discovery.network_secret {
+            println!("network_secret: {secret}");
+        }
     }
     Ok(())
 }

@@ -68,6 +68,19 @@ fn wire_format_sizes_and_chunking() {
 }
 
 #[test]
+fn three_peers_generate_unique_nonzero_session_indices() {
+    let mut indices = std::collections::HashSet::new();
+    for _ in 0..3 {
+        let (mut init, _resp) = new_pair();
+        let _ = init.initiate_handshake(1_000, &mut OsRng);
+        let idx = init.pending_session_index().expect("pending index");
+        assert_ne!(idx, 0);
+        assert!(indices.insert(idx), "session index collision: {idx}");
+    }
+    assert_eq!(indices.len(), 3);
+}
+
+#[test]
 fn full_handshake_out_of_order_chunks() {
     let (mut init, mut resp) = new_pair();
     let mut init_chunks = init.initiate_handshake(100, &mut OsRng);

@@ -18,7 +18,7 @@ use zeroweft_core::{
     RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist, HS_MSG_INIT,
     HS_MSG_RESP, PEER_RELAY_HEADER_LEN, ROSTER_META_GOSSIP_MAGIC, ROSTER_PAGE_GOSSIP_MAGIC,
 };
-use zeroweft_tun::{extract_dst_ip, AsyncTun};
+use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun};
 
 use crate::acl::allow_packet;
 use crate::cache::{EndpointCache, MAX_ENROLL_CLAIMS};
@@ -97,6 +97,7 @@ const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
 const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
+const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 /// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
 const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
 const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
@@ -262,6 +263,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     admitted_delegations: HashMap<NodeId, [u8; 16]>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
+    last_relay_reconnect: Option<Instant>,
     enable_peer_relay: bool,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
@@ -434,6 +436,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             admitted_delegations: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
+            last_relay_reconnect: None,
             enable_peer_relay: config.enable_peer_relay,
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
@@ -656,7 +659,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         // Auto-connect to blind relay if configured and not already attached.
         if self.relay.is_none() {
             if let Some(ref url) = self.relay_url {
-                if let Ok(client) = RelayClient::connect(url, self.identity.node_id()).await {
+                if let Ok(client) = RelayClient::connect(url, &self.identity).await {
                     self.relay = Some(client);
                 }
             }
@@ -727,8 +730,16 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     }
                 }
                 maybe_relay = recv_relay(&mut self.relay) => {
-                    if let Some((src_node_id, pkt)) = maybe_relay {
-                        self.handle_relay_packet(src_node_id, &pkt).await;
+                    match maybe_relay {
+                        Some((src_node_id, pkt)) => {
+                            self.handle_relay_packet(src_node_id, &pkt).await;
+                        }
+                        None => {
+                            // Clear closed relay handle immediately to avoid 100% CPU busy-spin;
+                            // run_maintenance will reconnect after a 5s cooldown.
+                            tracing::warn!("relay disconnected; clearing handle for reconnect");
+                            self.relay = None;
+                        }
                     }
                 }
                 maybe_ipc = accept_ipc(&ipc_listener) => {
@@ -984,11 +995,16 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let Some(peer) = self.peers.get_mut(&node_id) else {
             return;
         };
-        let outcome = peer.engine.handle_reassembled_handshake(&raw, &mut OsRng);
+        let outcome =
+            peer.engine
+                .handle_reassembled_handshake_at(&raw, Some(unix_now_ns()), &mut OsRng);
         self.apply_outcome(node_id, src, now, outcome).await;
     }
 
     async fn handle_cookie_reply(&mut self, packet: &[u8], src: SocketAddr, now: Instant) {
+        if !self.allow_ip_chunk(src.ip(), now) {
+            return;
+        }
         let Ok(reply) = CookieReply::decode(packet) else {
             return;
         };
@@ -1001,6 +1017,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let Some(peer) = self.peers.get_mut(&node_id) else {
             return;
         };
+        if !peer.engine.has_pending_handshake() {
+            return;
+        }
         if let Some(last_mac1) = peer.engine.pending_mac1() {
             if !verify_mac2(&reply.cookie, &last_mac1, &reply.mac2) {
                 return;
@@ -1106,10 +1125,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
-                let allowed = self
-                    .peers
-                    .get(&node_id)
-                    .is_none_or(|p| allow_packet(&p.acl_rules, &plaintext));
+                let allowed = self.peers.get(&node_id).is_some_and(|p| {
+                    extract_src_ip(&plaintext).is_some_and(|src_ip| p.allows_ip(src_ip))
+                        && allow_packet(&p.acl_rules, &plaintext)
+                });
                 if allowed {
                     let _ = self.tun.write_packet(&plaintext).await;
                 }
@@ -1269,6 +1288,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         self.relay_control_rates.retain(|_, (window_start, _)| {
             now.duration_since(*window_start) < Duration::from_secs(10)
         });
+
+        // Reconnect dropped WebSocket relay after a 5s cooldown.
+        if self.relay.is_none()
+            && self
+                .last_relay_reconnect
+                .is_none_or(|t| now.duration_since(t) >= RELAY_RECONNECT_INTERVAL)
+        {
+            if let Some(url) = self.relay_url.clone() {
+                self.last_relay_reconnect = Some(now);
+                if let Ok(client) = RelayClient::connect(&url, &self.identity).await {
+                    tracing::info!(relay = %url, "reconnected to blind relay");
+                    self.relay = Some(client);
+                }
+            }
+        }
 
         // Renew active UPnP IGD port mapping every 1800s (half of the 3600s lease).
         if self.upnp_lease.is_some()
@@ -1614,19 +1648,36 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                         }
                     }
                 }
-                if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, src) {
-                    if let Some(id) = delegation_id {
-                        self.record_enroll_claim(id, node_id);
-                        self.admitted_delegations.insert(node_id, id);
+                if fresh && !self.is_revoked(&node_id) {
+                    // Verify proof-of-possession (Ed25519 signature over HS_INIT) BEFORE
+                    // admitting the peer or burning the enrollment delegation claim.
+                    let x25519_public = zeroweft_core::derive_x25519_public_from_ed25519(&node_id)?;
+                    let mut probe = zeroweft_core::SessionEngine::new(
+                        self.identity.clone(),
+                        zeroweft_core::PeerConfig {
+                            node_id,
+                            x25519_public,
+                        },
+                    );
+                    let probe_out =
+                        probe.handle_reassembled_handshake_at(raw, Some(unix_now_ns()), &mut OsRng);
+                    if !matches!(probe_out.event, ReceiveEvent::HandshakeComplete { .. }) {
+                        return None;
                     }
-                    tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
-                    if let Some(log) = self.event_log.as_mut() {
-                        log.log(
-                            "cert_admitted",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
-                        );
+                    if self.peers.add_dynamic(node_id, src) {
+                        if let Some(id) = delegation_id {
+                            self.record_enroll_claim(id, node_id);
+                            self.admitted_delegations.insert(node_id, id);
+                        }
+                        tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
+                        if let Some(log) = self.event_log.as_mut() {
+                            log.log(
+                                "cert_admitted",
+                                serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                            );
+                        }
+                        return Some(node_id);
                     }
-                    return Some(node_id);
                 }
                 None
             }
@@ -1765,14 +1816,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         // Local delivery from peer-relay `sender_id` on behalf of `peer_id`.
-        if let Some(peer) = self.peers.get_mut(&peer_id) {
-            if peer.relay_peer.is_none() {
-                peer.learned_relay_peer = Some(sender_id);
-            }
-        } else if !matches!(
-            inner.first().copied().and_then(PacketType::from_byte),
-            Some(PacketType::CertPresent) | Some(PacketType::HandshakeChunk)
-        ) {
+        // Do NOT mutate `learned_relay_peer` until inner packet authentication succeeds.
+        if self.peers.get(&peer_id).is_none()
+            && !matches!(
+                inner.first().copied().and_then(PacketType::from_byte),
+                Some(PacketType::CertPresent) | Some(PacketType::HandshakeChunk)
+            )
+        {
             return;
         }
         self.handle_relay_packet_with_hint(peer_id, inner, Some(sender_id))
@@ -1836,17 +1886,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     return;
                 }
                 peer_id = resolved;
-                if let Some(relay_id) = relay_peer_hint {
-                    if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        if peer.relay_peer.is_none() {
-                            peer.learned_relay_peer = Some(relay_id);
-                        }
-                    }
-                }
                 let Some(peer) = self.peers.get_mut(&peer_id) else {
                     return;
                 };
-                peer.engine.handle_reassembled_handshake(&raw, &mut OsRng)
+                peer.engine
+                    .handle_reassembled_handshake_at(&raw, Some(unix_now_ns()), &mut OsRng)
             }
             Some(PacketType::DataFrame)
             | Some(PacketType::Keepalive)
@@ -1863,6 +1907,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         let mut handshake_completed = false;
         if authenticated {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
+                if let Some(relay_id) = relay_peer_hint {
+                    if peer.relay_peer.is_none() {
+                        peer.learned_relay_peer = Some(relay_id);
+                    }
+                }
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
@@ -1893,10 +1942,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
-                let allowed = self
-                    .peers
-                    .get(&peer_id)
-                    .is_none_or(|p| allow_packet(&p.acl_rules, &plaintext));
+                let allowed = self.peers.get(&peer_id).is_some_and(|p| {
+                    extract_src_ip(&plaintext).is_some_and(|src_ip| p.allows_ip(src_ip))
+                        && allow_packet(&p.acl_rules, &plaintext)
+                });
                 if allowed {
                     let _ = self.tun.write_packet(&plaintext).await;
                 }
@@ -2153,5 +2202,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bogus_hs_init_does_not_admit_peer_or_burn_claim() {
+        let admin =
+            Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
+        let enroll_key = Identity::generate(&mut OsRng);
+        let claimant =
+            Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let delegation = DelegationCert::sign(
+            &admin,
+            [0x33u8; 16],
+            enroll_key.node_id(),
+            "guest".to_string(),
+            now,
+            now + 900,
+        )
+        .unwrap();
+        let cert = NodeCert::sign(
+            &enroll_key,
+            claimant.node_id(),
+            "guest".to_string(),
+            now,
+            now + 86_400,
+        )
+        .unwrap();
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut cfg = TunnelConfig::new(admin.clone(), vec![]);
+        cfg.admin_pubkey = Some(admin.node_id());
+        let mut tunnel = Tunnel::new(tun, sock, cfg);
+
+        // Present valid CertPresent for claimant.
+        let mut frame = vec![PacketType::CertPresent as u8];
+        let enc = cert.encode();
+        frame.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&enc);
+        frame.extend_from_slice(&delegation.encode());
+        let src: SocketAddr = "127.0.0.1:43000".parse().unwrap();
+        tunnel.handle_cert_present(&frame, src, Instant::now());
+
+        // Craft a bogus HS_INIT claiming claimant's NodeId but signed by an attacker key.
+        let attacker =
+            Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
+        let mut fake_engine = zeroweft_core::SessionEngine::new(
+            attacker,
+            zeroweft_core::PeerConfig {
+                node_id: admin.node_id(),
+                x25519_public: admin.x25519_public(),
+            },
+        );
+        let chunks = fake_engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let mut raw = Vec::new();
+        for c in chunks {
+            raw.extend_from_slice(&c[5..]);
+        }
+        // Overwrite initiator_node_id field with claimant's NodeId (breaks signature).
+        raw[6..38].copy_from_slice(&claimant.node_id());
+
+        assert!(tunnel.resolve_handshake_peer(&raw, Some(src)).is_none());
+        assert!(!tunnel.has_peer(&claimant.node_id()));
+        assert!(!tunnel.enroll_claims.contains_key(&delegation.id));
+    }
+
+    #[test]
+    fn peer_allows_ip_blocks_spoofed_source_ip() {
+        let local = Identity::generate(&mut OsRng);
+        let peer = Identity::generate(&mut OsRng);
+        let allowed_ip: IpAddr = "100.64.5.10".parse().unwrap();
+        let spoofed_ip: IpAddr = "100.64.9.99".parse().unwrap();
+        let table = PeerTable::new(
+            &local,
+            vec![PeerSpec {
+                node_id: peer.node_id(),
+                x25519_public: peer.x25519_public(),
+                allowed_ips: vec![IpNet::from(allowed_ip)],
+                endpoint: None,
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
+            }],
+        );
+        let entry = table.get(&peer.node_id()).unwrap();
+        assert!(entry.allows_ip(allowed_ip));
+        assert!(!entry.allows_ip(spoofed_ip));
     }
 }

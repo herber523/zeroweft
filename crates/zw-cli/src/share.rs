@@ -129,8 +129,12 @@ pub async fn serve_file_conn(
         return write_status(&mut stream, "404 Not Found", b"not found\n").await;
     }
 
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\') && !c.is_control())
+        .collect();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;

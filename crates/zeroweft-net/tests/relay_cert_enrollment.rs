@@ -93,12 +93,8 @@ async fn relayed_cert_present_admits_peer_and_exchanges_l3_packets() {
     cfg_b.tick_interval = Duration::from_millis(40);
     cfg_b.handshake_retry_interval = Duration::from_millis(500);
 
-    let relay_a = RelayClient::connect(&relay_url, admin.node_id())
-        .await
-        .unwrap();
-    let relay_b = RelayClient::connect(&relay_url, id_b.node_id())
-        .await
-        .unwrap();
+    let relay_a = RelayClient::connect(&relay_url, &admin).await.unwrap();
+    let relay_b = RelayClient::connect(&relay_url, &id_b).await.unwrap();
 
     let mut tunnel_a = Tunnel::new(tun_a, sock_a, cfg_a);
     tunnel_a.attach_relay(relay_a);

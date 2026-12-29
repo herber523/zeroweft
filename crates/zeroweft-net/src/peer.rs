@@ -60,6 +60,11 @@ pub struct PeerEntry {
 }
 
 impl PeerEntry {
+    /// Returns `true` if `ip` falls inside any of this peer's allowed CIDR prefixes.
+    pub fn allows_ip(&self, ip: IpAddr) -> bool {
+        self.allowed_ips.iter().any(|net| net.contains(&ip))
+    }
+
     pub fn record_tx(&mut self, bytes: usize) {
         self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
         self.tx_packets = self.tx_packets.saturating_add(1);
