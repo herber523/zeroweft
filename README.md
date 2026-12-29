@@ -1,11 +1,11 @@
 # zeroweft
 
-**Post-quantum, zero-server L3 mesh VPN in pure Rust.**
+**Post-quantum, no coordination server L3 mesh VPN in pure Rust.**
 
 `zeroweft` weaves isolated machines into an encrypted Layer-3 network without a coordination server, without manual IP allocation, and without trusting any third-party infrastructure.
 
-- **Post-Quantum Forward Secrecy (HNDL-proof)**: Hybrid `X25519 + ML-KEM-768` (NIST FIPS 203) key exchange with zero-drop in-band rekeying.
-- **Zero-Server Rendezvous**: Discovers peer endpoints over **BitTorrent Mainline DHT (BEP 44)** and/or **Nostr Relays (WSS 443)**, with built-in RFC 5389 STUN reflexive IP discovery and simultaneous UDP hole punching.
+- **Post-Quantum Forward Secrecy (HNDL-proof)**: Hybrid `X25519 + ML-KEM-768` (FIPS 203 algorithm) key exchange with zero-drop in-band rekeying.
+- **No-Coordination-Server Rendezvous**: Discovers peer endpoints over **BitTorrent Mainline DHT (BEP 44)** and/or **Nostr Relays (WSS 443)**, with built-in RFC 5389 STUN reflexive IP discovery and simultaneous UDP hole punching.
 - **Zero-Config Identity & Addressing**: One `Ed25519` keypair per node derives everything—your `NodeID`, your static `X25519` key (birational curve conversion), and your deterministic virtual IPv4 (`100.64.0.0/10`) and IPv6 ULA (`fd7a::/16`).
 - **Blind Relay Fallback**: Optional zero-knowledge WebSocket relay (`zw relay`) for dual-symmetric NAT or UDP-blocked corporate networks.
 - **Cryptographic Revocation**: Admin-signed, versioned, anti-rollback `SignedBlocklist` enforced locally on every node—even against cached direct endpoints.
@@ -90,7 +90,7 @@ Now ping Machine B using its derived `100.64.x.y` IP (shown by `zw status`). No 
 
 | Layer | Primitive | Notes |
 | :--- | :--- | :--- |
-| **Key Exchange** | Hybrid `X25519 + ML-KEM-768` | FIPS 203 Level 3; protects recorded traffic against Harvest-Now-Decrypt-Later |
+| **Key Exchange** | Hybrid `X25519 + ML-KEM-768` | ML-KEM-768 (FIPS 203 algorithm, Level 3); protects recorded traffic against Harvest-Now-Decrypt-Later |
 | **Node Identity** | `Ed25519` (32-byte `NodeID`) | Also derives static `X25519` key & deterministic virtual IPv4/IPv6 |
 | **Data Plane AEAD** | `ChaCha20-Poly1305` | 256-bit key (128-bit post-quantum security against Grover); constant-time without AES-NI |
 | **KDF & DoS MAC1** | `BLAKE3` | Stateless `MAC1` silently drops unauthenticated packets with 0-byte response |

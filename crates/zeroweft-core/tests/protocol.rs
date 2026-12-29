@@ -78,7 +78,10 @@ fn full_handshake_out_of_order_chunks() {
         }
     ));
     assert_eq!(second.outbound.len(), 2);
-    assert_eq!(second.outbound[0].len(), CHUNK_HEADER_LEN + MAX_CHUNK_PAYLOAD);
+    assert_eq!(
+        second.outbound[0].len(),
+        CHUNK_HEADER_LEN + MAX_CHUNK_PAYLOAD
+    );
     assert_eq!(
         second.outbound[1].len(),
         CHUNK_HEADER_LEN + (HS_RESP_LEN - MAX_CHUNK_PAYLOAD)
@@ -167,9 +170,18 @@ fn replay_window_and_data_replay_rejection() {
     );
 
     // Replaying any of them is silently rejected.
-    assert_eq!(resp.receive_packet(&f2, 104, &mut OsRng).event, ReceiveEvent::None);
-    assert_eq!(resp.receive_packet(&f0, 105, &mut OsRng).event, ReceiveEvent::None);
-    assert_eq!(resp.receive_packet(&f1, 106, &mut OsRng).event, ReceiveEvent::None);
+    assert_eq!(
+        resp.receive_packet(&f2, 104, &mut OsRng).event,
+        ReceiveEvent::None
+    );
+    assert_eq!(
+        resp.receive_packet(&f0, 105, &mut OsRng).event,
+        ReceiveEvent::None
+    );
+    assert_eq!(
+        resp.receive_packet(&f1, 106, &mut OsRng).event,
+        ReceiveEvent::None
+    );
 }
 
 #[test]
@@ -236,7 +248,10 @@ fn in_band_rekey_preserves_in_flight_packets() {
 
     // In-flight packet from the old session still decrypts cleanly after responder rekeyed!
     let out = resp.receive_packet(&in_flight_old, 2002, &mut OsRng);
-    assert_eq!(out.event, ReceiveEvent::Data(b"in-flight-before-rekey".to_vec()));
+    assert_eq!(
+        out.event,
+        ReceiveEvent::Data(b"in-flight-before-rekey".to_vec())
+    );
 
     // Complete rekey on initiator.
     for pkt in rekey_resp {

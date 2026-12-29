@@ -12,8 +12,8 @@ use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use zeroweft_core::{
-    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId,
-    PacketType, ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP,
+    BlocklistError, BlocklistState, ChunkReassembler, HandshakeChunk, Identity, NodeId, PacketType,
+    ReceiveEvent, SignedBlocklist, HS_MSG_INIT, HS_MSG_RESP,
 };
 use zeroweft_tun::{extract_dst_ip, AsyncTun};
 
@@ -21,7 +21,9 @@ use crate::cache::EndpointCache;
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 use crate::relay::RelayClient;
-use crate::stun::{discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT};
+use crate::stun::{
+    discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
+};
 
 /// Default keepalive interval for idle established sessions.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -185,7 +187,12 @@ impl<T: AsyncTun> Tunnel<T, NoDiscovery> {
 
 impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
     /// Creates a tunnel with a pluggable [`Discovery`] backend and optional admin-signed blocklist.
-    pub fn with_discovery(tun: T, socket: UdpSocket, mut config: TunnelConfig, discovery: D) -> Self {
+    pub fn with_discovery(
+        tun: T,
+        socket: UdpSocket,
+        mut config: TunnelConfig,
+        discovery: D,
+    ) -> Self {
         let cache = config
             .endpoint_cache_path
             .as_deref()
@@ -265,7 +272,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     /// Applies a newer admin-signed [`SignedBlocklist`] and immediately drops any
     /// active/pending sessions belonging to revoked peers.
-    pub fn apply_blocklist(&mut self, list: &SignedBlocklist) -> Result<Vec<NodeId>, BlocklistError> {
+    pub fn apply_blocklist(
+        &mut self,
+        list: &SignedBlocklist,
+    ) -> Result<Vec<NodeId>, BlocklistError> {
         let state = self
             .blocklist
             .as_mut()
@@ -596,7 +606,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     .as_secs();
                 let ann = PeerAnnouncement::sign(&self.identity, ts, addrs.clone());
                 if self.discovery.publish(&self.identity, &ann).await.is_ok() {
-                    println!("discovery: published {} candidate(s): {addrs:?}", addrs.len());
+                    println!(
+                        "discovery: published {} candidate(s): {addrs:?}",
+                        addrs.len()
+                    );
                 }
             }
             self.last_publish = Some(now);

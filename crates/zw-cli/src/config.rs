@@ -94,10 +94,47 @@ pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String>
 }
 
 pub fn load_config(path: &Path) -> Result<FileConfig, String> {
+    check_config_permissions(path)?;
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
     toml::from_str::<FileConfig>(&raw)
         .map_err(|e| format!("failed to parse config {}: {e}", path.display()))
+}
+
+/// Ensures a config file containing private key material is not readable/writable by group or others.
+#[cfg(unix)]
+pub fn check_config_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("failed to stat config {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "insecure permissions {:o} on {}: run `chmod 600 {}`",
+            mode,
+            path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_config_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Restricts a config file to owner read/write (`0600`) on Unix systems.
+#[cfg(unix)]
+pub fn set_private_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to set mode 0600 on {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn set_private_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 pub fn parse_identity(iface: &InterfaceConfig) -> Result<Identity, String> {
@@ -130,9 +167,7 @@ pub fn parse_peers(peers: &[PeerFileConfig]) -> Result<Vec<PeerSpec>, String> {
         .map(|(i, p)| {
             let node_id = decode_key32(&p.public_key, &format!("peer[{i}].public_key"))?;
             let x25519_public = match p.x25519_public_key {
-                Some(ref x_hex) => {
-                    decode_key32(x_hex, &format!("peer[{i}].x25519_public_key"))?
-                }
+                Some(ref x_hex) => decode_key32(x_hex, &format!("peer[{i}].x25519_public_key"))?,
                 None => derive_x25519_public_from_ed25519(&node_id).ok_or_else(|| {
                     format!("peer[{i}].public_key is not a valid Ed25519 public key")
                 })?,
@@ -173,10 +208,7 @@ pub fn load_blocklist(cfg: &DiscoveryConfig) -> Result<Option<SignedBlocklist>, 
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(format!(
-                "failed to read blocklist {}: {e}",
-                path.display()
-            ));
+            return Err(format!("failed to read blocklist {}: {e}", path.display()));
         }
     };
     let list = SignedBlocklist::decode(&bytes)

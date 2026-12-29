@@ -16,7 +16,7 @@ pub struct PeerSpec {
     pub endpoint: Option<SocketAddr>,
 }
 
-    /// Runtime state for a single configured peer.
+/// Runtime state for a single configured peer.
 pub struct PeerEntry {
     pub node_id: NodeId,
     pub allowed_ips: Vec<IpNet>,
