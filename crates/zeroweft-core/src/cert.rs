@@ -197,12 +197,8 @@ impl DelegationCert {
         })
     }
 
-    pub fn verify(&self, admin_pubkey: &NodeId, now_secs: u64) -> bool {
-        if self.name.len() > MAX_CERT_NAME_LEN
-            || self.expires_at <= self.issued_at
-            || self.issued_at > now_secs.saturating_add(MAX_CERT_FUTURE_SKEW_SECS)
-            || now_secs >= self.expires_at
-        {
+    pub fn verify_signature(&self, admin_pubkey: &NodeId) -> bool {
+        if self.name.len() > MAX_CERT_NAME_LEN || self.expires_at <= self.issued_at {
             return false;
         }
         let unsigned = encode_delegation_unsigned(
@@ -215,6 +211,15 @@ impl DelegationCert {
         let mut payload = DELEGATION_DOMAIN.to_vec();
         payload.extend_from_slice(&unsigned);
         verify_bytes(admin_pubkey, &payload, &self.admin_sig)
+    }
+
+    pub fn verify(&self, admin_pubkey: &NodeId, now_secs: u64) -> bool {
+        if self.issued_at > now_secs.saturating_add(MAX_CERT_FUTURE_SKEW_SECS)
+            || now_secs >= self.expires_at
+        {
+            return false;
+        }
+        self.verify_signature(admin_pubkey)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -273,15 +278,24 @@ fn encode_delegation_unsigned(
 
 impl NodeCert {
     /// Verify admin -> delegation -> this cert chain (name pre-bound, short-lived).
+    ///
+    /// The delegation window restricts when the NodeCert may be *issued*, while
+    /// the resulting NodeCert remains valid up to `MAX_DELEGATED_CERT_LIFETIME_SECS`
+    /// past `delegation.issued_at`.
     pub fn verify_delegated(
         &self,
         admin_pubkey: &NodeId,
         delegation: &DelegationCert,
         now_secs: u64,
     ) -> bool {
-        delegation.verify(admin_pubkey, now_secs)
+        delegation.verify_signature(admin_pubkey)
             && self.name == delegation.name
-            && self.expires_at <= delegation.issued_at + MAX_DELEGATED_CERT_LIFETIME_SECS
+            && self.issued_at >= delegation.issued_at
+            && self.issued_at <= delegation.expires_at
+            && self.expires_at
+                <= delegation
+                    .issued_at
+                    .saturating_add(MAX_DELEGATED_CERT_LIFETIME_SECS)
             && self.verify(&delegation.enroll_pubkey, now_secs)
     }
 }

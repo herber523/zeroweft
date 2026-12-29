@@ -10,6 +10,9 @@ use zeroweft_core::{
     NodeId, PeerConfig, RosterError, RosterMeta, RosterPage, RosterVerifier, SessionEngine,
 };
 
+/// Maximum number of peers allowed in [`PeerTable`] when admitting dynamically via NodeCert.
+pub const MAX_DYNAMIC_PEERS: usize = 256;
+
 /// Static peer configuration passed into [`Tunnel`](crate::Tunnel).
 #[derive(Debug, Clone)]
 pub struct PeerSpec {
@@ -225,9 +228,9 @@ impl PeerTable {
     }
 
     /// Dynamically add a peer admitted via a verified NodeCert presentation.
-    /// Returns false if already present or the NodeId is not a valid Ed25519 key.
+    /// Returns false if already present, peer cap is reached, or the NodeId is not a valid Ed25519 key.
     pub fn add_dynamic(&mut self, node_id: NodeId, endpoint: Option<SocketAddr>) -> bool {
-        if self.peers.contains_key(&node_id) {
+        if self.peers.contains_key(&node_id) || self.peers.len() >= MAX_DYNAMIC_PEERS {
             return false;
         }
         let Some(x25519_public) = derive_x25519_public_from_ed25519(&node_id) else {
@@ -236,7 +239,10 @@ impl PeerTable {
         let spec = PeerSpec {
             node_id,
             x25519_public,
-            allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&node_id)))],
+            allowed_ips: vec![
+                IpNet::from(IpAddr::V4(derive_node_ipv4(&node_id))),
+                IpNet::from(IpAddr::V6(derive_node_ipv6(&node_id))),
+            ],
             endpoint,
         };
         let table = PeerTable::new(&self.local_identity, vec![spec]);

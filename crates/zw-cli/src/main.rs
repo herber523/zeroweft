@@ -368,6 +368,16 @@ fn cmd_add(
     Ok(())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EnrollBlob {
+    admin: String,
+    secret: String,
+    epoch: u32,
+    delegation: String,
+    enroll_key: String,
+    name: String,
+}
+
 fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String> {
     let path = resolve_config_path(config)?;
     let cfg = load_config(&path)?;
@@ -387,15 +397,15 @@ fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String
         now + 900,
     )
     .map_err(|e| format!("failed to sign delegation: {e}"))?;
-    let blob = format!(
-        "{{\"admin\":\"{}\",\"secret\":\"{}\",\"epoch\":{},\"delegation\":\"{}\",\"enroll_key\":\"{}\",\"name\":\"{}\"}}",
-        hex::encode(admin.node_id()),
-        hex::encode(secret),
-        cfg.discovery.network_epoch,
-        hex::encode(delegation.encode()),
-        hex::encode(enroll_identity.ed25519_secret_bytes()),
-        name.replace('"', ""),
-    );
+    let blob = serde_json::to_string(&EnrollBlob {
+        admin: hex::encode(admin.node_id()),
+        secret: hex::encode(secret),
+        epoch: cfg.discovery.network_epoch,
+        delegation: hex::encode(delegation.encode()),
+        enroll_key: hex::encode(enroll_identity.ed25519_secret_bytes()),
+        name: name.clone(),
+    })
+    .map_err(|e| format!("failed to encode enrollment blob: {e}"))?;
     eprintln!("warning: enrollment blob for '{name}' is valid 15 minutes, first claim only; send privately.");
     println!("zw://enroll/v1/{}", hex::encode(blob.as_bytes()));
     Ok(())
@@ -426,28 +436,19 @@ fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>) -> Result<(), Str
 fn cmd_join_enroll(hex_blob: &str, config: Option<PathBuf>) -> Result<(), String> {
     let raw = hex::decode(hex_blob).map_err(|_| "invalid enrollment blob".to_string())?;
     let text = String::from_utf8(raw).map_err(|_| "invalid enrollment blob".to_string())?;
-    let get = |key: &str| -> Result<String, String> {
-        let pat = format!("\"{key}\":\"");
-        let start = text.find(&pat).ok_or("enrollment blob missing field")? + pat.len();
-        let end = text[start..].find('"').ok_or("enrollment blob malformed")? + start;
-        Ok(text[start..end].to_string())
-    };
-    let admin_id = decode_key32(&get("admin")?, "admin")?;
-    let secret = decode_key32(&get("secret")?, "secret")?;
-    let epoch: u32 = text
-        .split("\"epoch\":")
-        .nth(1)
-        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|n| n.parse().ok())
-        .ok_or("enrollment blob missing epoch")?;
+    let blob: EnrollBlob =
+        serde_json::from_str(&text).map_err(|e| format!("invalid enrollment blob JSON: {e}"))?;
+    let admin_id = decode_key32(&blob.admin, "admin")?;
+    let secret = decode_key32(&blob.secret, "secret")?;
+    let epoch = blob.epoch;
     let delegation = DelegationCert::decode(
-        &hex::decode(get("delegation")?).map_err(|_| "invalid delegation".to_string())?,
+        &hex::decode(&blob.delegation).map_err(|_| "invalid delegation".to_string())?,
     )
     .map_err(|e| format!("invalid delegation: {e}"))?;
     if !delegation.verify(&admin_id, unix_now()) {
         return Err("enrollment delegation invalid or expired (15 min window)".to_string());
     }
-    let enroll_key = decode_key32(&get("enroll_key")?, "enroll_key")?;
+    let enroll_key = decode_key32(&blob.enroll_key, "enroll_key")?;
     let enroll_identity = Identity::from_ed25519_bytes(enroll_key);
 
     let path = resolve_config_path(config)?;
@@ -469,8 +470,10 @@ fn cmd_join_enroll(hex_blob: &str, config: Option<PathBuf>) -> Result<(), String
     let cert_path = dir.join("node-cert.bin");
     let delegation_path = dir.join("delegation.bin");
     fs::write(&cert_path, cert.encode()).map_err(|e| format!("write cert: {e}"))?;
+    set_private_permissions(&cert_path)?;
     fs::write(&delegation_path, delegation.encode())
         .map_err(|e| format!("write delegation: {e}"))?;
+    set_private_permissions(&delegation_path)?;
 
     let raw_cfg = fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
     let mut lines: Vec<String> = raw_cfg
@@ -646,11 +649,16 @@ async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(
 
     let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
     let node_cert = load_node_cert(&cfg.discovery)?;
+    let delegation = load_delegation(&cfg.discovery)?;
     if let (Some(ref admin_pk), Some(ref cert)) = (admin_pubkey, &node_cert) {
         if cert.node_id != identity.node_id() {
             return Err("local node_cert does not match interface NodeID".to_string());
         }
-        if !cert.verify(admin_pk, unix_now()) {
+        let valid = match delegation {
+            Some(ref d) => cert.verify_delegated(admin_pk, d, unix_now()),
+            None => cert.verify(admin_pk, unix_now()),
+        };
+        if !valid {
             return Err("local node_cert is invalid or expired".to_string());
         }
     }
@@ -663,7 +671,7 @@ async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(
     tunnel_cfg.admin_pubkey = admin_pubkey;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
     tunnel_cfg.node_cert = node_cert;
-    tunnel_cfg.delegation = load_delegation(&cfg.discovery)?;
+    tunnel_cfg.delegation = delegation;
     tunnel_cfg.roster = roster;
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
     tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;

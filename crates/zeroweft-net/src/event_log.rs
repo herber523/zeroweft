@@ -29,7 +29,10 @@ impl EventLog {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        reject_symlink(&path)?;
+        let written = std::fs::symlink_metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(0);
         let log = Self {
             path,
             max_bytes,
@@ -40,6 +43,7 @@ impl EventLog {
     }
 
     fn open_append(&self) -> io::Result<std::fs::File> {
+        reject_symlink(&self.path)?;
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -54,6 +58,9 @@ impl EventLog {
     pub fn log(&mut self, event: &str, mut fields: serde_json::Value) {
         if self.written >= self.max_bytes {
             let rotated = self.path.with_extension("jsonl.1");
+            if reject_symlink(&self.path).is_err() || reject_symlink(&rotated).is_err() {
+                return;
+            }
             let _ = std::fs::rename(&self.path, &rotated);
             self.written = 0;
         }
@@ -74,6 +81,18 @@ impl EventLog {
                 self.written += line.len() as u64;
             }
         }
+    }
+}
+
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "event log path must not be a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

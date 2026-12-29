@@ -1,7 +1,7 @@
 //! Async dual-stack UDP tunnel event loop driving `zeroweft-core`,
 //! `zeroweft-tun`, signed revocation lists, and pluggable peer discovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -85,6 +85,7 @@ pub const DEFAULT_UPNP_RENEWAL_INTERVAL: Duration = Duration::from_secs(1800);
 const MAX_REASSEMBLERS: usize = 256;
 const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
+const MAX_ENROLL_CLAIMS: usize = 256;
 /// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
 const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
 const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
@@ -239,6 +240,8 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pending_certs: HashMap<NodeId, (NodeCert, Option<DelegationCert>, Instant)>,
     delegation: Option<DelegationCert>,
     enroll_claims: HashMap<[u8; 16], NodeId>,
+    enroll_claim_order: VecDeque<[u8; 16]>,
+    admitted_delegations: HashMap<NodeId, [u8; 16]>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
@@ -386,6 +389,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             pending_certs: HashMap::new(),
             delegation: config.delegation.clone(),
             enroll_claims: HashMap::new(),
+            enroll_claim_order: VecDeque::new(),
+            admitted_delegations: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
             enable_peer_relay: config.enable_peer_relay,
@@ -738,7 +743,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     /// Verify an admin-signed NodeCert presentation and remember it briefly so
     /// the following HS_INIT from an unknown peer can be admitted dynamically.
-    fn handle_cert_present(&mut self, packet: &[u8], _src: SocketAddr, now: Instant) {
+    fn handle_cert_present(&mut self, packet: &[u8], src: SocketAddr, now: Instant) {
+        if !self.allow_ip_chunk(src.ip(), now) {
+            return;
+        }
         let Some(admin_pk) = self.admin_pubkey else {
             return;
         };
@@ -815,7 +823,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         };
         // Per-source-IP rate limit on unauthenticated HandshakeChunks so spoofed floods
         // from attacker IPs cannot starve legitimate peers.
-        if !self.allow_handshake_chunk(src.ip(), now) {
+        if !self.allow_ip_chunk(src.ip(), now) {
             return;
         }
         if !self.reassemblers.contains_key(&src) && self.reassemblers.len() >= MAX_REASSEMBLERS {
@@ -929,27 +937,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                if bytes.starts_with(b"ZWCLAIM1") && bytes.len() == 8 + 16 + 32 {
-                    let id: [u8; 16] = bytes[8..24].try_into().unwrap();
-                    let claimant: NodeId = bytes[24..56].try_into().unwrap();
-                    match self.enroll_claims.get(&id) {
-                        None => {
-                            self.enroll_claims.insert(id, claimant);
-                        }
-                        Some(existing) if *existing != claimant => {
-                            // First claim wins; drop the later claimant if admitted here.
-                            self.peers.revoke_peer(claimant);
-                        }
-                        _ => {}
-                    }
-                } else {
-                    let reasm = self.gossip_reassemblers.entry(node_id).or_default();
-                    if let Some(list) = reasm.insert(&bytes) {
-                        if self.apply_blocklist(&list).is_ok() {
-                            self.gossip_blocklist().await;
-                        }
-                    }
-                }
+                self.handle_gossip_payload(node_id, &bytes).await;
             }
             _ => {}
         }
@@ -967,14 +955,57 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
     }
 
+    fn record_enroll_claim(&mut self, id: [u8; 16], claimant: NodeId) {
+        if self.enroll_claims.contains_key(&id) {
+            return;
+        }
+        if self.enroll_claims.len() >= MAX_ENROLL_CLAIMS {
+            if let Some(oldest) = self.enroll_claim_order.pop_front() {
+                self.enroll_claims.remove(&oldest);
+            }
+        }
+        self.enroll_claims.insert(id, claimant);
+        self.enroll_claim_order.push_back(id);
+    }
+
+    async fn handle_gossip_payload(&mut self, sender_node_id: NodeId, bytes: &[u8]) {
+        if bytes.starts_with(b"ZWCLAIM1") && bytes.len() == 8 + 16 + 32 {
+            let id: [u8; 16] = bytes[8..24].try_into().unwrap();
+            let claimant: NodeId = bytes[24..56].try_into().unwrap();
+            match self.enroll_claims.get(&id) {
+                None => {
+                    self.record_enroll_claim(id, claimant);
+                }
+                Some(existing) if *existing != claimant => {
+                    // First claim wins; only revoke if the peer was admitted under this delegation.
+                    if self.admitted_delegations.get(&claimant) == Some(&id) {
+                        self.peers.revoke_peer(claimant);
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let reasm = self.gossip_reassemblers.entry(sender_node_id).or_default();
+            if let Some(list) = reasm.insert(bytes) {
+                if self.apply_blocklist(&list).is_ok() {
+                    self.gossip_blocklist().await;
+                }
+            }
+        }
+    }
+
     async fn gossip_enroll_claims(&mut self) {
         let claims: Vec<([u8; 16], NodeId)> =
             self.enroll_claims.iter().map(|(k, v)| (*k, *v)).collect();
         if claims.is_empty() {
             return;
         }
-        let mut out = Vec::new();
+        let mut udp_out = Vec::new();
+        let mut relay_out = Vec::new();
         for peer_id in self.peers.peer_ids() {
+            if self.is_revoked(&peer_id) {
+                continue;
+            }
             if let Some(peer) = self.peers.get_mut(&peer_id) {
                 for (id, claimant) in &claims {
                     let mut payload = b"ZWCLAIM1".to_vec();
@@ -982,14 +1013,21 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     payload.extend_from_slice(claimant);
                     if let Ok(frame) = peer.engine.encrypt_gossip_payload(&payload) {
                         if let Some(ep) = peer.endpoint {
-                            out.push((ep, frame));
+                            udp_out.push((ep, frame));
+                        } else if self.relay.is_some() {
+                            relay_out.push((peer_id, frame));
                         }
                     }
                 }
             }
         }
-        for (ep, frame) in out {
+        for (ep, frame) in udp_out {
             let _ = send_udp(&self.socket, &frame, ep).await;
+        }
+        if let Some(ref relay) = self.relay {
+            for (peer_id, frame) in relay_out {
+                let _ = relay.send(peer_id, &frame).await;
+            }
         }
     }
 
@@ -1304,7 +1342,8 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 if fresh && !self.is_revoked(&node_id) && self.peers.add_dynamic(node_id, Some(src))
                 {
                     if let Some(id) = delegation_id {
-                        self.enroll_claims.insert(id, node_id);
+                        self.record_enroll_claim(id, node_id);
+                        self.admitted_delegations.insert(node_id, id);
                     }
                     tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
                     if let Some(log) = self.event_log.as_mut() {
@@ -1329,7 +1368,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         now.duration_since(self.started_at).as_millis() as u64
     }
 
-    fn allow_handshake_chunk(&mut self, ip: IpAddr, now: Instant) -> bool {
+    fn allow_ip_chunk(&mut self, ip: IpAddr, now: Instant) -> bool {
         if !self.ip_chunk_rates.contains_key(&ip) && self.ip_chunk_rates.len() >= MAX_RATE_LIMIT_IPS
         {
             self.ip_chunk_rates
@@ -1511,12 +1550,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 let _ = self.tun.write_packet(&plaintext).await;
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
-                let reasm = self.gossip_reassemblers.entry(src_node_id).or_default();
-                if let Some(list) = reasm.insert(&bytes) {
-                    if self.apply_blocklist(&list).is_ok() {
-                        self.gossip_blocklist().await;
-                    }
-                }
+                self.handle_gossip_payload(src_node_id, &bytes).await;
             }
             _ => {}
         }
@@ -1582,4 +1616,95 @@ fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipnet::IpNet;
+    use zeroweft_core::derive_node_ipv4;
+    use zeroweft_tun::MockTun;
+
+    fn make_claim(id: [u8; 16], claimant: NodeId) -> Vec<u8> {
+        let mut p = b"ZWCLAIM1".to_vec();
+        p.extend_from_slice(&id);
+        p.extend_from_slice(&claimant);
+        p
+    }
+
+    #[tokio::test]
+    async fn forged_zwclaim1_does_not_revoke_unrelated_or_admin_peer() {
+        let local = Identity::generate(&mut OsRng);
+        let admin = Identity::generate(&mut OsRng);
+        let legitimate = Identity::generate(&mut OsRng);
+        let other = Identity::generate(&mut OsRng);
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let admin_ep: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let mut cfg = TunnelConfig::new(
+            local,
+            vec![PeerSpec {
+                node_id: admin.node_id(),
+                x25519_public: admin.x25519_public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&admin.node_id())))],
+                endpoint: Some(admin_ep),
+            }],
+        );
+        cfg.admin_pubkey = Some(admin.node_id());
+        let mut tunnel = Tunnel::new(tun, sock, cfg);
+
+        let delegation_id = [0x42u8; 16];
+        // First claim recorded for `legitimate`.
+        tunnel
+            .handle_gossip_payload(
+                admin.node_id(),
+                &make_claim(delegation_id, legitimate.node_id()),
+            )
+            .await;
+        // Forged conflicting claim targeting the static admin peer must NOT revoke admin.
+        tunnel
+            .handle_gossip_payload(other.node_id(), &make_claim(delegation_id, admin.node_id()))
+            .await;
+        assert_eq!(tunnel.peer_endpoint(&admin.node_id()), Some(admin_ep));
+
+        // Now dynamically admit `other` under a DIFFERENT delegation id.
+        let other_ep: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        assert!(tunnel.peers.add_dynamic(other.node_id(), Some(other_ep)));
+        tunnel
+            .admitted_delegations
+            .insert(other.node_id(), [0x99u8; 16]);
+        tunnel
+            .handle_gossip_payload(admin.node_id(), &make_claim(delegation_id, other.node_id()))
+            .await;
+        assert_eq!(tunnel.peer_endpoint(&other.node_id()), Some(other_ep));
+
+        // A conflicting claim matching `other`'s ACTUAL delegation id DOES revoke `other`.
+        tunnel
+            .handle_gossip_payload(
+                admin.node_id(),
+                &make_claim([0x99u8; 16], legitimate.node_id()),
+            )
+            .await;
+        tunnel
+            .handle_gossip_payload(admin.node_id(), &make_claim([0x99u8; 16], other.node_id()))
+            .await;
+        assert_eq!(tunnel.peer_endpoint(&other.node_id()), None);
+    }
+
+    #[tokio::test]
+    async fn enroll_claims_is_bounded_to_max() {
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut tunnel = Tunnel::new(tun, sock, TunnelConfig::new(local, vec![]));
+        let claimant = Identity::generate(&mut OsRng).node_id();
+        for i in 0..(MAX_ENROLL_CLAIMS + 32) {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            tunnel.record_enroll_claim(id, claimant);
+        }
+        assert_eq!(tunnel.enroll_claims.len(), MAX_ENROLL_CLAIMS);
+        assert_eq!(tunnel.enroll_claim_order.len(), MAX_ENROLL_CLAIMS);
+    }
 }

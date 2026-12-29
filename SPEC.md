@@ -19,6 +19,10 @@ Each node holds a single 32-byte Ed25519 signing seed:
 | `0x01` | `HandshakeChunk` | Fragmented handshake message (`<= 1000 B` payload) |
 | `0x02` | `DataFrame` | Encrypted L3 IP packet (1:1, no chunking) |
 | `0x03` | `Keepalive` | Session liveness probe (`13 B`) |
+| `0x04` | `CookieReply` | Stateless DoS cookie reply |
+| `0x05` | `BlocklistGossip` | Encrypted signed blocklist / `ZWCLAIM1` gossip |
+| `0x06` | `PeerRelay` | 1-hop blind peer-to-peer relay envelope |
+| `0x07` | `CertPresent` | NodeCert (+ optional `DelegationCert`) presentation before `HS_INIT` |
 
 ### `HandshakeChunk` (`0x01`)
 
@@ -147,3 +151,45 @@ end-64  64      signature (Ed25519 over "zeroweft-v1-announce" || preceding byte
   Worst-case size: `256 B` (well under BEP 44's `1000 B` cap).
 - Nostr `d`/`t` blinded tag (when `network_secret` is set):
   `hex(BLAKE3_keyed(network_secret, node_id)[0..16])` (32 hex chars).
+
+## 7. `CertPresent` (`0x07`), `DelegationCert`, and `ZWCLAIM1`
+
+### `CertPresent` (`0x07`)
+
+Sent immediately ahead of `HS_INIT` when a node holds a `NodeCert`. Receivers rate-limit `0x07` per source IP before any Ed25519 verification and cache verified certificates briefly to dynamically admit unknown peers (up to `MAX_DYNAMIC_PEERS = 256`, with both derived IPv4 and IPv6 `allowed_ips`).
+
+```text
+Offset  Size      Field
+0       1         packet_type = 0x07
+1       2         cert_len (u16 BE)
+3       cert_len  encoded NodeCert
+end     0..var    optional encoded DelegationCert
+```
+
+### `DelegationCert`
+
+Admin-signed short-lived delegation authorizing an ephemeral enrollment key to issue a single named `NodeCert` (typically 15-minute issuance window, `NodeCert` lifetime bounded to `MAX_DELEGATED_CERT_LIFETIME_SECS = 7 days` from `delegation.issued_at`).
+
+```text
+Offset  Size      Field
+0       16        id (random 128-bit claim ID)
+16      32        enroll_pubkey (Ed25519 pubkey)
+48      1         name_len (<= 32)
+49      name_len  UTF-8 name
+off     8         issued_at (u64 BE, Unix seconds)
+off+8   8         expires_at (u64 BE, Unix seconds)
+off+16  64        admin_sig (Ed25519 over "zeroweft-v1-enroll-delegation" || preceding bytes)
+```
+
+### `ZWCLAIM1` First-Claim Gossip
+
+Carried inside `BlocklistGossip` (`0x05`) over both direct UDP and relay paths (bounded to `MAX_ENROLL_CLAIMS = 256` entries, FIFO eviction):
+
+```text
+Offset  Size  Field
+0       8     magic = "ZWCLAIM1"
+8       16    delegation_id
+24      32    claimant_node_id
+```
+
+On first sighting of `delegation_id`, peers record `(delegation_id -> claimant_node_id)`. On a conflicting claim for an already-recorded `delegation_id`, a peer revokes `claimant_node_id` **only** if that peer was dynamically admitted under that exact `delegation_id`.
