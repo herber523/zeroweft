@@ -197,7 +197,44 @@ pub fn cmd_add(
     Ok(())
 }
 
-fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String> {
+/// Renders a compact UTF-8 half-block (`▀`/`▄`/`█`/` `) QR code for terminal scanning.
+pub fn render_ascii_qr(data: &str) -> Result<String, String> {
+    use qrcode::types::Color;
+    use qrcode::QrCode;
+
+    let code = QrCode::new(data.as_bytes()).map_err(|e| format!("QR encoding failed: {e}"))?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let is_dark = |x: isize, y: isize| -> bool {
+        if x < 0 || y < 0 || x >= width as isize || y >= width as isize {
+            return false;
+        }
+        colors[(y as usize) * width + (x as usize)] == Color::Dark
+    };
+
+    let mut out = String::new();
+    let quiet = 1isize;
+    let total = width as isize + quiet * 2;
+    let mut y = -quiet;
+    while y < total - quiet {
+        for x in -quiet..total - quiet {
+            let top = is_dark(x, y);
+            let bot = is_dark(x, y + 1);
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+        y += 2;
+    }
+    Ok(out)
+}
+
+fn cmd_invite_enroll(config: Option<PathBuf>, name: String, qr: bool) -> Result<(), String> {
     let path = resolve_config_path(config)?;
     let cfg = load_config(&path)?;
     let admin = parse_identity(&cfg.interface)?;
@@ -225,12 +262,15 @@ fn cmd_invite_enroll(config: Option<PathBuf>, name: String) -> Result<(), String
     )?;
     eprintln!("warning: enrollment blob for '{name}' is valid 15 minutes, first claim only; send privately.");
     println!("{uri}");
+    if qr {
+        eprint!("{}", render_ascii_qr(&uri)?);
+    }
     Ok(())
 }
 
-pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>) -> Result<(), String> {
+pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>, qr: bool) -> Result<(), String> {
     if let Some(name) = enroll {
-        return cmd_invite_enroll(config, name);
+        return cmd_invite_enroll(config, name, qr);
     }
     let path = resolve_config_path(config)?;
     let cfg = load_config(&path)?;
@@ -241,12 +281,16 @@ pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>) -> Result<(),
     eprintln!(
         "warning: this invite URI contains network_secret; avoid shell history, logs, or screenshots (bump network_epoch to rotate)."
     );
-    println!(
+    let uri = format!(
         "zw://v1/{}/{}/{}",
         hex::encode(identity.node_id()),
         hex::encode(secret),
         epoch
     );
+    println!("{uri}");
+    if qr {
+        eprint!("{}", render_ascii_qr(&uri)?);
+    }
     Ok(())
 }
 
@@ -503,5 +547,14 @@ mod tests {
                 .map(|p| p.to_string_lossy().into_owned()),
             Some(weird_path)
         );
+    }
+
+    #[test]
+    fn render_ascii_qr_emits_half_block_matrix_for_enroll_uri() {
+        let uri = "zw://e/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let qr = render_ascii_qr(uri).unwrap();
+        assert!(!qr.trim().is_empty());
+        assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄'));
+        assert!(qr.lines().count() >= 10);
     }
 }

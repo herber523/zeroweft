@@ -39,9 +39,11 @@ fn signed_roster_multi_page_reconstruction_and_anti_rollback() {
 
     // Build 40 entries -> spans multiple pages, each strictly <= 950 bytes.
     let entries: Vec<RosterEntry> = (0..40)
-        .map(|i| RosterEntry {
-            node_id: Identity::generate(&mut OsRng).node_id(),
-            name: format!("node-{i:02}-prod"),
+        .map(|i| {
+            RosterEntry::simple(
+                Identity::generate(&mut OsRng).node_id(),
+                format!("node-{i:02}-prod"),
+            )
         })
         .collect();
 
@@ -112,19 +114,15 @@ fn roster_verifier_rejects_empty_duplicates_future_ts_and_respects_floor() {
     // 2. Duplicate node_id across entries/pages rejected.
     let dup_node = Identity::generate(&mut OsRng).node_id();
     let mut dup_entries: Vec<RosterEntry> = (0..38)
-        .map(|i| RosterEntry {
-            node_id: Identity::generate(&mut OsRng).node_id(),
-            name: format!("node-{i:02}-prod"),
+        .map(|i| {
+            RosterEntry::simple(
+                Identity::generate(&mut OsRng).node_id(),
+                format!("node-{i:02}-prod"),
+            )
         })
         .collect();
-    dup_entries.push(RosterEntry {
-        node_id: dup_node,
-        name: "first".to_string(),
-    });
-    dup_entries.push(RosterEntry {
-        node_id: dup_node,
-        name: "second".to_string(),
-    });
+    dup_entries.push(RosterEntry::simple(dup_node, "first".to_string()));
+    dup_entries.push(RosterEntry::simple(dup_node, "second".to_string()));
     let (dup_meta, dup_pages) = RosterBuilder::build_pages(1, 1_000, &dup_entries, &admin).unwrap();
     assert_eq!(
         verifier.verify_and_assemble_at(&dup_meta, &dup_pages, 1_000),
@@ -133,10 +131,7 @@ fn roster_verifier_rejects_empty_duplicates_future_ts_and_respects_floor() {
     assert_eq!(verifier.current_version(), None);
 
     // 3. Future timestamp beyond 120s skew rejected.
-    let valid_entries = vec![RosterEntry {
-        node_id: dup_node,
-        name: "ok".to_string(),
-    }];
+    let valid_entries = vec![RosterEntry::simple(dup_node, "ok".to_string())];
     let (future_meta, future_pages) =
         RosterBuilder::build_pages(1, 1_200, &valid_entries, &admin).unwrap();
     assert_eq!(
@@ -286,6 +281,44 @@ fn delegated_cert_issued_30s_after_delegation_verifies_3_days_later() {
     )
     .unwrap();
     assert!(skewed_cert.verify_delegated(&admin.node_id(), &delegation, delegation_issued));
+}
+
+#[test]
+fn roster_v2_routes_and_acls_roundtrip_and_page_limit() {
+    let admin = Identity::generate(&mut OsRng);
+    let entries = vec![
+        RosterEntry {
+            node_id: Identity::generate(&mut OsRng).node_id(),
+            name: "gateway".to_string(),
+            advertised_routes: vec!["192.168.10.0/24".to_string(), "fd7a:1::/48".to_string()],
+            acl_rules: vec!["tcp:22".to_string(), "icmp".to_string()],
+        },
+        RosterEntry::simple(
+            Identity::generate(&mut OsRng).node_id(),
+            "laptop".to_string(),
+        ),
+    ];
+    let (meta, pages) = RosterBuilder::build_pages(1, 1_700_000_000, &entries, &admin).unwrap();
+    for page in &pages {
+        let raw = page.encode();
+        assert!(raw.len() <= MAX_ROSTER_PAGE_BYTES);
+        assert_eq!(raw[0], 3, "extended page uses type=3");
+        let dec = RosterPage::decode(&raw).unwrap();
+        assert_eq!(dec, *page);
+    }
+    let mut verifier = RosterVerifier::new(admin.node_id());
+    let assembled = verifier
+        .verify_and_assemble_at(&meta, &pages, 1_700_000_000)
+        .unwrap();
+    assert_eq!(assembled, entries);
+
+    // Pure-empty pages stay on v0.3.x type=2 for strict backwards compatibility.
+    let simple = vec![RosterEntry::simple(
+        Identity::generate(&mut OsRng).node_id(),
+        "plain".to_string(),
+    )];
+    let (_, simple_pages) = RosterBuilder::build_pages(2, 1_700_000_000, &simple, &admin).unwrap();
+    assert_eq!(simple_pages[0].encode()[0], 2);
 }
 
 #[test]

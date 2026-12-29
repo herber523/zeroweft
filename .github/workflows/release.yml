@@ -95,3 +95,40 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  update-homebrew:
+    name: Update Homebrew Tap
+    needs: release
+    if: ${{ vars.HOMEBREW_TAP_REPO != '' && secrets.HOMEBREW_TAP_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Update Formula/zeroweft.rb
+        run: |
+          cd dist
+          sha256sum zw-*.tar.gz > SHA256SUMS.txt
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          ARM64_SHA="$(grep 'aarch64-apple-darwin.tar.gz' SHA256SUMS.txt | awk '{print $1}')"
+          LINUX_SHA="$(grep 'x86_64-unknown-linux-gnu.tar.gz' SHA256SUMS.txt | awk '{print $1}')"
+          cd ../tap
+          mkdir -p Formula
+          sed -i "s/version \".*\"/version \"${VERSION}\"/" Formula/zeroweft.rb
+          if [[ -n "$ARM64_SHA" ]]; then
+            sed -i "/aarch64-apple-darwin/{n;s/sha256 \".*\"/sha256 \"${ARM64_SHA}\"/;}" Formula/zeroweft.rb
+          fi
+          if [[ -n "$LINUX_SHA" ]]; then
+            sed -i "/x86_64-unknown-linux-gnu/{n;s/sha256 \".*\"/sha256 \"${LINUX_SHA}\"/;}" Formula/zeroweft.rb
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/zeroweft.rb
+          git diff --cached --quiet || (git commit -m "zeroweft ${VERSION}" && git push)

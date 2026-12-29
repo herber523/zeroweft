@@ -28,14 +28,8 @@ async fn roster_gossip_propagates_and_adds_node_c_dynamically() {
         1,
         now,
         &[
-            RosterEntry {
-                node_id: node_a,
-                name: "node-a".into(),
-            },
-            RosterEntry {
-                node_id: node_b,
-                name: "node-b".into(),
-            },
+            RosterEntry::simple(node_a, "node-a".into()),
+            RosterEntry::simple(node_b, "node-b".into()),
         ],
         &admin,
     )
@@ -45,18 +39,9 @@ async fn roster_gossip_propagates_and_adds_node_c_dynamically() {
         2,
         now,
         &[
-            RosterEntry {
-                node_id: node_a,
-                name: "node-a".into(),
-            },
-            RosterEntry {
-                node_id: node_b,
-                name: "node-b".into(),
-            },
-            RosterEntry {
-                node_id: node_c,
-                name: "node-c".into(),
-            },
+            RosterEntry::simple(node_a, "node-a".into()),
+            RosterEntry::simple(node_b, "node-b".into()),
+            RosterEntry::simple(node_c, "node-c".into()),
         ],
         &admin,
     )

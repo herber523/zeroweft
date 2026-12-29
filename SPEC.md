@@ -246,3 +246,16 @@ Offset  Size  Field
 ```
 
 Relays verify `auth_tag` in constant time **before** forwarding quota accounting, forwarding, or local delivery. Packets failing verification or sent from spoofed UDP source addresses are dropped silently.
+
+## 9. Extended Signed Roster (`RosterPage` v2, `type = 3`)
+
+Pages whose entries all have empty `advertised_routes` and `acl_rules` continue to use `type = 2` (byte-for-byte compatible with v0.3.x). When any entry on a page carries routes or ACL rules, the page uses `type = 3` (still strictly `<= 950 B` per page for BEP 44):
+
+```text
+Entry (type = 3):
+  node_id (32 B) || name_len (1 B) || name (utf8)
+  route_count (1 B, <= 8) || [len (1 B, <= 64) || cidr_utf8]*
+  acl_count   (1 B, <= 8) || [len (1 B, <= 64) || rule_utf8]*
+```
+
+Peers only install `advertised_routes` when `accept_routes = true` (default `false`), and always reject default (`0.0.0.0/0`, `::/0`), loopback, link-local, multicast, unspecified, and broadcast prefixes.

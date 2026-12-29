@@ -153,6 +153,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     None => false,
                 };
                 if accepted {
+                    if let Some(ref mut rm) = self.route_manager {
+                        rm.sync(&self.peers.all_accepted_routes());
+                    }
                     self.endpoint_cache.set_last_roster_version(meta.version);
                     self.save_endpoint_cache_async();
                     self.latest_roster = Some((meta, pages));
