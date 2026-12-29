@@ -18,7 +18,7 @@ Each node holds a single 32-byte Ed25519 signing seed:
 | --- | --- | --- |
 | `0x01` | `HandshakeChunk` | Fragmented handshake message (`<= 1000 B` payload) |
 | `0x02` | `DataFrame` | Encrypted L3 IP packet (1:1, no chunking) |
-| `0x03` | `Keepalive` | Session liveness probe (`13 B`) |
+| `0x03` | `Keepalive` | AEAD-authenticated session liveness probe (`29 B`: `13 B` header + `16 B` tag) |
 | `0x04` | `CookieReply` | Stateless DoS cookie reply |
 | `0x05` | `BlocklistGossip` | Encrypted signed blocklist / `ZWCLAIM1` gossip |
 | `0x06` | `PeerRelay` | 1-hop blind peer-to-peer relay envelope |
@@ -117,14 +117,29 @@ Offset  Size   Field
 - **AAD (13 B):** `DataFrame[0..13]`.
 - **Anti-replay:** 64-bit sliding window; `check(counter)` runs before AEAD verify and `accept(counter)` commits only after authentication succeeds.
 
-### `Keepalive` (`0x03`, total = `13 B`)
+### `Keepalive` (`0x03`, total = `29 B`)
+
+Encrypted empty-payload frame using the same nonce, AAD, and 64-bit sliding anti-replay window as `DataFrame` (`0x02`). Unauthenticated or replayed keepalives are silently dropped.
 
 ```text
 Offset  Size   Field
 0       1      packet_type = 0x03
 1       4      receiver_index (u32 BE)
 5       8      counter (u64 BE)
+13      16     ChaCha20Poly1305 tag over empty plaintext (AAD = bytes [0..13])
 ```
+
+### Session Expiry After Rekey
+
+After an in-band rekey installs a fresh `current` session slot, the retired `previous` session slot remains decryptable only for `PREVIOUS_SESSION_LIFETIME_MS = 180_000` (180 seconds) to accommodate in-flight packets, then is evicted and zeroized.
+
+### Blind Relay Authentication (`zeroweft-relay-auth-v1`)
+
+Clients connecting to `zw relay` over WebSocket must complete an Ed25519 challenge-response before any frames are switched:
+
+1. Server sends a random 32-byte binary nonce.
+2. Client replies with `[node_id: 32 B][ed25519_sig: 64 B]` (`96 B`), signing `"zeroweft-relay-auth-v1" || nonce`.
+3. Server verifies the signature, enforces `MAX_RELAY_CLIENTS = 512` concurrent clients and `MAX_RELAY_FRAME_BYTES = 2048` per forwarded frame payload, and switches opaque `[node_id: 32 B][packet]` frames using bounded non-blocking queues.
 
 ## 5. `SignedBlocklist`
 
@@ -198,3 +213,21 @@ Offset  Size  Field
 ```
 
 On first sighting of `delegation_id`, peers record `(delegation_id -> claimant_node_id)`. On a conflicting claim for an already-recorded `delegation_id`, a peer revokes `claimant_node_id` **only** if that peer was dynamically admitted under that exact `delegation_id`.
+
+### Compact Enrollment URI (`zw://e/<base64url>`)
+
+Encodes the delegation and bootstrap parameters in URL-safe unpadded Base64 (minimum `191 B` before `name`):
+
+```text
+Offset  Size      Field
+0       32        admin_node_id (Ed25519 pubkey)
+32      32        network_secret
+64      4         network_epoch (u32 BE)
+68      32        enroll_secret_key (ephemeral Ed25519 seed)
+100     16        delegation_id (random 128-bit claim ID)
+116     8         issued_at (u64 BE, Unix seconds)
+124     2         ttl_secs (u16 BE, non-zero; typically 900s)
+126     1         name_len (<= 32)
+127     name_len  UTF-8 name
+off     64        admin_sig (Ed25519 over "zeroweft-v1-enroll-delegation" || DelegationCert fields)
+```
