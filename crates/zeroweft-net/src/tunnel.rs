@@ -25,6 +25,7 @@ use crate::relay::RelayClient;
 use crate::stun::{
     discover_reflexive_addr, is_stun_response, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
 };
+use crate::telemetry::{PathKind, PeerSnapshot, TunnelStatusSnapshot};
 use crate::upnp::{delete_port_mapping, try_upnp_port_mapping, UpnpLease, DEFAULT_UPNP_TIMEOUT};
 
 /// Default keepalive interval for idle established sessions.
@@ -103,6 +104,7 @@ pub struct TunnelConfig {
     pub announce_addrs: Vec<SocketAddr>,
     pub enable_stun: bool,
     pub endpoint_cache_path: Option<PathBuf>,
+    pub ipc_socket_path: Option<PathBuf>,
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
     pub relay_url: Option<String>,
@@ -125,6 +127,7 @@ impl TunnelConfig {
             announce_addrs: Vec::new(),
             enable_stun: false,
             endpoint_cache_path: None,
+            ipc_socket_path: None,
             admin_pubkey: None,
             blocklist: None,
             relay_url: None,
@@ -211,6 +214,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     relay_url: Option<String>,
     endpoint_cache: EndpointCache,
     endpoint_cache_path: Option<PathBuf>,
+    ipc_socket_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
     latest_blocklist: Option<SignedBlocklist>,
     started_at: Instant,
@@ -296,6 +300,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             relay_url: config.relay_url,
             endpoint_cache: cache,
             endpoint_cache_path: config.endpoint_cache_path,
+            ipc_socket_path: config.ipc_socket_path,
             blocklist,
             latest_blocklist,
             started_at: Instant::now(),
@@ -351,6 +356,62 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
 
     pub fn blocklist_version(&self) -> Option<u64> {
         self.blocklist.as_ref().and_then(|b| b.current_version())
+    }
+
+    /// Returns a point-in-time telemetry snapshot across all peers.
+    pub fn snapshot(&self) -> TunnelStatusSnapshot {
+        let now = Instant::now();
+        let listen_addr = self
+            .socket
+            .local_addr()
+            .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+        let has_relay = self.relay.is_some();
+        let relay_label = self
+            .relay_url
+            .clone()
+            .unwrap_or_else(|| "relay".to_string());
+
+        let mut peers = Vec::new();
+        for node_id in self.peers.peer_ids() {
+            let Some(peer) = self.peers.get(&node_id) else {
+                continue;
+            };
+            let path = if let Some(ep) = peer.endpoint {
+                PathKind::Direct(ep)
+            } else if has_relay && peer.engine.is_established() {
+                PathKind::Relayed(relay_label.clone())
+            } else {
+                PathKind::Offline
+            };
+            peers.push(PeerSnapshot {
+                node_id: hex::encode(node_id),
+                allowed_ips: peer.allowed_ips.iter().map(ToString::to_string).collect(),
+                path,
+                tx_bytes: peer.tx_bytes,
+                rx_bytes: peer.rx_bytes,
+                tx_packets: peer.tx_packets,
+                rx_packets: peer.rx_packets,
+                tx_bps: peer.tx_bps,
+                rx_bps: peer.rx_bps,
+                rtt_ms: peer.rtt_ms,
+                last_handshake_age_secs: peer
+                    .established_at
+                    .map(|t| now.duration_since(t).as_secs()),
+                last_rx_age_secs: peer
+                    .last_authenticated_rx
+                    .map(|t| now.duration_since(t).as_secs()),
+                revoked: self.is_revoked(&node_id),
+            });
+        }
+        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+
+        TunnelStatusSnapshot {
+            node_id: hex::encode(self.identity.node_id()),
+            listen_addr,
+            uptime_secs: now.duration_since(self.started_at).as_secs(),
+            blocklist_version: self.blocklist_version(),
+            peers,
+        }
     }
 
     /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
@@ -425,6 +486,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             }
         }
 
+        // Bind optional local Unix IPC socket (mode 0600) for live `zw status` / `zw top`.
+        #[cfg(unix)]
+        let ipc_listener = bind_ipc_listener(self.ipc_socket_path.as_deref());
+        #[cfg(not(unix))]
+        let ipc_listener = ();
+
         // Kick off initial publish/lookup/handshakes.
         self.run_maintenance().await;
 
@@ -436,6 +503,10 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     }
                     if let Some(ref path) = self.endpoint_cache_path {
                         let _ = self.endpoint_cache.save(path);
+                    }
+                    #[cfg(unix)]
+                    if let Some(ref path) = self.ipc_socket_path {
+                        let _ = std::fs::remove_file(path);
                     }
                     return Ok(());
                 }
@@ -458,6 +529,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 maybe_relay = recv_relay(&mut self.relay) => {
                     if let Some((src_node_id, pkt)) = maybe_relay {
                         self.handle_relay_packet(src_node_id, &pkt).await;
+                    }
+                }
+                maybe_ipc = accept_ipc(&ipc_listener) => {
+                    if let Some(stream) = maybe_ipc {
+                        write_ipc_snapshot(stream, &self.snapshot()).await;
                     }
                 }
                 _ = tick.tick() => {
@@ -488,9 +564,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             if let Ok(frame) = peer.engine.encrypt_data(packet) {
                 if let Some(addr) = peer.endpoint {
                     peer.last_tx = Some(now);
+                    peer.record_tx(frame.len());
                     to_send.push((addr, frame));
                 } else if has_relay {
                     peer.last_tx = Some(now);
+                    peer.record_tx(frame.len());
                     to_relay.push(frame);
                 }
             } else {
@@ -502,6 +580,7 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
+                    peer.last_rtt_probe_tx = Some(now);
                     let chunks = peer.engine.initiate_handshake(now_ns, &mut OsRng);
                     if !targets.is_empty() {
                         for addr in targets {
@@ -638,8 +717,19 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     peer.established_at = Some(now);
                     peer.candidate_endpoints.clear();
                     handshake_completed = true;
+                    if let Some(probe_t) = peer.last_rtt_probe_tx.take() {
+                        peer.rtt_ms = Some(now.duration_since(probe_t).as_secs_f32() * 1000.0);
+                    }
                     if let Some(ts) = peer.engine.last_hs_ts() {
                         self.endpoint_cache.set_last_hs_ts(node_id, ts);
+                    }
+                }
+                if let ReceiveEvent::Data(ref pt) = outcome.event {
+                    peer.record_rx(pt.len() + 29);
+                }
+                if matches!(outcome.event, ReceiveEvent::Keepalive) {
+                    if let Some(probe_t) = peer.last_rtt_probe_tx.take() {
+                        peer.rtt_ms = Some(now.duration_since(probe_t).as_secs_f32() * 1000.0);
                     }
                 }
                 if !outcome.outbound.is_empty() {
@@ -713,6 +803,9 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         // Detect stale peers (no authenticated RX beyond stale_peer_timeout) and reset them
         // so STUN re-probe, announcement republish, discovery lookup, and fresh handshake fire.
         for &node_id in &ids {
+            if let Some(peer) = self.peers.get_mut(&node_id) {
+                peer.sample_rates(now);
+            }
             if self.is_revoked(&node_id) {
                 continue;
             }
@@ -1025,6 +1118,17 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                 peer.last_authenticated_rx = Some(now);
                 if matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. }) {
                     peer.established_at = Some(now);
+                    if let Some(probe_t) = peer.last_rtt_probe_tx.take() {
+                        peer.rtt_ms = Some(now.duration_since(probe_t).as_secs_f32() * 1000.0);
+                    }
+                }
+                if let ReceiveEvent::Data(ref pt) = outcome.event {
+                    peer.record_rx(pt.len() + 29);
+                }
+                if matches!(outcome.event, ReceiveEvent::Keepalive) {
+                    if let Some(probe_t) = peer.last_rtt_probe_tx.take() {
+                        peer.rtt_ms = Some(now.duration_since(probe_t).as_secs_f32() * 1000.0);
+                    }
                 }
                 if !outcome.outbound.is_empty() {
                     peer.last_tx = Some(now);
@@ -1069,6 +1173,46 @@ fn unix_now_ns() -> u64 {
         .unwrap_or_default()
         .as_nanos() as u64
 }
+
+#[cfg(unix)]
+fn bind_ipc_listener(path: Option<&std::path::Path>) -> Option<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = path?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).ok()?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Some(listener)
+}
+
+#[cfg(unix)]
+async fn accept_ipc(listener: &Option<tokio::net::UnixListener>) -> Option<tokio::net::UnixStream> {
+    match listener {
+        Some(l) => l.accept().await.ok().map(|(s, _)| s),
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(unix)]
+async fn write_ipc_snapshot(mut stream: tokio::net::UnixStream, snap: &TunnelStatusSnapshot) {
+    use tokio::io::AsyncWriteExt;
+    if let Ok(mut json) = serde_json::to_vec(snap) {
+        json.push(b'\n');
+        let _ = stream.write_all(&json).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn accept_ipc(_listener: &()) -> Option<()> {
+    std::future::pending().await
+}
+
+#[cfg(not(unix))]
+async fn write_ipc_snapshot(_stream: (), _snap: &TunnelStatusSnapshot) {}
 
 fn probe_targets(endpoint: Option<SocketAddr>, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut out = Vec::with_capacity(candidates.len() + usize::from(endpoint.is_some()));

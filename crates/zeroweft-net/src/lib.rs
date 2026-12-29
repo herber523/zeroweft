@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod peer;
 pub mod relay;
 pub mod stun;
+pub mod telemetry;
 pub mod tunnel;
 pub mod upnp;
 
@@ -28,6 +29,7 @@ pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
     DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,
 };
+pub use telemetry::{query_ipc_snapshot, PathKind, PeerSnapshot, TunnelStatusSnapshot};
 pub use tunnel::{
     bind_dual_stack, is_announcement_fresh, lookup_backoff_for_failures, map_target_for_socket,
     normalize_addr, send_udp, Tunnel, TunnelConfig, DEFAULT_DISCOVERY_INTERVAL,

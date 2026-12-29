@@ -1,11 +1,12 @@
 mod config;
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use rand_core::{OsRng, RngCore};
@@ -14,8 +15,8 @@ use zeroweft_core::{
     NodeId, SignedBlocklist,
 };
 use zeroweft_net::{
-    bind_dual_stack, DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, RelayServer,
-    Tunnel, TunnelConfig,
+    bind_dual_stack, query_ipc_snapshot, DhtDiscovery, EndpointCache, MultiDiscovery,
+    NostrDiscovery, PathKind, RelayServer, Tunnel, TunnelConfig, TunnelStatusSnapshot,
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
@@ -89,8 +90,13 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Display interface identity, configured peers, and cached endpoints
+    /// Display live tunnel topology and throughput (or static config if offline)
     Status {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Refresh live tunnel topology and throughput every second until Ctrl-C
+    Top {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
@@ -202,7 +208,8 @@ async fn main() {
             Ok(())
         }
         Commands::Up { config } => cmd_up(config).await,
-        Commands::Status { config } => cmd_status(config),
+        Commands::Status { config } => cmd_status(config).await,
+        Commands::Top { config } => cmd_top(config).await,
         Commands::Relay { listen } => cmd_relay(listen).await,
         Commands::Blocklist { action } => cmd_blocklist(action),
         Commands::Cert { action } => cmd_cert(action),
@@ -491,6 +498,7 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
 
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
+    tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
     tunnel_cfg.admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
     tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
@@ -641,9 +649,17 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
     }
 }
 
-fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
+async fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
     let config_path = resolve_config_path(config)?;
     let cfg = load_config(&config_path)?;
+    let sock = ipc_socket_path(&config_path);
+    let names = peer_name_map(&cfg.peer);
+
+    if let Ok(snapshot) = query_ipc_snapshot(&sock).await {
+        print_live_snapshot(&snapshot, &names);
+        return Ok(());
+    }
+
     let identity = parse_identity(&cfg.interface)?;
     let node_id = identity.node_id();
     let addresses = resolve_addresses(&cfg.interface, &identity);
@@ -653,6 +669,7 @@ fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
     let cache_path = endpoint_cache_path(&config_path);
     let cache = EndpointCache::load(&cache_path).unwrap_or_default();
 
+    println!("status: offline (no IPC socket at {})", sock.display());
     println!("interface:");
     println!("  config:            {}", config_path.display());
     println!("  node_id:           {}", hex::encode(node_id));
@@ -680,6 +697,110 @@ fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {
         println!("      cached_ep:     {cached_str}");
     }
     Ok(())
+}
+
+async fn cmd_top(config: Option<PathBuf>) -> Result<(), String> {
+    let config_path = resolve_config_path(config)?;
+    let cfg = load_config(&config_path)?;
+    let sock = ipc_socket_path(&config_path);
+    let names = peer_name_map(&cfg.peer);
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = interval.tick() => {
+                print!("\x1b[2J\x1b[H");
+                match query_ipc_snapshot(&sock).await {
+                    Ok(snapshot) => print_live_snapshot(&snapshot, &names),
+                    Err(e) => {
+                        println!("zeroweft top: waiting for tunnel IPC at {} ({e})", sock.display());
+                    }
+                }
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ipc_socket_path(config_path: &Path) -> PathBuf {
+    let dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("zw.sock")
+}
+
+fn peer_name_map(peers: &[config::PeerFileConfig]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for p in peers {
+        if let Some(ref name) = p.name {
+            map.insert(p.public_key.to_ascii_lowercase(), name.clone());
+        }
+    }
+    map
+}
+
+fn print_live_snapshot(snapshot: &TunnelStatusSnapshot, names: &HashMap<String, String>) {
+    let short_self = snapshot.node_id.get(..12).unwrap_or(&snapshot.node_id);
+    let bl = snapshot
+        .blocklist_version
+        .map_or_else(|| "none".to_string(), |v| format!("v{v}"));
+    println!(
+        "zeroweft up  node={short_self}  listen={}  uptime={}s  blocklist={bl}",
+        snapshot.listen_addr, snapshot.uptime_secs
+    );
+    println!(
+        "{:<22} {:<16} {:<26} {:<9} {:<20} {:<18} LAST RX",
+        "PEER", "VIRTUAL IP", "PATH", "RTT", "RATE (TX/RX)", "TOTAL (TX/RX)"
+    );
+    for p in &snapshot.peers {
+        let short_id = p.node_id.get(..8).unwrap_or(&p.node_id);
+        let label = match names.get(&p.node_id.to_ascii_lowercase()) {
+            Some(name) => format!("{name} ({short_id})"),
+            None => short_id.to_string(),
+        };
+        let vip = p.allowed_ips.first().map_or("-", String::as_str);
+        let path = match &p.path {
+            PathKind::Direct(addr) => format!("direct ⇄ {addr}"),
+            PathKind::Relayed(url) => format!("relayed ⇢ {url}"),
+            PathKind::Offline => "offline".to_string(),
+        };
+        let rtt = p
+            .rtt_ms
+            .map_or_else(|| "-".to_string(), |ms| format!("{ms:.1}ms"));
+        let rate = format!("{}/{}", format_rate(p.tx_bps), format_rate(p.rx_bps));
+        let total = format!("{}/{}", format_bytes(p.tx_bytes), format_bytes(p.rx_bytes));
+        let last_rx = p
+            .last_rx_age_secs
+            .map_or_else(|| "never".to_string(), |s| format!("{s}s ago"));
+        let suffix = if p.revoked { " [REVOKED]" } else { "" };
+        println!(
+            "{:<22} {:<16} {:<26} {:<9} {:<20} {:<18} {}{}",
+            label, vip, path, rtt, rate, total, last_rx, suffix
+        );
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1}GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1}MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1}KiB", b / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_rate(bps: u64) -> String {
+    format!("{}/s", format_bytes(bps))
 }
 
 fn cmd_cert(action: CertAction) -> Result<(), String> {

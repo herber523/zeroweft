@@ -31,6 +31,48 @@ pub struct PeerEntry {
     pub last_rx: Option<Instant>,
     pub last_tx: Option<Instant>,
     pub established_at: Option<Instant>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub prev_tx_bytes: u64,
+    pub prev_rx_bytes: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub last_rate_sample: Option<Instant>,
+    pub last_rtt_probe_tx: Option<Instant>,
+    pub rtt_ms: Option<f32>,
+}
+
+impl PeerEntry {
+    pub fn record_tx(&mut self, bytes: usize) {
+        self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
+        self.tx_packets = self.tx_packets.saturating_add(1);
+    }
+
+    pub fn record_rx(&mut self, bytes: usize) {
+        self.rx_bytes = self.rx_bytes.saturating_add(bytes as u64);
+        self.rx_packets = self.rx_packets.saturating_add(1);
+    }
+
+    pub fn sample_rates(&mut self, now: Instant) {
+        let Some(prev) = self.last_rate_sample else {
+            self.last_rate_sample = Some(now);
+            self.prev_tx_bytes = self.tx_bytes;
+            self.prev_rx_bytes = self.rx_bytes;
+            return;
+        };
+        let elapsed = now.duration_since(prev).as_secs_f64();
+        if elapsed >= 0.5 {
+            let dtx = self.tx_bytes.saturating_sub(self.prev_tx_bytes) as f64;
+            let drx = self.rx_bytes.saturating_sub(self.prev_rx_bytes) as f64;
+            self.tx_bps = (dtx / elapsed) as u64;
+            self.rx_bps = (drx / elapsed) as u64;
+            self.prev_tx_bytes = self.tx_bytes;
+            self.prev_rx_bytes = self.rx_bytes;
+            self.last_rate_sample = Some(now);
+        }
+    }
 }
 
 /// Stores configured peers, O(1) session-index reverse mapping, and L3 CIDR routes.
@@ -66,6 +108,17 @@ impl PeerTable {
                     last_rx: None,
                     last_tx: None,
                     established_at: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    prev_tx_bytes: 0,
+                    prev_rx_bytes: 0,
+                    tx_bps: 0,
+                    rx_bps: 0,
+                    last_rate_sample: None,
+                    last_rtt_probe_tx: None,
+                    rtt_ms: None,
                 },
             );
         }
