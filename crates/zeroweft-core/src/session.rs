@@ -94,6 +94,7 @@ pub struct SessionEngine {
     pending: Option<PendingHandshake>,
     reassembler: ChunkReassembler,
     last_hs_ts: Option<u64>,
+    last_peer_clock_skew_secs: Option<i64>,
     last_sent_hs_ts: u64,
     cookie: Option<[u8; 16]>,
     next_msg_id: u16,
@@ -109,6 +110,7 @@ impl SessionEngine {
             pending: None,
             reassembler: ChunkReassembler::default(),
             last_hs_ts: None,
+            last_peer_clock_skew_secs: None,
             last_sent_hs_ts: 0,
             cookie: None,
             next_msg_id: 1,
@@ -147,6 +149,14 @@ impl SessionEngine {
 
     pub fn last_hs_ts(&self) -> Option<u64> {
         self.last_hs_ts
+    }
+
+    /// Signed peer-minus-local clock offset in seconds, measured from the
+    /// most recent authenticated `HS_INIT` timestamp. `None` until a
+    /// handshake arrives with a local wall-clock reference. Diagnostic
+    /// only: never used to accept or reject traffic.
+    pub fn last_peer_clock_skew_secs(&self) -> Option<i64> {
+        self.last_peer_clock_skew_secs
     }
 
     /// Seeds the persisted monotonic `HS_INIT` timestamp floor on startup.
@@ -436,6 +446,11 @@ impl SessionEngine {
             return ReceiveOutcome::silent();
         }
         self.last_hs_ts = Some(init.timestamp_ms);
+        if let Some(now) = now_ns {
+            // timestamp_ms carries nanoseconds despite the name (wire v2).
+            self.last_peer_clock_skew_secs =
+                Some((init.timestamp_ms as i128 - now as i128).div_euclid(1_000_000_000) as i64);
+        }
 
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes((&init.mlkem_ek).into());
         let Ok((mlkem_ct, mlkem_ss)) = ek.encapsulate(&mut *rng) else {

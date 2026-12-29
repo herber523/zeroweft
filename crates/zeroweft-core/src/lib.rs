@@ -15,8 +15,8 @@ pub use blocklist::{
     MAX_REVOKED_NODES,
 };
 pub use cert::{
-    DelegationCert, NodeCert, MAX_CERT_FUTURE_SKEW_SECS, MAX_CERT_NAME_LEN,
-    MAX_DELEGATED_CERT_LIFETIME_SECS, NODE_CERT_VERSION,
+    DelegationCert, NodeCert, CLOCK_SKEW_ALLOWANCE_SECS, MAX_CERT_FUTURE_SKEW_SECS,
+    MAX_CERT_NAME_LEN, MAX_DELEGATED_CERT_LIFETIME_SECS, NODE_CERT_VERSION,
 };
 pub use crypto::{
     compute_mac1, compute_mac2, derive_node_ipv4, derive_node_ipv6,
