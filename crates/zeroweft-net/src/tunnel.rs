@@ -120,6 +120,7 @@ pub struct TunnelConfig {
     pub relay_url: Option<String>,
     pub enable_peer_relay: bool,
     pub relay_peers: HashMap<NodeId, NodeId>,
+    pub event_log_path: Option<PathBuf>,
 }
 
 impl TunnelConfig {
@@ -148,6 +149,7 @@ impl TunnelConfig {
             relay_url: None,
             enable_peer_relay: false,
             relay_peers: HashMap::new(),
+            event_log_path: None,
         }
     }
 }
@@ -229,6 +231,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     gossip_reassemblers: HashMap<NodeId, BlocklistGossipReassembler>,
     ip_chunk_rates: HashMap<IpAddr, (Instant, u32)>,
     relay_rates: HashMap<NodeId, (Instant, u32, u64)>,
+    event_log: Option<crate::event_log::EventLog>,
     relay: Option<RelayClient>,
     relay_url: Option<String>,
     enable_peer_relay: bool,
@@ -366,6 +369,11 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
             gossip_reassemblers: HashMap::new(),
             ip_chunk_rates: HashMap::new(),
             relay_rates: HashMap::new(),
+            event_log: config.event_log_path.clone().and_then(|p| {
+                crate::event_log::EventLog::open(p)
+                    .map_err(|e| tracing::warn!(error = %e, "event log disabled"))
+                    .ok()
+            }),
             relay: None,
             relay_url: config.relay_url,
             enable_peer_relay: config.enable_peer_relay,
@@ -847,6 +855,13 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
         }
 
         if handshake_completed {
+            if let Some(log) = self.event_log.as_mut() {
+                let rtt_ms = self.peers.get(&node_id).and_then(|p| p.rtt_ms);
+                log.log(
+                    "handshake_ok",
+                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "rtt_ms": rtt_ms}),
+                );
+            }
             self.gossip_blocklist().await;
         }
     }
@@ -900,6 +915,12 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                     "peer {} stale; re-probing STUN and re-running discovery",
                     hex::encode(&node_id[..4])
                 );
+                if let Some(log) = self.event_log.as_mut() {
+                    log.log(
+                        "peer_stale",
+                        serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                    );
+                }
                 self.peers.revoke_peer(node_id);
                 stale_detected = true;
             }
@@ -1008,10 +1029,22 @@ impl<T: AsyncTun, D: Discovery> Tunnel<T, D> {
                             peer.last_announcement_ts = Some(ann.timestamp);
                             peer.lookup_failures = 0;
                         }
+                        if let Some(log) = self.event_log.as_mut() {
+                            log.log(
+                                "discovery_ok",
+                                serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": self.peers.get(&node_id).map_or(0, |p| p.candidate_endpoints.len())}),
+                            );
+                        }
                         accepted = true;
                     }
                 }
                 if !accepted {
+                    if let Some(log) = self.event_log.as_mut() {
+                        log.log(
+                            "discovery_fail",
+                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        );
+                    }
                     if let Some(peer) = self.peers.get_mut(&node_id) {
                         peer.lookup_failures = peer.lookup_failures.saturating_add(1);
                     }

@@ -90,6 +90,17 @@ enum Commands {
     Up {
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Append state-transition events (JSONL, metadata only) to this path
+        #[arg(long)]
+        event_log: Option<PathBuf>,
+    },
+    /// Summarize an events.jsonl dogfooding log
+    Stats {
+        /// Path to events.jsonl (default: beside the config file)
+        #[arg(long)]
+        event_log: Option<PathBuf>,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
     /// Display live tunnel topology and throughput (or static config if offline)
     Status {
@@ -208,7 +219,8 @@ async fn main() {
             cmd_keygen();
             Ok(())
         }
-        Commands::Up { config } => cmd_up(config).await,
+        Commands::Up { config, event_log } => cmd_up(config, event_log).await,
+        Commands::Stats { event_log, config } => cmd_stats(event_log, config),
         Commands::Status { config } => cmd_status(config).await,
         Commands::Top { config } => cmd_top(config).await,
         Commands::Relay { listen } => cmd_relay(listen).await,
@@ -463,7 +475,7 @@ fn cmd_keygen() {
     println!("dht = true");
 }
 
-async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
+async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(), String> {
     let config_path = resolve_config_path(config)?;
     let cfg = load_config(&config_path)?;
     let identity = parse_identity(&cfg.interface)?;
@@ -512,6 +524,7 @@ async fn cmd_up(config: Option<PathBuf>) -> Result<(), String> {
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
     tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
+    tunnel_cfg.event_log_path = event_log;
     tunnel_cfg.admin_pubkey = admin_pubkey;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
     tunnel_cfg.node_cert = node_cert;
@@ -664,6 +677,46 @@ fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn cmd_stats(event_log: Option<PathBuf>, config: Option<PathBuf>) -> Result<(), String> {
+    let path = match event_log {
+        Some(p) => p,
+        None => {
+            let config_path = resolve_config_path(config)?;
+            config_path
+                .parent()
+                .map(|d| d.join("events.jsonl"))
+                .unwrap_or_else(|| PathBuf::from("events.jsonl"))
+        }
+    };
+    let stats = zeroweft_net::summarize_event_log(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if stats.total == 0 {
+        println!(
+            "no events in {} (run `zw up --event-log {}` first)",
+            path.display(),
+            path.display()
+        );
+        return Ok(());
+    }
+    println!("events: {} total", stats.total);
+    for (event, count) in &stats.counts {
+        println!("  {event}: {count}");
+    }
+    let lookups = stats.discovery_ok + stats.discovery_fail;
+    if lookups > 0 {
+        println!(
+            "discovery success: {:.1}% ({}/{})",
+            stats.discovery_ok as f64 * 100.0 / lookups as f64,
+            stats.discovery_ok,
+            lookups
+        );
+    }
+    if let Some(p95) = stats.rtt_p95_ms {
+        println!("handshake rtt p95: {p95:.1} ms");
+    }
+    Ok(())
 }
 
 async fn cmd_status(config: Option<PathBuf>) -> Result<(), String> {

@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod candidates;
 pub mod discovery;
+pub mod event_log;
 pub mod peer;
 pub mod relay;
 pub mod stun;
@@ -23,6 +24,7 @@ pub use discovery::{
     NoDiscovery, NostrDiscovery, PeerAnnouncement, ANNOUNCEMENT_VERSION, DEFAULT_NETWORK_EPOCH,
     MAX_ANNOUNCEMENT_ADDRS, MAX_ANNOUNCEMENT_BYTES,
 };
+pub use event_log::{summarize as summarize_event_log, EventLog, EventStats};
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
 pub use relay::{RelayClient, RelayServer};
 pub use stun::{
