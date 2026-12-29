@@ -585,7 +585,7 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
         </article>
         <article class="card">
           <h3>Cryptographic Revocation &amp; Telemetry <span class="tag">zw top</span></h3>
-          <p>Supports offline admin-signed <code>NodeCert</code> verification, paged <code>SignedRoster</code> sync with anti-rollback, paginated <code>BlocklistGossip</code> (<code>&le; 1100 B</code>), and live <code>zw status</code> / <code>zw top</code> views over a <code>0600</code> Unix IPC socket.</p>
+          <p>One-claim enrollment blobs (<code>zw invite --enroll bob</code> &rarr; paste into <code>zw join</code>), admin-signed <code>NodeCert</code> presentation with dynamic peer admission, paged <code>SignedRoster</code> sync with anti-rollback, paginated <code>BlocklistGossip</code> (<code>&le; 1100 B</code>), and live <code>zw status</code> / <code>zw top</code> views over a <code>0600</code> Unix IPC socket.</p>
         </article>
       </div>
     </section>
@@ -601,8 +601,8 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
             <button class="copy-btn" type="button" data-copy="zw init">Copy</button>
           </div>
           <div class="cmd-row">
-            <code>zw invite</code>
-            <button class="copy-btn" type="button" data-copy="zw invite">Copy</button>
+            <code>zw invite --enroll bob</code>
+            <button class="copy-btn" type="button" data-copy="zw invite --enroll bob">Copy</button>
           </div>
           <div class="cmd-row">
             <code>sudo zw up</code>
@@ -616,8 +616,8 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
             <button class="copy-btn" type="button" data-copy="zw init">Copy</button>
           </div>
           <div class="cmd-row">
-            <code>zw join - --name node-a</code>
-            <button class="copy-btn" type="button" data-copy="zw join - --name node-a">Copy</button>
+            <code>zw join &lt;enrollment-blob&gt;</code>
+            <button class="copy-btn" type="button" data-copy="zw join <enrollment-blob>">Copy</button>
           </div>
           <div class="cmd-row">
             <code>sudo zw up</code>
@@ -625,7 +625,7 @@ nas    (91ab48d8) 100.84.19.22/32  relayed &#8674; peer:3f82c1d0 <span class="hi
           </div>
         </div>
       </div>
-      <p class="sec-sub" style="margin-bottom:0;font-size:0.9rem;">Paste the invite URI from Node A into Node B's <code>zw join -</code> prompt (reads from <code>stdin</code> so secrets stay out of shell history). Then inspect links with <code>zw status</code> or <code>zw top</code>.</p>
+      <p class="sec-sub" style="margin-bottom:0;font-size:0.9rem;">Admin runs <code>zw invite --enroll bob</code> and sends the one-claim blob (valid 15 minutes) to the new member, who pastes it into <code>zw join</code> &mdash; identity, certificate, trust anchor and secret are installed in one step, no config editing, no back-and-forth. Then inspect links with <code>zw status</code> / <code>zw top</code>, or record dogfooding events with <code>zw up --event-log events.jsonl</code> and summarize via <code>zw stats</code>.</p>
     </section>
 
     <section id="not">

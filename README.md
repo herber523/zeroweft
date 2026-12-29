@@ -82,12 +82,31 @@ On node B, pipe the URI via `stdin` using `zw join -` to keep `network_secret` o
 zw join - --name node-a
 ```
 
+### 2b. One-claim enrollment (recommended for new members)
+
+Admin creates a one-claim enrollment blob for a named member and sends it privately (valid 15 minutes, first claim only):
+
+```sh
+zw invite --enroll bob
+```
+
+The new member pastes it once — identity, self-signed certificate (7 days, name pre-bound by admin), trust anchor, and `network_secret` are installed automatically, no config editing and no need to send a NodeID back:
+
+```sh
+zw join <enrollment-blob>
+sudo zw up
+```
+
+Nodes that trust the admin pubkey admit the member dynamically when the certificate chain (admin → delegation → node) is presented during handshake; a gossip first-claim registry ensures only the first identity using a delegation is accepted network-wide.
+
 ### 3. Bring up the tunnel
 
 ```sh
 sudo zw up
 zw status     # live telemetry table via local 0600 IPC socket (static fallback when offline)
 zw top        # refreshes live topology/RTT/TX/RX view every 1s until Ctrl-C
+sudo zw up --event-log events.jsonl   # optional dogfooding state-transition log (metadata only)
+zw stats      # summarize events.jsonl: counts, discovery success rate, handshake RTT p95
 ```
 
 `RealTun` configures both the derived IPv4 (`100.64.x.y/10`) and IPv6 ULA (`fd7a::.../16`) addresses (gracefully falling back to IPv4-only if IPv6 is disabled on the host), and `PeerTable` automatically routes every peer's derived `fd7a::.../128` alongside IPv4.
