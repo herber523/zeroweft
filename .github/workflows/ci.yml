@@ -45,7 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@cargo-fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
       - name: Fuzz wire parser
         run: cargo fuzz run fuzz_wire_parse --fuzz-dir fuzz -- -max_total_time=10
       - name: Fuzz discovery parser
