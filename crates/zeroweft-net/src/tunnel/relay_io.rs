@@ -25,12 +25,43 @@ const RELAY_SENDER_AUTH_MAX_AGE: Duration = Duration::from_secs(180);
 impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     pub(super) fn peer_relay_target(&self, node_id: &NodeId) -> Option<(NodeId, SocketAddr)> {
         let peer = self.peers.get(node_id)?;
-        let relay_id = peer.relay_peer.or(peer.learned_relay_peer)?;
-        if self.is_revoked(&relay_id) {
-            return None;
+        // Explicit configured relay_peer or dynamically learned relay_peer takes precedence.
+        if let Some(relay_id) = peer.relay_peer.or(peer.learned_relay_peer) {
+            if !self.is_revoked(&relay_id) {
+                if let Some(relay_ep) = self.peers.get(&relay_id).and_then(|p| p.endpoint) {
+                    return Some((relay_id, relay_ep));
+                }
+            }
         }
-        let relay_ep = self.peers.get(&relay_id)?.endpoint?;
-        Some((relay_id, relay_ep))
+        // Zero-config fallback: pick the lowest-RTT established peer advertising `can_relay`.
+        self.best_auto_relay_peer(node_id)
+    }
+
+    fn best_auto_relay_peer(&self, target_id: &NodeId) -> Option<(NodeId, SocketAddr)> {
+        let mut best: Option<(u32, NodeId, SocketAddr)> = None;
+        for id in self.peers.peer_ids() {
+            if id == *target_id || self.is_revoked(&id) {
+                continue;
+            }
+            let Some(p) = self.peers.get(&id) else {
+                continue;
+            };
+            if !p.can_relay || !p.engine.is_established() {
+                continue;
+            }
+            let Some(ep) = p.endpoint else {
+                continue;
+            };
+            let rtt_key = p
+                .rtt_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1000.0) as u32)
+                .unwrap_or(u32::MAX);
+            if best.is_none_or(|b| (rtt_key, id) < (b.0, b.1)) {
+                best = Some((rtt_key, id, ep));
+            }
+        }
+        best.map(|(_, id, ep)| (id, ep))
     }
 
     pub(super) async fn send_relayed(&self, dst_node_id: NodeId, pkt: &[u8]) {

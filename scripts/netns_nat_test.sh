@@ -578,4 +578,60 @@ else
     echo "SKIP: libfaketime not available on this runner; clock skew case skipped"
 fi
 
+# Case 15: Zero-Server Auto Peer-Relay (Symmetric <-> Symmetric via 3rd WAN Peer, NO WS RELAY).
+# peer_a and peer_b sit behind Symmetric NATs with NO relay_url and NO manual relay_peer.
+# peer_r runs in ns_wan with peer_relay = true and publishes can_relay via Nostr discovery.
+# peer_a must automatically discover peer_r, handshake with peer_b over authenticated 0x06
+# PeerRelay, and pass L3 ICMP ping without any WebSocket relay server.
+echo "=== Case: Zero-Server Auto Peer-Relay (Symmetric <-> Symmetric via 3rd Peer, NO WS RELAY) ==="
+configure_nat ns_nat_a symmetric
+configure_nat ns_nat_b symmetric
+mkdir -p "$WORKDIR/peer_r" "$WORKDIR/peer_a" "$WORKDIR/peer_b"
+rm -f "$WORKDIR/peer_r/node.toml" "$WORKDIR/peer_a/node.toml" "$WORKDIR/peer_b/node.toml"
+"$ZW_BIN" init --config "$WORKDIR/peer_r/node.toml" --force >/dev/null
+AUTO_SECRET="$(grep '^network_secret' "$WORKDIR/peer_r/node.toml" | cut -d'"' -f2)"
+"$ZW_BIN" init --config "$WORKDIR/peer_a/node.toml" --network-secret "$AUTO_SECRET" --force >/dev/null
+"$ZW_BIN" init --config "$WORKDIR/peer_b/node.toml" --network-secret "$AUTO_SECRET" --force >/dev/null
+ID_R="$("$ZW_BIN" id --config "$WORKDIR/peer_r/node.toml" | awk '/^node_id:/ {print $2}')"
+ID_A="$("$ZW_BIN" id --config "$WORKDIR/peer_a/node.toml" | awk '/^node_id:/ {print $2}')"
+ID_B="$("$ZW_BIN" id --config "$WORKDIR/peer_b/node.toml" | awk '/^node_id:/ {print $2}')"
+IP_A="$("$ZW_BIN" id --config "$WORKDIR/peer_a/node.toml" | awk '/^ipv4:/ {print $2}')"
+IP_B="$("$ZW_BIN" id --config "$WORKDIR/peer_b/node.toml" | awk '/^ipv4:/ {print $2}')"
+for f in "$WORKDIR/peer_r/node.toml" "$WORKDIR/peer_a/node.toml" "$WORKDIR/peer_b/node.toml"; do
+    sed -i 's/dht = true/dht = false/' "$f"
+    sed -i 's|nostr_relays = .*|nostr_relays = ["ws://203.0.113.1:8080"]|' "$f"
+done
+sed -i 's/dht = false/dht = false\nenable_peer_relay = true/' "$WORKDIR/peer_r/node.toml"
+"$ZW_BIN" add "$ID_R" --name peer-r --config "$WORKDIR/peer_a/node.toml" >/dev/null
+"$ZW_BIN" add "$ID_B" --name peer-b --config "$WORKDIR/peer_a/node.toml" >/dev/null
+"$ZW_BIN" add "$ID_R" --name peer-r --config "$WORKDIR/peer_b/node.toml" >/dev/null
+"$ZW_BIN" add "$ID_A" --name peer-a --config "$WORKDIR/peer_b/node.toml" >/dev/null
+"$ZW_BIN" add "$ID_A" --name peer-a --config "$WORKDIR/peer_r/node.toml" >/dev/null
+"$ZW_BIN" add "$ID_B" --name peer-b --config "$WORKDIR/peer_r/node.toml" >/dev/null
+
+ip netns exec ns_wan env ZW_STUN_SERVERS=203.0.113.1:3478 \
+    "$ZW_BIN" up --config "$WORKDIR/peer_r/node.toml" >"$WORKDIR/peer_r.log" 2>&1 &
+PID_R=$!
+PIDS+=("$PID_R")
+sleep 0.5
+start_peers
+if wait_for_ping 30; then
+    "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" || true
+    echo "PASS: Zero-Server Auto Peer-Relay (Symmetric <-> Symmetric via 3rd Peer, NO WS RELAY)"
+else
+    echo "FAIL: Zero-Server Auto Peer-Relay did not establish connectivity" >&2
+    dump_peer_logs
+    if [[ -f "$WORKDIR/peer_r.log" ]]; then
+        echo "--- peer_r.log (tail -n 20) ---" >&2
+        tail -n 20 "$WORKDIR/peer_r.log" >&2 || true
+    fi
+    stop_peers
+    kill "$PID_R" 2>/dev/null || true
+    wait "$PID_R" 2>/dev/null || true
+    exit 1
+fi
+stop_peers
+kill "$PID_R" 2>/dev/null || true
+wait "$PID_R" 2>/dev/null || true
+
 echo "All NAT matrix cases completed."

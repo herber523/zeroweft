@@ -164,7 +164,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             .as_secs();
         let ts = now_ts.max(self.last_published_ts.saturating_add(1));
         self.last_published_ts = ts;
-        let ann = PeerAnnouncement::sign(&self.identity, ts, addrs.clone());
+        let ann = PeerAnnouncement::sign_with_flags(
+            &self.identity,
+            ts,
+            addrs.clone(),
+            self.enable_peer_relay,
+        );
         let discovery = self.discovery.clone();
         let identity = self.identity.clone();
         let tx = self.maint_tx.clone();
@@ -276,6 +281,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                                 && !ann.addrs.is_empty())
                     });
                     if ann.verify(&node_id) && fresh && newer {
+                        let can_relay = ann.can_relay;
                         let filtered_addrs: Vec<SocketAddr> = ann
                             .addrs
                             .into_iter()
@@ -283,15 +289,17 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                             .collect();
                         if !filtered_addrs.is_empty() {
                             println!(
-                                "discovery: lookup {} found {} candidate(s): {:?}",
+                                "discovery: lookup {} found {} candidate(s): {:?} (can_relay={})",
                                 hex::encode(&node_id[..4]),
                                 filtered_addrs.len(),
-                                filtered_addrs
+                                filtered_addrs,
+                                can_relay
                             );
                             let count = filtered_addrs.len();
                             if let Some(peer) = self.peers.get_mut(&node_id) {
                                 peer.candidate_endpoints = filtered_addrs;
                                 peer.last_announcement_ts = Some(ann.timestamp);
+                                peer.can_relay = can_relay;
                                 peer.lookup_failures = 0;
                             }
                             if let Some(log) = self.event_log.as_mut() {
@@ -482,6 +490,15 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         let mut outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut relay_outbound: Vec<(NodeId, Vec<u8>)> = Vec::new();
 
+        let any_needs_relay_discovery = ids.iter().any(|id| {
+            !self.is_revoked(id)
+                && self.peers.get(id).is_some_and(|p| {
+                    !p.engine.is_established()
+                        || p.endpoint.is_none()
+                        || p.path_suspect_since.is_some()
+                })
+        });
+
         for node_id in ids {
             if self.is_revoked(&node_id) {
                 continue;
@@ -498,8 +515,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     };
                     let suspect = p.path_suspect_since.is_some();
                     let needs_direct = !p.engine.is_established() || no_direct || suspect;
-                    needs_direct
-                        && (p.endpoint.is_none() || p.candidate_endpoints.is_empty())
+                    let needs_relay_cap =
+                        any_needs_relay_discovery && p.endpoint.is_some() && !p.can_relay;
+                    ((needs_direct && (p.endpoint.is_none() || p.candidate_endpoints.is_empty()))
+                        || needs_relay_cap)
                         && p.last_discovery_lookup
                             .is_none_or(|t| now.duration_since(t) >= wait)
                 });
