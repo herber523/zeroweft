@@ -1,0 +1,32 @@
+name: Nightly Fuzz
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  fuzz-nightly:
+    name: Nightly Fuzz (60s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz wire parser
+        run: cargo fuzz run fuzz_wire_parse --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz discovery parser
+        run: cargo fuzz run fuzz_discovery_parse --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz blocklist parser
+        run: cargo fuzz run fuzz_blocklist_parse --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz cert parser
+        run: cargo fuzz run fuzz_cert_parse --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz roster parser
+        run: cargo fuzz run fuzz_roster_parse --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz wire v2 packets and reassembler
+        run: cargo fuzz run fuzz_wire_v2_packets --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz ACL L3/L4 packet parser
+        run: cargo fuzz run fuzz_acl_packet --fuzz-dir fuzz -- -max_total_time=60
+      - name: Fuzz compact enroll URI parser
+        run: cargo fuzz run fuzz_enroll_uri --fuzz-dir fuzz -- -max_total_time=60

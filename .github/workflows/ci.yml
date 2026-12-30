@@ -44,6 +44,12 @@ jobs:
         # - RUSTSEC-2026-0620: curve25519-dalek 4.1.4 (latest 4.x release; no upstream 4.x patch yet).
         # Review by 2027-03-31.
         run: cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
+      - name: Run cargo deny
+        uses: EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b # v2
+      - name: Verify Protocol Vectors (Python)
+        run: |
+          python3 -m pip install --quiet blake3 cryptography
+          python3 scripts/verify_vectors.py
 
   # Stage 2: gated on Linux tests passing
   nat-matrix:
@@ -112,6 +118,12 @@ jobs:
         run: cargo fuzz run fuzz_cert_parse --fuzz-dir fuzz -- -max_total_time=10
       - name: Fuzz roster parser
         run: cargo fuzz run fuzz_roster_parse --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz wire v2 packets and reassembler
+        run: cargo fuzz run fuzz_wire_v2_packets --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz ACL L3/L4 packet parser
+        run: cargo fuzz run fuzz_acl_packet --fuzz-dir fuzz -- -max_total_time=10
+      - name: Fuzz compact enroll URI parser
+        run: cargo fuzz run fuzz_enroll_uri --fuzz-dir fuzz -- -max_total_time=10
 
   # Stage 3: slowest arm64 queue — run on main pushes and manual dispatch (skip PRs)
   test-macos:
