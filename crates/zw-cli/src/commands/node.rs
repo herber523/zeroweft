@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use toml_edit::{value, ArrayOfTables, DocumentMut, Item, Table};
 use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
@@ -10,19 +10,45 @@ use zeroweft_core::{
 };
 
 use crate::commands::{
-    decode_enroll_uri, encode_enroll_uri, unix_now, DecodedEnroll, ENROLL_TTL_SECS,
+    decode_enroll_uri, encode_enroll_uri, write_private_file_new, DecodedEnroll, ENROLL_TTL_SECS,
     ENROLL_URI_PREFIX,
 };
 use crate::config::{
-    check_ipv4_collisions, decode_key32, load_config, parse_identity, parse_network_secret,
-    parse_peers, resolve_addresses, resolve_config_path, set_private_permissions,
+    check_ipv4_collisions, decode_key32, ensure_parent_dir, load_config, load_node_config,
+    parse_identity, parse_network_secret, parse_peers, resolve_addresses, resolve_config_path,
+    toml_string, write_private_file,
 };
 
 pub fn cmd_init(
     config: Option<PathBuf>,
     network_secret: Option<String>,
     force: bool,
+    separate_admin_key: bool,
+    admin_key_out: Option<PathBuf>,
 ) -> Result<(), String> {
+    cmd_init_inner(
+        config,
+        network_secret,
+        force,
+        separate_admin_key,
+        admin_key_out,
+        true,
+    )
+}
+
+/// `announce_admin_mode` is false for internal auto-init during `zw join`,
+/// where the admin is the inviting peer rather than this node.
+fn cmd_init_inner(
+    config: Option<PathBuf>,
+    network_secret: Option<String>,
+    force: bool,
+    separate_admin_key: bool,
+    admin_key_out: Option<PathBuf>,
+    announce_admin_mode: bool,
+) -> Result<(), String> {
+    if admin_key_out.is_some() && !separate_admin_key {
+        return Err("--admin-key-out requires --separate-admin-key".to_string());
+    }
     let path = resolve_config_path(config)?;
     if path.exists() && !force {
         return Err(format!(
@@ -30,48 +56,102 @@ pub fn cmd_init(
             path.display()
         ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    ensure_parent_dir(&path)?;
+
+    // Resolve (and pre-check) the separate admin key destination before
+    // writing anything, so a clash cannot leave a half-initialized node.
+    let admin_key_path = if separate_admin_key {
+        let dest = admin_key_out.unwrap_or_else(|| {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|d| d.join("admin-key.hex"))
+                .unwrap_or_else(|| PathBuf::from("admin-key.hex"))
+        });
+        if dest.exists() {
+            return Err(format!(
+                "admin key file {} already exists; refusing to overwrite it (move it away or pass --admin-key-out)",
+                dest.display()
+            ));
         }
-    }
+        ensure_parent_dir(&dest)?;
+        Some(dest)
+    } else {
+        None
+    };
 
     let secret = match network_secret {
         Some(hex_str) => decode_key32(&hex_str, "network_secret")?,
-        None => {
-            let mut s = [0u8; 32];
-            OsRng.fill_bytes(&mut s);
-            s
-        }
+        None => zeroweft_net::random_bytes::<32>(),
     };
     let secret_hex = hex::encode(secret);
 
-    let generated = Identity::generate(&mut OsRng);
-    let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    // Identity::generate derives the X25519 key consistently with
+    // from_ed25519_bytes, so no round-trip reconstruction is needed.
+    let identity = Identity::generate(&mut OsRng);
     let node_id = identity.node_id();
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
 
+    // Separate-admin mode: an independent admin identity whose private key
+    // is written beside the config (mode 0600) for the operator to move
+    // offline; only its public key lands in the config.
+    let admin = admin_key_path
+        .as_ref()
+        .map(|_| Identity::generate(&mut OsRng));
+    if let (Some(dest), Some(admin)) = (&admin_key_path, &admin) {
+        let mut hex_key = hex::encode(admin.ed25519_secret_bytes());
+        hex_key.push('\n');
+        write_private_file_new(dest, hex_key.as_bytes())?;
+    }
+
+    let admin_line = match &admin {
+        Some(admin) => format!(
+            "admin_pubkey = {}\n",
+            toml_string(&hex::encode(admin.node_id()))
+        ),
+        None => String::new(),
+    };
+    let relays = [
+        "wss://relay.damus.io",
+        "wss://nos.lol",
+        "wss://relay.primal.net",
+    ]
+    .iter()
+    .map(|r| toml_string(r))
+    .collect::<Vec<_>>()
+    .join(", ");
     let content = format!(
-        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnostr_relays = [\"wss://relay.damus.io\", \"wss://nos.lol\", \"wss://relay.primal.net\"]\nnetwork_secret = \"{secret_hex}\"\n",
-        hex::encode(identity.ed25519_secret_bytes())
+        "[interface]\nprivate_key = {}\n\n[discovery]\ndht = true\nnostr_relays = [{relays}]\nnetwork_secret = {}\n{admin_line}",
+        toml_string(&hex::encode(identity.ed25519_secret_bytes())),
+        toml_string(&secret_hex)
     );
-    fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, content.as_bytes())?;
 
     println!("initialized {}", path.display());
     println!("node_id:        {}", hex::encode(node_id));
     println!("ipv4:           {ipv4}/10");
     println!("ipv6:           {ipv6}/16");
     println!("network_secret: {secret_hex}");
+    match (&admin, &admin_key_path) {
+        (Some(admin), Some(dest)) => {
+            println!("admin_pubkey:   {}", hex::encode(admin.node_id()));
+            println!("admin key:      {} (mode 0600)", dest.display());
+            println!(
+                "warning: move the admin key file offline now (back it up separately and remove it from this node); it is only needed to sign blocklists, certs, rosters, and epoch rotations"
+            );
+        }
+        _ if announce_admin_mode => {
+            println!(
+                "note: admin identity = node identity (small-network mode); for a separate offline admin key, re-init with `zw init --separate-admin-key`"
+            );
+        }
+        _ => {}
+    }
     Ok(())
 }
 
 pub fn cmd_id(config: Option<PathBuf>, show_secret: bool) -> Result<(), String> {
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (_path, cfg, identity) = load_node_config(config)?;
     let node_id = identity.node_id();
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
@@ -183,8 +263,7 @@ pub fn cmd_add(
     let raw =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let updated = append_peer_toml(&raw, &normalized, name.as_deref(), endpoint)?;
-    fs::write(&path, updated).map_err(|e| format!("failed to update {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
 
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
@@ -235,15 +314,12 @@ pub fn render_ascii_qr(data: &str) -> Result<String, String> {
 }
 
 fn cmd_invite_enroll(config: Option<PathBuf>, name: String, qr: bool) -> Result<(), String> {
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let admin = parse_identity(&cfg.interface)?;
+    let (_path, cfg, admin) = load_node_config(config)?;
     let secret = parse_network_secret(&cfg.discovery)?
         .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
     let enroll_identity = Identity::generate(&mut OsRng);
-    let mut id = [0u8; 16];
-    OsRng.fill_bytes(&mut id);
-    let now = unix_now();
+    let id = zeroweft_net::random_bytes::<16>();
+    let now = zeroweft_net::unix_now_secs();
     let delegation = DelegationCert::sign(
         &admin,
         id,
@@ -272,14 +348,12 @@ pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>, qr: bool) -> 
     if let Some(name) = enroll {
         return cmd_invite_enroll(config, name, qr);
     }
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (_path, cfg, identity) = load_node_config(config)?;
     let secret = parse_network_secret(&cfg.discovery)?
         .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
     let epoch = cfg.discovery.network_epoch;
     eprintln!(
-        "warning: this invite URI contains network_secret; avoid shell history, logs, or screenshots (bump network_epoch to rotate)."
+        "warning: this invite URI contains network_secret; avoid shell history, logs, or screenshots. If it leaks or a member is revoked, run `zw epoch rotate` to replace the secret itself and distribute the new bundle only to current members (bumping network_epoch alone does not rotate the secret)."
     );
     let uri = format!(
         "zw://v1/{}/{}/{}",
@@ -302,7 +376,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
         enroll_key,
         delegation,
     } = decode_enroll_uri(encoded)?;
-    if !delegation.verify(&admin_id, unix_now()) {
+    if !delegation.verify(&admin_id, zeroweft_net::unix_now_secs()) {
         return Err("enrollment delegation invalid or expired (15 min window)".to_string());
     }
     let enroll_identity = Identity::from_ed25519_bytes(enroll_key);
@@ -310,7 +384,14 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
     let path = resolve_config_path(config)?;
     let existed = path.exists();
     if !existed {
-        cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+        cmd_init_inner(
+            Some(path.clone()),
+            Some(hex::encode(secret)),
+            false,
+            false,
+            None,
+            false,
+        )?;
     }
     let cfg = load_config(&path)?;
     if existed && !force {
@@ -334,7 +415,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
         }
     }
     let identity = parse_identity(&cfg.interface)?;
-    let now = unix_now();
+    let now = zeroweft_net::unix_now_secs();
     let issued_at = now.max(delegation.issued_at);
     let expires_at = delegation
         .issued_at
@@ -350,11 +431,8 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
     let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let cert_path = dir.join("node-cert.bin");
     let delegation_path = dir.join("delegation.bin");
-    fs::write(&cert_path, cert.encode()).map_err(|e| format!("write cert: {e}"))?;
-    set_private_permissions(&cert_path)?;
-    fs::write(&delegation_path, delegation.encode())
-        .map_err(|e| format!("write delegation: {e}"))?;
-    set_private_permissions(&delegation_path)?;
+    write_private_file(&cert_path, &cert.encode())?;
+    write_private_file(&delegation_path, &delegation.encode())?;
 
     let raw_cfg = fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
     let updated = update_discovery_toml(
@@ -370,8 +448,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
             ),
         ],
     )?;
-    fs::write(&path, updated).map_err(|e| format!("write config: {e}"))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
     println!(
         "enrolled as '{}' (cert valid 7 days, first-claim); run `zw up`",
         delegation.name
@@ -429,7 +506,14 @@ pub fn cmd_join(
     let path = resolve_config_path(config)?;
     let existed = path.exists();
     if !existed {
-        cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+        cmd_init_inner(
+            Some(path.clone()),
+            Some(hex::encode(secret)),
+            false,
+            false,
+            None,
+            false,
+        )?;
     } else if !force {
         let cfg = load_config(&path)?;
         let new_secret_hex = hex::encode(secret);
@@ -449,32 +533,32 @@ pub fn cmd_join(
     let raw =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let updated = update_discovery_toml(&raw, &hex::encode(secret), epoch, &[])?;
-    fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
 
     cmd_add(hex::encode(peer_node_id), name, None, Some(path))
 }
 
 pub fn cmd_keygen() {
-    let generated = Identity::generate(&mut OsRng);
-    let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    // Identity::generate derives the X25519 key consistently with
+    // from_ed25519_bytes, so no round-trip reconstruction is needed.
+    let identity = Identity::generate(&mut OsRng);
     let node_id = identity.node_id();
     let ipv4 = derive_node_ipv4(&node_id);
 
     println!("# zeroweft minimal config (keep private_key secret!)");
     println!("[interface]");
     println!(
-        "private_key = \"{}\"",
-        hex::encode(identity.ed25519_secret_bytes())
+        "private_key = {}",
+        toml_string(&hex::encode(identity.ed25519_secret_bytes()))
     );
     println!("# Optional overrides:");
-    println!("# address = [\"{ipv4}/10\"]");
+    println!("# address = [{}]", toml_string(&format!("{ipv4}/10")));
     println!("# listen_port = 51877");
     println!("# mtu = 1280");
     println!();
     println!("# Share this NodeID with peers:");
-    println!("# public_key = \"{}\"", hex::encode(node_id));
-    println!("# derived_ipv4 = \"{ipv4}\"");
+    println!("# public_key = {}", toml_string(&hex::encode(node_id)));
+    println!("# derived_ipv4 = {}", toml_string(&ipv4.to_string()));
     println!();
     println!("[discovery]");
     println!("dht = true");
@@ -488,8 +572,8 @@ mod tests {
     fn sample_config() -> String {
         let id = Identity::generate(&mut OsRng);
         format!(
-            "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\n",
-            hex::encode(id.ed25519_secret_bytes())
+            "[interface]\nprivate_key = {}\n\n[discovery]\ndht = true\n",
+            toml_string(&hex::encode(id.ed25519_secret_bytes()))
         )
     }
 

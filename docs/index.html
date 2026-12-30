@@ -160,9 +160,9 @@ code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
 <h2 data-en="No center. One whole mesh." data-zh="沒有中心。整張網。">No center. One whole mesh.</h2>
 <div class="points">
 <div class="point"><h3><span class="dot"></span><span data-en="No center to fail" data-zh="沒有單點。沒有全倒。">No center to fail</span></h3>
-<p data-en="Peers discover each other over the Mainline DHT and Nostr, with announcements sealed so observers learn nothing. If any single machine disappears, the rest keep talking." data-zh="節點靠 Mainline DHT 和 Nostr 找到彼此，公告都是加密的，旁邊的人什麼都看不到。少了任何一台，其他人照樣連得上。">Peers discover each other over the Mainline DHT and Nostr, with announcements sealed so observers learn nothing. If any single machine disappears, the rest keep talking.</p></div>
+<p data-en="Peers discover each other over the Mainline DHT and Nostr, with announcements sealed to members — outsiders see noise, members can see each other's endpoints. If any single machine disappears, the rest keep talking." data-zh="節點靠 Mainline DHT 和 Nostr 找到彼此，公告只有成員打得開——外人只看到亂碼，成員之間看得到彼此的連線位址。少了任何一台，其他人照樣連得上。">Peers discover each other over the Mainline DHT and Nostr, with announcements sealed to members — outsiders see noise, members can see each other's endpoints. If any single machine disappears, the rest keep talking.</p></div>
 <div class="point"><h3><span class="dot"></span><span data-en="Post-quantum by default" data-zh="天生後量子">Post-quantum by default</span></h3>
-<p data-en="Every handshake mixes X25519 with ML-KEM-768 (FIPS 203). There is no weaker mode to fall back to, and no setting to get wrong." data-zh="每次握手都把 X25519 和 ML-KEM-768（FIPS 203）混在一起用。沒有比較弱的模式，也沒有需要你自己調的選項。">Every handshake mixes X25519 with ML-KEM-768 (FIPS 203). There is no weaker mode to fall back to, and no setting to get wrong.</p></div>
+<p data-en="Every handshake mixes X25519 with ML-KEM-768 (FIPS 203). The encryption has no weaker mode to fall back to, and no setting to get wrong." data-zh="每次握手都把 X25519 和 ML-KEM-768（FIPS 203）混在一起用。加密沒有比較弱的模式，也沒有需要你自己調的選項。">Every handshake mixes X25519 with ML-KEM-768 (FIPS 203). The encryption has no weaker mode to fall back to, and no setting to get wrong.</p></div>
 <div class="point"><h3><span class="dot"></span><span data-en="One link to join" data-zh="一貼就加入">One link to join</span></h3>
 <p data-en="The admin sends one short-lived link. The new member pastes it once and is in — no config editing, no back-and-forth, and the admin can be offline." data-zh="管理員傳一個短效連結過來，新成員貼上就進來了。不用改設定、不用來回問，管理員甚至不用在線上。">The admin sends one short-lived link. The new member pastes it once and is in — no config editing, no back-and-forth, and the admin can be offline.</p></div>
 </div>
@@ -287,8 +287,8 @@ code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
 <section id="discovery">
 <div class="split reverse">
 <div class="split-text">
-<h2 data-en="Find each other in public. Leak nothing." data-zh="公開找人。什麼都不漏。">Find each other in public. Leak nothing.</h2>
-<p class="sec-sub" style="margin-bottom:0" data-en="Each node posts a sealed announcement to the DHT and Nostr — where it can be reached, encrypted so only members can open it. Anyone watching sees a meaningless tag and a blob of noise. Your peer looks up the tag, opens the announcement, and connects directly." data-zh="每個節點都會把一則加密公告放上 DHT 和 Nostr，寫著「我在哪裡」，但只有成員打得開。旁邊的人只看得到一個沒意義的標籤，和一團亂碼。對方用標籤找到公告、解開，然後直接連上你。">Each node posts a sealed announcement to the DHT and Nostr — where it can be reached, encrypted so only members can open it. Anyone watching sees a meaningless tag and a blob of noise. Your peer looks up the tag, opens the announcement, and connects directly.</p>
+<h2 data-en="Find each other in public. Outsiders see noise." data-zh="公開找人。外人只看到亂碼。">Find each other in public. Outsiders see noise.</h2>
+<p class="sec-sub" style="margin-bottom:0" data-en="Each node posts a sealed announcement to the DHT and Nostr — where it can be reached, encrypted so only members can open it. Outsiders see a meaningless tag and a blob of noise; members can see each other's endpoints. Your peer looks up the tag, opens the announcement, and connects directly." data-zh="每個節點都會把一則加密公告放上 DHT 和 Nostr，寫著「我在哪裡」，但只有成員打得開。外人只看得到一個沒意義的標籤和一團亂碼，成員之間則看得到彼此的連線位址。對方用標籤找到公告、解開，然後直接連上你。">Each node posts a sealed announcement to the DHT and Nostr — where it can be reached, encrypted so only members can open it. Outsiders see a meaningless tag and a blob of noise; members can see each other's endpoints. Your peer looks up the tag, opens the announcement, and connects directly.</p>
 </div>
 <div class="split-media"><div class="media-card">
 <svg viewBox="0 0 640 330" role="img" aria-label="discovery">
@@ -328,10 +328,10 @@ code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
 <text x="95" y="222" fill="#e6edf5" data-en="you" data-zh="你">you</text>
 <text x="545" y="222" fill="#e6edf5" data-en="your peer" data-zh="對方">your peer</text>
 <text x="320" y="180" fill="#38bdf8">DHT / Nostr</text>
-<text x="320" y="305" fill="#a3b3c6" font-size="12" data-en="watchers see only noise" data-zh="旁邊的人只看到亂碼">watchers see only noise</text>
+<text x="320" y="305" fill="#a3b3c6" font-size="12" data-en="outsiders see only noise" data-zh="外人只看到亂碼">outsiders see only noise</text>
 </g>
 </svg>
-<div class="caption" data-en="The announcement is sealed. The tag reveals nothing. No directory server holds your member list." data-zh="公告是加密的，標籤也什麼都不透露。沒有哪台目錄伺服器握著你的成員名單。">The announcement is sealed. The tag reveals nothing. No directory server holds your member list.</div>
+<div class="caption" data-en="Sealed to members, noise to outsiders. No directory server holds your member list." data-zh="公告對成員敞開，對外人是亂碼。沒有哪台目錄伺服器握著你的成員名單。">Sealed to members, noise to outsiders. No directory server holds your member list.</div>
 </div></div>
 </div>
 </section>
@@ -353,15 +353,18 @@ code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
 <tr><td><strong data-en="Relays (peer or blind)" data-zh="幫忙轉發的人">Relays (peer or blind)</strong></td>
 <td data-en="That two nodes are talking, and packet sizes and timing" data-zh="有兩個節點在講話，封包多大、什麼時候送">That two nodes are talking, and packet sizes and timing</td>
 <td data-en="Keys, handshake secrets, or decrypted payloads" data-zh="金鑰、握手的秘密、解密後的內容">Keys, handshake secrets, or decrypted payloads</td></tr>
+<tr><td><strong data-en="Other members" data-zh="其他成員">Other members</strong></td>
+<td data-en="Each other's endpoints, from the sealed announcements" data-zh="彼此的連線位址，就寫在加密公告裡">Each other's endpoints, from the sealed announcements</td>
+<td data-en="Your traffic content" data-zh="你的流量內容">Your traffic content</td></tr>
 <tr><td><strong data-en="The admin" data-zh="管理員">The admin</strong></td>
-<td data-en="Who they invited; they can revoke a member" data-zh="自己邀請過誰，也可以把人踢掉">Who they invited; they can revoke a member</td>
+<td data-en="Who they invited; they can revoke a member, then rotate the epoch to cut off their discovery" data-zh="自己邀請過誰，也可以把人踢掉，再輪替 epoch 切斷對方的探索">Who they invited; they can revoke a member, then rotate the epoch to cut off their discovery</td>
 <td data-en="Your traffic — the admin key never touches session keys" data-zh="你的流量。管理金鑰碰不到連線金鑰">Your traffic — the admin key never touches session keys</td></tr>
 <tr><td><strong data-en="A control server" data-zh="控制伺服器">A control server</strong></td>
 <td class="hl" data-en="Does not exist" data-zh="不存在">Does not exist</td>
 <td class="hl" data-en="There is no central member list, no session keys, no telemetry phoning home" data-zh="沒有中央成員名單，沒有連線金鑰，也沒有偷偷回傳的使用數據">There is no central member list, no session keys, no telemetry phoning home</td></tr>
 </tbody></table></div>
 <p class="note"><strong data-en="Honest limit:" data-zh="先講清楚：">Honest limit:</strong>
-<span data-en=" zeroweft has not had an independent third-party security audit yet. The protocol spec and test vectors are public so anyone can check our work — but do not treat it as audited software." data-zh=" zeroweft 還沒經過獨立的第三方安全審計。規格和測試向量都是公開的，誰都能查——但別把它當成已經審計過的軟體。"> zeroweft has not had an independent third-party security audit yet. The protocol spec and test vectors are public so anyone can check our work — but do not treat it as audited software.</span></p>
+<span data-en=" zeroweft has not had an independent third-party security audit yet. Encryption is post-quantum; identity signatures are Ed25519 for now. And a revoked member keeps seeing announcements until the admin rotates the epoch — revoking alone doesn't take that back." data-zh=" zeroweft 還沒經過獨立的第三方安全審計。加密是後量子的，身分簽章目前還是 Ed25519。還有，被踢掉的成員在管理員輪替 epoch 之前，還是看得到公告——光踢人拿不回來。"> zeroweft has not had an independent third-party security audit yet. Encryption is post-quantum; identity signatures are Ed25519 for now. And a revoked member keeps seeing announcements until the admin rotates the epoch — revoking alone doesn't take that back.</span></p>
 </section>
 
 <!-- 5 COMPARE -->

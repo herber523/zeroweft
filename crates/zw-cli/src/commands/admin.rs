@@ -2,10 +2,18 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use zeroweft_core::{Identity, NodeCert, NodeId, RosterBuilder, RosterEntry, SignedBlocklist};
+use zeroweft_core::{
+    Identity, NodeCert, NodeId, RosterBuilder, RosterEntry, SignedBlocklist, SignedEpochKey,
+};
 
-use crate::commands::{unix_now, BlocklistAction, CertAction, RosterAction};
-use crate::config::decode_key32;
+use crate::commands::node::update_discovery_toml;
+use crate::commands::{
+    write_private_file_new, BlocklistAction, CertAction, EpochAction, RosterAction,
+};
+use crate::config::{
+    decode_key32, load_node_config, parse_admin_pubkey, parse_network_secret, write_file,
+    write_private_file,
+};
 
 fn read_secret_key(
     inline: Option<String>,
@@ -41,10 +49,9 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
         BlocklistAction::Init { key, key_file, out } => {
             let secret = read_secret_key(key, key_file, "key")?;
             let admin = Identity::from_ed25519_bytes(secret);
-            let now = unix_now();
+            let now = zeroweft_net::unix_now_secs();
             let list = SignedBlocklist::sign(&admin, 1, now, Vec::new());
-            fs::write(&out, list.encode())
-                .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            write_file(&out, &list.encode())?;
             println!(
                 "initialized signed blocklist v1 at {} (admin={})",
                 out.display(),
@@ -76,15 +83,21 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
                 revoked.push(node_id);
             }
             let next_version = current.version + 1;
-            let updated = SignedBlocklist::sign(&admin, next_version, unix_now(), revoked);
+            let updated =
+                SignedBlocklist::sign(&admin, next_version, zeroweft_net::unix_now_secs(), revoked);
             let target = out.unwrap_or(input);
-            fs::write(&target, updated.encode())
-                .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+            write_file(&target, &updated.encode())?;
             println!(
                 "revoked {} -> blocklist v{} written to {}",
                 hex::encode(node_id),
                 updated.version,
                 target.display()
+            );
+            eprintln!(
+                "warning: revocation does not erase the revoked peer's knowledge of \
+                 network_secret. Run `zw epoch rotate` to replace the secret itself and \
+                 distribute the new bundle only to remaining members (never to the \
+                 revoked peer); members then run `zw epoch apply <bundle>` and restart."
             );
             Ok(())
         }
@@ -110,6 +123,149 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
     }
 }
 
+pub fn cmd_epoch(action: EpochAction) -> Result<(), String> {
+    match action {
+        EpochAction::Rotate {
+            config,
+            out,
+            admin_key_file,
+        } => cmd_epoch_rotate(config, out, admin_key_file),
+        EpochAction::Apply { bundle, config } => cmd_epoch_apply(bundle, config),
+    }
+}
+
+fn cmd_epoch_rotate(
+    config: Option<PathBuf>,
+    out: Option<PathBuf>,
+    admin_key_file: Option<PathBuf>,
+) -> Result<(), String> {
+    let (path, cfg, identity) = load_node_config(config)?;
+    let current_epoch = cfg.discovery.network_epoch;
+    let new_epoch = current_epoch
+        .checked_add(1)
+        .ok_or_else(|| "network_epoch is already u32::MAX; cannot rotate".to_string())?;
+
+    // Signer: the separate admin key when provided, otherwise this node's
+    // interface identity (small-network mode, where admin == node).
+    let signer = match admin_key_file {
+        Some(key_file) => {
+            Identity::from_ed25519_bytes(read_secret_key(None, Some(key_file), "admin-key")?)
+        }
+        None => identity.clone(),
+    };
+    if let Some(admin_pubkey) = parse_admin_pubkey(&cfg.discovery)? {
+        if signer.node_id() != admin_pubkey {
+            return Err(
+                "configured admin_pubkey is not this node's identity (separate-admin mode): \
+                 pass --admin-key-file <path> with the offline admin key to sign the rotation"
+                    .to_string(),
+            );
+        }
+    }
+
+    // True rotation: fresh random secret, unrelated to the old one, so
+    // holders of the old secret (e.g. a revoked peer) cannot derive it.
+    let old_secret = parse_network_secret(&cfg.discovery)?;
+    let mut new_key;
+    loop {
+        new_key = zeroweft_net::random_bytes::<32>();
+        if old_secret != Some(new_key) {
+            break;
+        }
+    }
+    let bundle = SignedEpochKey::sign(&signer, new_epoch, new_key, zeroweft_net::unix_now_secs());
+
+    let bundle_path = out.unwrap_or_else(|| {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|d| d.join(format!("epoch-{new_epoch}.bundle")))
+            .unwrap_or_else(|| PathBuf::from(format!("epoch-{new_epoch}.bundle")))
+    });
+    // Write the bundle first: if this fails, config is untouched. If the
+    // config update then fails, `zw epoch apply` on this bundle completes it.
+    write_private_file_new(&bundle_path, &bundle.encode_gossip())?;
+
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let updated =
+        update_discovery_toml(&raw, &hex::encode(new_key), new_epoch, &[]).map_err(|e| {
+            format!(
+                "{e} (bundle already written to {}; run `zw epoch apply {}` to finish)",
+                bundle_path.display(),
+                bundle_path.display()
+            )
+        })?;
+    write_private_file(&path, updated.as_bytes()).map_err(|e| {
+        format!(
+            "{e} (bundle already written to {}; run `zw epoch apply {}` to finish)",
+            bundle_path.display(),
+            bundle_path.display()
+        )
+    })?;
+
+    println!(
+        "rotated network_secret: epoch {current_epoch} -> {new_epoch} (config {} updated)",
+        path.display()
+    );
+    println!(
+        "bundle: {} (mode 0600; contains the new network_secret - treat it as a secret)",
+        bundle_path.display()
+    );
+    println!("next steps:");
+    println!(
+        "  1. distribute the bundle privately to current members only; do NOT give it to revoked/removed peers"
+    );
+    println!(
+        "  2. each member runs `zw epoch apply <bundle>`, then restarts `zw up` - discovery switches only after restart"
+    );
+    println!("  3. restart this node (`zw up`) to switch its discovery to the new secret");
+    println!(
+        "until every member has restarted, discovery is partitioned between old- and new-epoch nodes; established sessions and known endpoints keep working"
+    );
+    Ok(())
+}
+
+fn cmd_epoch_apply(bundle: PathBuf, config: Option<PathBuf>) -> Result<(), String> {
+    let (path, cfg, identity) = load_node_config(config)?;
+    // Verify against the configured admin; in small-network mode (no
+    // admin_pubkey configured) the admin is this node itself.
+    let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?.unwrap_or_else(|| identity.node_id());
+
+    let raw = fs::read(&bundle)
+        .map_err(|e| format!("failed to read bundle {}: {e}", bundle.display()))?;
+    let epoch_key = SignedEpochKey::decode_gossip(&raw)
+        .or_else(|_| SignedEpochKey::decode(&raw))
+        .map_err(|e| format!("failed to decode epoch bundle {}: {e}", bundle.display()))?;
+    if !epoch_key.verify(&admin_pubkey) {
+        return Err(
+            "epoch bundle signature does not match the configured admin_pubkey".to_string(),
+        );
+    }
+    if epoch_key.epoch <= cfg.discovery.network_epoch {
+        return Err(format!(
+            "stale epoch bundle: epoch {} is not greater than current network_epoch {}",
+            epoch_key.epoch, cfg.discovery.network_epoch
+        ));
+    }
+
+    let raw_cfg =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let updated =
+        update_discovery_toml(&raw_cfg, &hex::encode(epoch_key.key), epoch_key.epoch, &[])?;
+    write_private_file(&path, updated.as_bytes())?;
+
+    println!(
+        "applied epoch {} to {} (network_secret replaced)",
+        epoch_key.epoch,
+        path.display()
+    );
+    println!(
+        "restart `zw up` to switch discovery to the new secret; until then this node still discovers under the old epoch"
+    );
+    println!("do not share the bundle with revoked/removed peers");
+    Ok(())
+}
+
 pub fn cmd_cert(action: CertAction) -> Result<(), String> {
     match action {
         CertAction::Issue {
@@ -123,12 +279,11 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
             let secret = read_secret_key(admin_key, admin_key_file, "admin-key")?;
             let admin = Identity::from_ed25519_bytes(secret);
             let node_id: NodeId = decode_key32(&node, "node")?;
-            let now = unix_now();
+            let now = zeroweft_net::unix_now_secs();
             let expires_at = now.saturating_add(days.saturating_mul(86_400));
             let cert = NodeCert::sign(&admin, node_id, name, now, expires_at)
                 .map_err(|e| format!("failed to issue cert: {e}"))?;
-            fs::write(&out, cert.encode())
-                .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            write_file(&out, &cert.encode())?;
             println!(
                 "issued cert for {} ({}) valid until {} -> {}",
                 cert.name,
@@ -147,7 +302,7 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
                 fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
             let cert = NodeCert::decode(&raw)
                 .map_err(|e| format!("failed to decode {}: {e}", input.display()))?;
-            if !cert.verify(&pubkey, unix_now()) {
+            if !cert.verify(&pubkey, zeroweft_net::unix_now_secs()) {
                 return Err("invalid or expired node certificate".to_string());
             }
             println!(
@@ -223,17 +378,20 @@ pub fn cmd_roster(action: RosterAction) -> Result<(), String> {
             for spec in &peers {
                 entries.push(parse_roster_peer_spec(spec)?);
             }
-            let (meta, pages) = RosterBuilder::build_pages(version, unix_now(), &entries, &admin)
-                .map_err(|e| format!("failed to build signed roster: {e}"))?;
+            let (meta, pages) = RosterBuilder::build_pages(
+                version,
+                zeroweft_net::unix_now_secs(),
+                &entries,
+                &admin,
+            )
+            .map_err(|e| format!("failed to build signed roster: {e}"))?;
             fs::create_dir_all(&out)
                 .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
             let meta_path = out.join("meta.bin");
-            fs::write(&meta_path, meta.encode())
-                .map_err(|e| format!("failed to write {}: {e}", meta_path.display()))?;
+            write_file(&meta_path, &meta.encode())?;
             for page in &pages {
                 let p = out.join(format!("p{}.bin", page.page_index));
-                fs::write(&p, page.encode())
-                    .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+                write_file(&p, &page.encode())?;
             }
             println!(
                 "built signed roster v{} ({} page(s), {} peer(s)) -> {}",

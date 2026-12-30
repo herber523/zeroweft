@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -33,9 +35,7 @@ fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
 #[cfg(unix)]
 #[tokio::test]
 async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
-    let dir = std::env::temp_dir().join(format!("zeroweft-ipc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::temp_dir("ipc");
     let sock_path_a = dir.join("a.sock");
     let sock_path_b = dir.join("b.sock");
 
@@ -231,8 +231,7 @@ async fn live_telemetry_ipc_reports_direct_and_relayed_metrics() {
 #[cfg(unix)]
 #[tokio::test]
 async fn bind_ipc_listener_refuses_to_delete_regular_file() {
-    let dir = std::env::temp_dir().join(format!("zw-ipc-guard-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = common::temp_dir("ipc-guard");
     let file_path = dir.join("not_a_socket");
     std::fs::write(&file_path, b"do not delete me").unwrap();
 

@@ -76,13 +76,9 @@ pub async fn query_ipc_snapshot(_path: &Path) -> io::Result<TunnelStatusSnapshot
 /// `zw status` and `zw top` without `sudo`.
 #[cfg(unix)]
 pub fn bind_ipc_listener(path: Option<&Path>) -> Option<tokio::net::UnixListener> {
-    use std::os::unix::fs::{chown, FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::FileTypeExt;
     let path = path?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
+    let _ = crate::local_file::ensure_parent_dir(path);
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.file_type().is_socket() {
@@ -104,19 +100,6 @@ pub fn bind_ipc_listener(path: Option<&Path>) -> Option<tokio::net::UnixListener
         }
     }
     let listener = tokio::net::UnixListener::bind(path).ok()?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    if let (Ok(uid_s), Ok(gid_s)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
-        if let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
-            if let Err(e) = chown(path, Some(uid), Some(gid)) {
-                tracing::warn!(
-                    path = %path.display(),
-                    uid,
-                    gid,
-                    error = %e,
-                    "failed to chown IPC socket to SUDO_UID:SUDO_GID"
-                );
-            }
-        }
-    }
+    crate::local_file::restrict_to_owner(path, "IPC socket");
     Some(listener)
 }

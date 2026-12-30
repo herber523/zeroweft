@@ -6,13 +6,14 @@ mod handshake;
 mod maintenance;
 mod relay_io;
 
+use crate::util::short_node_id;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -20,13 +21,14 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use zeroweft_core::{
     BlocklistError, BlocklistGossipReassembler, BlocklistState, ChunkReassembler, CookieGuard,
-    DelegationCert, Identity, NodeCert, NodeId, PacketType, ReceiveEvent, RosterGossipReassembler,
-    RosterMeta, RosterPage, RosterVerifier, SignedBlocklist,
+    DelegationCert, EpochError, Identity, NodeCert, NodeId, PacketType, ReceiveEvent,
+    RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist,
+    SignedEpochKey,
 };
 use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun};
 
 use crate::acl::allow_packet;
-use crate::cache::EndpointCache;
+use crate::cache::{EndpointCache, EnrollClaim};
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
 use crate::peer::{PeerSpec, PeerTable};
 use crate::relay::RelayClient;
@@ -67,6 +69,23 @@ pub const MAX_ANNOUNCEMENT_FUTURE_SKEW: Duration = Duration::from_secs(120);
 /// Minimum and maximum exponential backoff for failed discovery lookups.
 pub const LOOKUP_BACKOFF_MIN: Duration = Duration::from_secs(5);
 pub const LOOKUP_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Default maximum age of the latest signed blocklist before new handshakes
+/// are refused (7 days). `Duration::ZERO` disables the staleness check.
+pub const DEFAULT_MAX_BLOCKLIST_AGE: Duration = Duration::from_secs(604_800);
+
+/// Returns `true` if a blocklist issued at `issued_at` is too old to accept
+/// new handshakes against at `now_secs`.
+///
+/// A zero `max_age` disables the check, and a future `issued_at` (clock
+/// skew) is never stale. Networks with no blocklist at all are unaffected:
+/// callers only invoke this when a blocklist has actually been loaded.
+pub fn is_blocklist_stale(issued_at: u64, now_secs: u64, max_age: Duration) -> bool {
+    if max_age.is_zero() || issued_at >= now_secs {
+        return false;
+    }
+    Duration::from_secs(now_secs - issued_at) > max_age
+}
 
 /// Returns `true` if `ann_ts` is within `[now - max_age, now + 120s]`.
 pub fn is_announcement_fresh(ann_ts: u64, now_secs: u64, max_age_secs: u64) -> bool {
@@ -143,6 +162,10 @@ pub struct TunnelConfig {
     pub ipc_socket_path: Option<PathBuf>,
     pub admin_pubkey: Option<NodeId>,
     pub blocklist: Option<SignedBlocklist>,
+    /// Refuse new handshakes when the latest blocklist is older than this
+    /// (default 7 days; `Duration::ZERO` disables). Only applies once a
+    /// blocklist has been loaded; established sessions are not torn down.
+    pub max_blocklist_age: Duration,
     pub node_cert: Option<NodeCert>,
     pub delegation: Option<DelegationCert>,
     pub roster: Option<(RosterMeta, Vec<RosterPage>)>,
@@ -176,6 +199,7 @@ impl TunnelConfig {
             ipc_socket_path: None,
             admin_pubkey: None,
             blocklist: None,
+            max_blocklist_age: DEFAULT_MAX_BLOCKLIST_AGE,
             node_cert: None,
             delegation: None,
             roster: None,
@@ -284,8 +308,10 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) node_cert: Option<NodeCert>,
     pub(super) pending_certs: HashMap<NodeId, (NodeCert, Option<DelegationCert>, Instant)>,
     pub(super) delegation: Option<DelegationCert>,
-    pub(super) enroll_claims: HashMap<[u8; 16], NodeId>,
+    pub(super) enroll_claims: HashMap<[u8; 16], EnrollClaim>,
     pub(super) enroll_claim_order: VecDeque<[u8; 16]>,
+    /// Per-sender ZWCLAIM2 rate-limit state: (window start, claims counted).
+    pub(super) claim_rates: HashMap<NodeId, (Instant, u32)>,
     pub(super) admitted_delegations: HashMap<NodeId, [u8; 16]>,
     pub(super) relay: Option<RelayClient>,
     pub(super) relay_url: Option<String>,
@@ -298,6 +324,18 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     ipc_socket_path: Option<PathBuf>,
     blocklist: Option<BlocklistState>,
     pub(super) latest_blocklist: Option<SignedBlocklist>,
+    pub(super) max_blocklist_age: Duration,
+    /// Throttles stale-blocklist rejection logging (event log / tracing).
+    pub(super) last_blocklist_stale_log: Option<Instant>,
+    /// Latest admin-signed epoch key received via `ZWEPOCH1` gossip.
+    /// Stored for propagation/inspection only: discovery keeps using the
+    /// secret captured at startup until config is updated and the node
+    /// restarts (see `SignedEpochKey` docs).
+    pub(super) latest_epoch_key: Option<SignedEpochKey>,
+    /// Epoch already in effect from config at startup; gossiped epoch keys
+    /// must exceed this floor (anti-rollback). Seeded via
+    /// [`Tunnel::note_current_network_epoch`].
+    epoch_floor: u32,
     pub(super) roster_verifier: Option<RosterVerifier>,
     pub(super) latest_roster: Option<(RosterMeta, Vec<RosterPage>)>,
     pub(super) route_manager: Option<crate::routes::RouteManager>,
@@ -367,10 +405,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         if let (Some(ref mut verifier), Some((ref meta, ref pages))) =
             (&mut roster_verifier, &config.roster)
         {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now_secs = crate::util::unix_now_secs();
             match peers.sync_from_roster(pages, meta, now_secs, verifier) {
                 Ok(_) => {
                     cache.set_last_roster_version(meta.version);
@@ -386,16 +421,13 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         // without a valid, unexpired admin-signed NodeCert.
         if let Some(admin_pk) = config.admin_pubkey {
             if !config.peer_certs.is_empty() {
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let now_secs = crate::util::unix_now_secs();
                 for node_id in peers.peer_ids() {
                     let ok = config.peer_certs.get(&node_id).is_some_and(|c| {
                         PeerTable::verify_peer_cert(c, &admin_pk, &node_id, now_secs)
                     });
                     if !ok {
-                        tracing::warn!(peer = %hex::encode(&node_id[..4]), "removing uncertified peer");
+                        tracing::warn!(peer = %short_node_id(&node_id), "removing uncertified peer");
                         peers.remove_peer(&node_id);
                     }
                 }
@@ -417,9 +449,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
         let mut enroll_claims = HashMap::new();
         let mut enroll_claim_order = VecDeque::new();
-        for &(id, claimant) in cache.enroll_claims() {
-            if enroll_claims.insert(id, claimant).is_none() {
-                enroll_claim_order.push_back(id);
+        for claim in cache.enroll_claims() {
+            if enroll_claims
+                .insert(claim.delegation_id, claim.clone())
+                .is_none()
+            {
+                enroll_claim_order.push_back(claim.delegation_id);
             }
         }
 
@@ -471,6 +506,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             delegation: config.delegation.clone(),
             enroll_claims,
             enroll_claim_order,
+            claim_rates: HashMap::new(),
             admitted_delegations: HashMap::new(),
             relay: None,
             relay_url: config.relay_url,
@@ -482,6 +518,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             ipc_socket_path: config.ipc_socket_path,
             blocklist,
             latest_blocklist,
+            max_blocklist_age: config.max_blocklist_age,
+            last_blocklist_stale_log: None,
+            latest_epoch_key: None,
+            epoch_floor: 0,
             roster_verifier,
             latest_roster,
             route_manager: None,
@@ -552,6 +592,63 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         self.blocklist.as_ref().and_then(|b| b.current_version())
     }
 
+    /// Seeds the anti-rollback floor with the `network_epoch` already in
+    /// effect from config, so a replayed older `ZWEPOCH1` bundle cannot
+    /// roll this node back to a previous secret. Call before `run`.
+    pub fn note_current_network_epoch(&mut self, epoch: u32) {
+        self.epoch_floor = self.epoch_floor.max(epoch);
+    }
+
+    /// Latest verified epoch key received via gossip, if any. Discovery
+    /// does not switch to it until config is updated and the node restarts.
+    pub fn latest_epoch_key(&self) -> Option<&SignedEpochKey> {
+        self.latest_epoch_key.as_ref()
+    }
+
+    /// Verifies and stores a newer admin-signed [`SignedEpochKey`].
+    ///
+    /// The epoch must exceed both the config epoch floor and any epoch key
+    /// already stored. Storing does not rewrite config or switch discovery;
+    /// that happens via `zw epoch apply` plus a restart.
+    pub fn apply_epoch_key(&mut self, incoming: &SignedEpochKey) -> Result<(), EpochError> {
+        let admin_pk = self.admin_pubkey.ok_or(EpochError::NoAdminPubkey)?;
+        if !incoming.verify(&admin_pk) {
+            return Err(EpochError::InvalidSignature);
+        }
+        let current = self
+            .latest_epoch_key
+            .as_ref()
+            .map_or(self.epoch_floor, |k| k.epoch.max(self.epoch_floor));
+        if incoming.epoch <= current {
+            return Err(EpochError::StaleEpoch {
+                current,
+                incoming: incoming.epoch,
+            });
+        }
+        self.latest_epoch_key = Some(incoming.clone());
+        tracing::info!(
+            epoch = incoming.epoch,
+            "received signed epoch key via gossip; update config (`zw epoch apply`) and restart to switch discovery"
+        );
+        if let Some(log) = self.event_log.as_mut() {
+            // Metadata only: never log the key material.
+            log.log(
+                "epoch_key_received",
+                serde_json::json!({"epoch": incoming.epoch}),
+            );
+        }
+        Ok(())
+    }
+
+    /// `true` when a blocklist has been loaded and it is older than
+    /// `max_blocklist_age` at `now_secs`, so new handshakes must be refused
+    /// until a fresher blocklist arrives. No blocklist => never stale.
+    pub(super) fn blocklist_is_stale(&self, now_secs: u64) -> bool {
+        self.latest_blocklist.as_ref().is_some_and(|list| {
+            is_blocklist_stale(list.issued_at, now_secs, self.max_blocklist_age)
+        })
+    }
+
     pub fn roster_version(&self) -> Option<u64> {
         self.roster_verifier
             .as_ref()
@@ -584,7 +681,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 PathKind::Direct(ep)
             } else if let Some(relay_id) = peer.relay_peer.or(peer.learned_relay_peer) {
                 if peer.engine.is_established() {
-                    PathKind::Relayed(format!("peer:{}", hex::encode(&relay_id[..4])))
+                    PathKind::Relayed(format!("peer:{}", short_node_id(&relay_id)))
                 } else {
                     PathKind::Offline
                 }
@@ -747,7 +844,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         let now = Instant::now();
-        let now_ns = unix_now_ns();
+        let now_ns = crate::util::unix_now_nanos();
         let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut to_relay: Vec<Vec<u8>> = Vec::new();
         let has_peer_relay = self.peer_relay_target(&node_id).is_some();
@@ -946,7 +1043,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 let rtt_ms = self.peers.get(&node_id).and_then(|p| p.rtt_ms);
                 log.log(
                     "handshake_ok",
-                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "rtt_ms": rtt_ms}),
+                    serde_json::json!({"peer": short_node_id(&node_id), "rtt_ms": rtt_ms}),
                 );
                 if let Some(skew) = self
                     .peers
@@ -956,12 +1053,13 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     if skew.abs() > 120 {
                         log.log(
                             "clock_skew",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4]), "skew_secs": skew}),
+                            serde_json::json!({"peer": short_node_id(&node_id), "skew_secs": skew}),
                         );
                     }
                 }
             }
             self.gossip_blocklist().await;
+            self.gossip_epoch_key().await;
             self.gossip_roster().await;
             self.gossip_enroll_claims().await;
         }
@@ -1041,14 +1139,6 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         entry.1 += 1;
         true
     }
-}
-
-/// Returns Unix timestamp in nanoseconds (`u64`, valid until year 2554).
-pub(super) fn unix_now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
 }
 
 #[cfg(unix)]
@@ -1132,7 +1222,21 @@ mod tests {
     use zeroweft_core::derive_node_ipv4;
     use zeroweft_tun::MockTun;
 
-    fn make_claim(id: [u8; 16], claimant: NodeId) -> Vec<u8> {
+    /// Genuine ZWCLAIM2 signed by the claimant itself.
+    fn make_claim(id: [u8; 16], claimant: &Identity) -> Vec<u8> {
+        EnrollClaim::sign(claimant, id, crate::util::unix_now_secs())
+            .encode_gossip()
+            .unwrap()
+    }
+
+    /// ZWCLAIM2 naming `victim` as claimant but signed by `attacker`.
+    fn make_forged_claim(id: [u8; 16], victim: NodeId, attacker: &Identity) -> Vec<u8> {
+        let mut claim = EnrollClaim::sign(attacker, id, crate::util::unix_now_secs());
+        claim.claimant = victim;
+        claim.encode_gossip().unwrap()
+    }
+
+    fn make_legacy_claim(id: [u8; 16], claimant: NodeId) -> Vec<u8> {
         let mut p = b"ZWCLAIM1".to_vec();
         p.extend_from_slice(&id);
         p.extend_from_slice(&claimant);
@@ -1140,7 +1244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forged_zwclaim1_does_not_revoke_unrelated_or_admin_peer() {
+    async fn zwclaim2_genuine_accepted_forged_and_legacy_rejected() {
         let local = Identity::generate(&mut OsRng);
         let admin = Identity::generate(&mut OsRng);
         let legitimate = Identity::generate(&mut OsRng);
@@ -1164,18 +1268,51 @@ mod tests {
         let mut tunnel = Tunnel::new(tun, sock, cfg);
 
         let delegation_id = [0x42u8; 16];
-        // First claim recorded for `legitimate`.
+        // Legacy unsigned ZWCLAIM1 is rejected and not recorded, even as
+        // the first claim for a fresh delegation ID.
         tunnel
             .handle_gossip_payload(
                 admin.node_id(),
-                &make_claim(delegation_id, legitimate.node_id()),
+                &make_legacy_claim(delegation_id, legitimate.node_id()),
             )
             .await;
-        // Forged conflicting claim targeting the static admin peer must NOT revoke admin.
+        assert!(!tunnel.enroll_claims.contains_key(&delegation_id));
+
+        // Genuine signed first claim is recorded.
         tunnel
-            .handle_gossip_payload(other.node_id(), &make_claim(delegation_id, admin.node_id()))
+            .handle_gossip_payload(admin.node_id(), &make_claim(delegation_id, &legitimate))
+            .await;
+        assert_eq!(
+            tunnel.enroll_claims.get(&delegation_id).map(|c| c.claimant),
+            Some(legitimate.node_id())
+        );
+
+        // Forged conflicting claim naming the static admin peer (signed by
+        // `other`, not by admin) must neither displace the record nor
+        // revoke admin.
+        tunnel
+            .handle_gossip_payload(
+                other.node_id(),
+                &make_forged_claim(delegation_id, admin.node_id(), &other),
+            )
             .await;
         assert_eq!(tunnel.peer_endpoint(&admin.node_id()), Some(admin_ep));
+        assert_eq!(
+            tunnel.enroll_claims.get(&delegation_id).map(|c| c.claimant),
+            Some(legitimate.node_id())
+        );
+
+        // A stale genuine claim (outside the age window) is also rejected.
+        let stale_id = [0x43u8; 16];
+        let stale = EnrollClaim::sign(
+            &legitimate,
+            stale_id,
+            crate::util::unix_now_secs() - crate::cache::ENROLL_CLAIM_MAX_AGE_SECS - 1,
+        );
+        tunnel
+            .handle_gossip_payload(admin.node_id(), &stale.encode_gossip().unwrap())
+            .await;
+        assert!(!tunnel.enroll_claims.contains_key(&stale_id));
 
         // Now dynamically admit `other` under a DIFFERENT delegation id.
         let other_ep: SocketAddr = "127.0.0.1:41002".parse().unwrap();
@@ -1183,22 +1320,64 @@ mod tests {
         tunnel
             .admitted_delegations
             .insert(other.node_id(), [0x99u8; 16]);
+        // Genuine claim by `other` for a delegation someone else claimed
+        // first does not revoke it: it was admitted under 0x99, not 0x42.
         tunnel
-            .handle_gossip_payload(admin.node_id(), &make_claim(delegation_id, other.node_id()))
+            .handle_gossip_payload(admin.node_id(), &make_claim(delegation_id, &other))
             .await;
         assert_eq!(tunnel.peer_endpoint(&other.node_id()), Some(other_ep));
 
-        // A conflicting claim matching `other`'s ACTUAL delegation id DOES revoke `other`.
+        // First claim for 0x99 by `legitimate`, then a genuine conflicting
+        // claim by `other` (admitted under 0x99) DOES revoke `other`.
         tunnel
-            .handle_gossip_payload(
-                admin.node_id(),
-                &make_claim([0x99u8; 16], legitimate.node_id()),
-            )
+            .handle_gossip_payload(admin.node_id(), &make_claim([0x99u8; 16], &legitimate))
             .await;
         tunnel
-            .handle_gossip_payload(admin.node_id(), &make_claim([0x99u8; 16], other.node_id()))
+            .handle_gossip_payload(admin.node_id(), &make_claim([0x99u8; 16], &other))
             .await;
         assert_eq!(tunnel.peer_endpoint(&other.node_id()), None);
+    }
+
+    #[tokio::test]
+    async fn zwclaim2_per_sender_rate_limit() {
+        let local = Identity::generate(&mut OsRng);
+        let sender = Identity::generate(&mut OsRng);
+        let claimant = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut tunnel = Tunnel::new(tun, sock, TunnelConfig::new(local, vec![]));
+
+        let limit = super::gossip::MAX_CLAIMS_PER_SENDER_PER_WINDOW as usize;
+        for i in 0..(limit + 4) {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            tunnel
+                .handle_gossip_payload(sender.node_id(), &make_claim(id, &claimant))
+                .await;
+        }
+        assert_eq!(
+            tunnel.enroll_claims.len(),
+            limit,
+            "claims beyond the per-sender window limit must be dropped"
+        );
+
+        // Duplicates of already-known claims are exempt from the limit and
+        // remain harmless no-ops even while the sender is over budget.
+        let mut known_id = [0u8; 16];
+        known_id[..8].copy_from_slice(&0u64.to_be_bytes());
+        tunnel
+            .handle_gossip_payload(sender.node_id(), &make_claim(known_id, &claimant))
+            .await;
+        assert_eq!(tunnel.enroll_claims.len(), limit);
+
+        // A different sender has its own budget.
+        let other_sender = Identity::generate(&mut OsRng);
+        let mut fresh_id = [0u8; 16];
+        fresh_id[..8].copy_from_slice(&10_000u64.to_be_bytes());
+        tunnel
+            .handle_gossip_payload(other_sender.node_id(), &make_claim(fresh_id, &claimant))
+            .await;
+        assert!(tunnel.enroll_claims.contains_key(&fresh_id));
     }
 
     #[tokio::test]
@@ -1211,7 +1390,7 @@ mod tests {
         for i in 0..(MAX_ENROLL_CLAIMS + 32) {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            tunnel.record_enroll_claim(id, claimant);
+            tunnel.record_local_enroll_claim(id, claimant);
         }
         assert_eq!(tunnel.enroll_claims.len(), MAX_ENROLL_CLAIMS);
         assert_eq!(tunnel.enroll_claim_order.len(), MAX_ENROLL_CLAIMS);
@@ -1219,9 +1398,7 @@ mod tests {
 
     #[tokio::test]
     async fn enroll_claims_persist_across_restart_and_block_second_claimant() {
-        let dir =
-            std::env::temp_dir().join(format!("zw-enroll-claims-persist-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::util::test_temp_dir("enroll-claims-persist");
         let cache_path = dir.join("admin.endpoints");
 
         let admin = Identity::generate(&mut OsRng);
@@ -1229,10 +1406,7 @@ mod tests {
         let claimant_1 = Identity::generate(&mut OsRng);
         let claimant_2 = Identity::generate(&mut OsRng);
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::util::unix_now_secs();
         let delegation = DelegationCert::sign(
             &admin,
             [0x55u8; 16],
@@ -1259,7 +1433,8 @@ mod tests {
             cfg.admin_pubkey = Some(admin.node_id());
             cfg.endpoint_cache_path = Some(cache_path.clone());
             let mut tunnel = Tunnel::new(tun, sock, cfg);
-            tunnel.record_enroll_claim(delegation.id, claimant_1.node_id());
+            let claim_1 = EnrollClaim::sign(&claimant_1, delegation.id, now);
+            tunnel.record_enroll_claim(claim_1);
             if let Some(h) = tunnel.save_endpoint_cache_async() {
                 let _ = h.await;
             }
@@ -1269,7 +1444,7 @@ mod tests {
         let reloaded = EndpointCache::load(&cache_path).unwrap();
         assert_eq!(
             reloaded.enroll_claims(),
-            &[(delegation.id, claimant_1.node_id())]
+            &[EnrollClaim::sign(&claimant_1, delegation.id, now)]
         );
 
         // Second tunnel instance after "restart" loads the claim and rejects claimant_2.
@@ -1280,7 +1455,10 @@ mod tests {
         cfg.endpoint_cache_path = Some(cache_path.clone());
         let mut restarted = Tunnel::new(tun, sock, cfg);
         assert_eq!(
-            restarted.enroll_claims.get(&delegation.id).copied(),
+            restarted
+                .enroll_claims
+                .get(&delegation.id)
+                .map(|c| c.claimant),
             Some(claimant_1.node_id())
         );
 
@@ -1308,10 +1486,7 @@ mod tests {
         let claimant =
             Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::util::unix_now_secs();
         let delegation = DelegationCert::sign(
             &admin,
             [0x33u8; 16],
@@ -1355,7 +1530,7 @@ mod tests {
                 x25519_public: admin.x25519_public(),
             },
         );
-        let chunks = fake_engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let chunks = fake_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         let mut raw = Vec::new();
         for c in chunks {
             raw.extend_from_slice(&c[5..]);
@@ -1429,7 +1604,7 @@ mod tests {
                 x25519_public: local.x25519_public(),
             },
         );
-        let chunks = peer_engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let chunks = peer_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         for chunk in chunks {
             tunnel.handle_udp_packet(&chunk, peer_addr).await;
         }
@@ -1568,7 +1743,7 @@ mod tests {
         );
 
         // Verify accept_ipc sleeps until retry_at instead of spinning immediately.
-        let tmp = std::env::temp_dir().join(format!("zw-ipc-backoff-{}.sock", std::process::id()));
+        let tmp = crate::util::test_temp_path("ipc-backoff").with_extension("sock");
         let _ = std::fs::remove_file(&tmp);
         let listener = Some(tokio::net::UnixListener::bind(&tmp).unwrap());
         let retry_at = Instant::now() + Duration::from_millis(60);
@@ -1631,7 +1806,7 @@ mod tests {
                 x25519_public: id_r.x25519_public(),
             },
         );
-        let init = engine_a.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let init = engine_a.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         let mut resp_chunks = Vec::new();
         for pkt in init {
             let chunk = zeroweft_core::HandshakeChunk::decode(&pkt).unwrap();
@@ -1646,7 +1821,11 @@ mod tests {
                     .get_mut(&id_a.node_id())
                     .unwrap()
                     .engine
-                    .handle_reassembled_handshake_at(&body, Some(unix_now_ns()), &mut OsRng);
+                    .handle_reassembled_handshake_at(
+                        &body,
+                        Some(crate::util::unix_now_nanos()),
+                        &mut OsRng,
+                    );
                 resp_chunks = outcome.outbound;
                 tunnel_r
                     .peers

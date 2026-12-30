@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr};
 
 use zeroweft_core::Identity;
@@ -62,7 +64,7 @@ fn upnp_mapping_status_rejects_errors_and_soap_faults() {
 
 #[test]
 fn endpoint_cache_persists_last_hs_ts() {
-    let dir = std::env::temp_dir().join(format!("zeroweft-cache-ts-{}", std::process::id()));
+    let dir = common::temp_dir("cache-ts");
     let path = dir.join("node.endpoints");
     let peer = Identity::generate(&mut rand_core::OsRng).node_id();
     let addr = "203.0.113.7:51877".parse().unwrap();

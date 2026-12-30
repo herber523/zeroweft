@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use rand_core::OsRng;
@@ -149,11 +149,7 @@ async fn dual_ip_change_self_heals_via_staleness_and_rediscovery() {
     // 2. Simulate simultaneous dual-IP/port break: old proxy drops all traffic,
     // while new valid endpoints are published in discovery.
     *drop_traffic.write().await = true;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 10;
+    let ts = zeroweft_net::unix_now_secs() + 10;
     discovery
         .publish(&id_a, &PeerAnnouncement::sign(&id_a, ts, vec![addr_a1]))
         .await

@@ -7,6 +7,7 @@ pub mod cache;
 pub mod candidates;
 pub mod discovery;
 pub mod event_log;
+pub mod local_file;
 pub mod peer;
 pub mod relay;
 pub mod routes;
@@ -14,6 +15,7 @@ pub mod stun;
 pub mod telemetry;
 pub mod tunnel;
 pub mod upnp;
+pub mod util;
 
 pub use acl::{allow_packet, inspect_l3_packet, parse_acl_rule, AclProto, AclRule};
 pub use cache::EndpointCache;
@@ -49,4 +51,8 @@ pub use tunnel::{
 pub use upnp::{
     delete_port_mapping, discover_upnp_gateway, is_upnp_mapping_ok, try_upnp_port_mapping,
     validate_ssdp_location, UpnpLease, DEFAULT_UPNP_TIMEOUT,
+};
+pub use util::{
+    decode_hex_array, random_bytes, short_node_id, unix_now_millis, unix_now_nanos, unix_now_secs,
+    HexArrayError,
 };

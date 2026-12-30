@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use rand_core::OsRng;
@@ -42,10 +42,7 @@ async fn relayed_cert_present_admits_peer_and_exchanges_l3_packets() {
     let id_b = Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
     let enroll_key = Identity::generate(&mut OsRng);
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = zeroweft_net::unix_now_secs();
     let delegation = DelegationCert::sign(
         &admin,
         [0x77u8; 16],

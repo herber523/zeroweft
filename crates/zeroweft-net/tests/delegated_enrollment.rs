@@ -1,5 +1,5 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use rand_core::OsRng;
@@ -41,10 +41,7 @@ async fn delegated_enrollment_connects_dynamically_and_exchanges_v4_and_v6() {
     let id_b = Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
     let enroll_key = Identity::generate(&mut OsRng);
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = zeroweft_net::unix_now_secs();
     let delegation = DelegationCert::sign(
         &admin,
         [7u8; 16],

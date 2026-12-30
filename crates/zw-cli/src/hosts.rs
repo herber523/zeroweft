@@ -179,8 +179,7 @@ mod tests {
 
     #[test]
     fn sync_hosts_block_is_idempotent_preserves_lines_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!("zw-hosts-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let dir = crate::config::test_temp_dir("hosts");
         let hosts_path = dir.join("hosts");
 
         let original = "127.0.0.1 localhost\n::1 localhost\n";

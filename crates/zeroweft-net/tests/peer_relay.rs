@@ -335,10 +335,7 @@ async fn auto_peer_relay_discovers_can_relay_and_relays_without_manual_config() 
     let disc_c = MockDiscovery::new();
     let ann_b = zeroweft_net::PeerAnnouncement::sign_with_flags(
         &id_b,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
+        zeroweft_net::unix_now_secs(),
         vec![addr_b],
         true,
     );

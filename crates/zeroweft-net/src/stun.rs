@@ -4,7 +4,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use rand_core::{OsRng, RngCore};
 use tokio::net::UdpSocket;
 
 use crate::tunnel::{normalize_addr, send_udp};
@@ -153,8 +152,7 @@ pub async fn discover_reflexive_addr(
     servers: &[&str],
     timeout: Duration,
 ) -> Option<SocketAddr> {
-    let mut tx_id = [0u8; 12];
-    OsRng.fill_bytes(&mut tx_id);
+    let tx_id = crate::util::random_bytes::<12>();
     let req = build_binding_request(tx_id);
 
     let mut sent_any = false;

@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -24,11 +23,7 @@ impl EventLog {
     }
 
     pub fn with_max_bytes(path: PathBuf, max_bytes: u64) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
+        crate::local_file::ensure_parent_dir(&path)?;
         reject_symlink(&path)?;
         let written = std::fs::symlink_metadata(&path)
             .map(|m| m.len())
@@ -53,7 +48,7 @@ impl EventLog {
         }
         let file = opts.open(&self.path)?;
         #[cfg(unix)]
-        chown_to_sudo_owner(&self.path);
+        crate::local_file::restrict_to_owner(&self.path, "event log");
         Ok(file)
     }
 
@@ -67,10 +62,7 @@ impl EventLog {
             let _ = std::fs::rename(&self.path, &rotated);
             self.written = 0;
         }
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let ts_ms = crate::util::unix_now_millis();
         if let Some(obj) = fields.as_object_mut() {
             obj.insert("ts_ms".into(), ts_ms.into());
             obj.insert("event".into(), event.into());
@@ -96,25 +88,6 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-    }
-}
-
-#[cfg(unix)]
-fn chown_to_sudo_owner(path: &Path) {
-    use std::os::unix::fs::{chown, PermissionsExt};
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    if let (Ok(uid_s), Ok(gid_s)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
-        if let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
-            if let Err(e) = chown(path, Some(uid), Some(gid)) {
-                tracing::warn!(
-                    path = %path.display(),
-                    uid,
-                    gid,
-                    error = %e,
-                    "failed to chown event log to SUDO_UID:SUDO_GID"
-                );
-            }
-        }
     }
 }
 
@@ -196,7 +169,7 @@ mod tests {
 
     #[test]
     fn log_rotate_and_summarize() {
-        let dir = std::env::temp_dir().join(format!("zw-eventlog-{}", std::process::id()));
+        let dir = crate::util::test_temp_dir("eventlog");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("events.jsonl");
         let mut log = EventLog::with_max_bytes(path.clone(), 200).unwrap();

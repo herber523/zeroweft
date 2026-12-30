@@ -4,16 +4,15 @@ pub mod runtime;
 pub mod service;
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use clap::Subcommand;
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use zeroweft_core::{derive_node_ipv4, derive_node_ipv6, DelegationCert, Identity, NodeId};
 
 use crate::config::{
-    decode_key32, load_config, parse_identity, parse_network_secret, parse_peers,
+    decode_key32, load_config, load_node_config, parse_network_secret, parse_peers,
     resolve_config_path, PeerFileConfig,
 };
 use crate::{hosts, party, share};
@@ -52,6 +51,32 @@ pub enum HostsAction {
         /// Target hosts file path (defaults to /etc/hosts)
         #[arg(long)]
         hosts_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum EpochAction {
+    /// Rotate the network secret itself (fresh random key, epoch + 1) and
+    /// write an admin-signed bundle to distribute to current members only
+    Rotate {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Output path for the signed epoch bundle (default: `epoch-<n>.bundle`
+        /// beside the config; contains the new network_secret, mode 0600)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Path to file containing the separate admin Ed25519 private key
+        /// (or `-` for stdin); required when `admin_pubkey` is not this node
+        #[arg(long)]
+        admin_key_file: Option<PathBuf>,
+    },
+    /// Apply an admin-signed epoch bundle: update network_secret/epoch in
+    /// config (restart `zw up` afterwards to switch discovery)
+    Apply {
+        /// Signed epoch bundle produced by `zw epoch rotate`
+        bundle: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -304,9 +329,7 @@ pub fn cmd_hosts(action: HostsAction) -> Result<(), String> {
 }
 
 pub async fn cmd_share(target: String, port: u16, config: Option<PathBuf>) -> Result<(), String> {
-    let config_path = resolve_config_path(config)?;
-    let cfg = load_config(&config_path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (_config_path, cfg, identity) = load_node_config(config)?;
     let bind_ip = derive_node_ipv4(&identity.node_id());
     share::run_share(target, bind_ip, port, cfg.interface.name).await
 }
@@ -319,15 +342,12 @@ pub async fn cmd_party(action: PartyAction) -> Result<(), String> {
             ttl_mins,
             config,
         } => {
-            let config_path = resolve_config_path(config)?;
-            let cfg = load_config(&config_path)?;
-            let admin = parse_identity(&cfg.interface)?;
+            let (_config_path, cfg, admin) = load_node_config(config)?;
             let secret = parse_network_secret(&cfg.discovery)?
                 .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
             let enroll_identity = Identity::generate(&mut OsRng);
-            let mut id = [0u8; 16];
-            OsRng.fill_bytes(&mut id);
-            let now = unix_now();
+            let id = zeroweft_net::random_bytes::<16>();
+            let now = zeroweft_net::unix_now_secs();
             let ttl_secs = ttl_mins.saturating_mul(60).min(u64::from(u16::MAX)).max(60);
             let delegation = DelegationCert::sign(
                 &admin,
@@ -355,9 +375,28 @@ pub async fn cmd_party(action: PartyAction) -> Result<(), String> {
     }
 }
 
-pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+/// Writes secret material to a new file with mode `0600`, refusing to
+/// overwrite (or follow a symlink at) an existing path.
+pub(crate) fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{} already exists; refusing to overwrite secret material",
+                path.display()
+            )
+        } else {
+            format!("failed to create {}: {e}", path.display())
+        }
+    })?;
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    crate::config::set_private_permissions(path)
 }

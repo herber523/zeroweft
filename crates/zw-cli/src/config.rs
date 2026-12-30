@@ -9,7 +9,7 @@ use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
     Identity, NodeCert, NodeId, RosterMeta, RosterPage, SignedBlocklist,
 };
-use zeroweft_net::{AclRule, PeerSpec, DEFAULT_NETWORK_EPOCH};
+use zeroweft_net::{short_node_id, AclRule, PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
 
 #[derive(Debug, Deserialize)]
@@ -22,7 +22,7 @@ pub struct FileConfig {
     pub discovery: DiscoveryConfig,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     #[serde(default)]
@@ -37,13 +37,45 @@ pub struct DiscoveryConfig {
     pub enable_peer_relay: bool,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
+    /// Refuse new handshakes when the latest blocklist is older than this
+    /// many seconds (default 7 days; `0` disables the staleness check).
+    #[serde(default = "default_max_blocklist_age_secs")]
+    pub max_blocklist_age_secs: u64,
     pub node_cert_path: Option<PathBuf>,
     pub delegation_path: Option<PathBuf>,
     pub roster_path: Option<PathBuf>,
 }
 
+/// Manual `Default` so a missing `[discovery]` section gets the same
+/// field defaults as an empty one (derived `Default` would zero them).
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            dht: false,
+            nostr_relays: Vec::new(),
+            network_secret: None,
+            network_epoch: default_network_epoch(),
+            relay_url: None,
+            enable_peer_relay: false,
+            admin_pubkey: None,
+            blocklist_path: None,
+            max_blocklist_age_secs: default_max_blocklist_age_secs(),
+            node_cert_path: None,
+            delegation_path: None,
+            roster_path: None,
+        }
+    }
+}
+
 fn default_network_epoch() -> u32 {
     DEFAULT_NETWORK_EPOCH
+}
+
+/// Default `discovery.max_blocklist_age_secs`: 7 days.
+pub const DEFAULT_MAX_BLOCKLIST_AGE_SECS: u64 = 604_800;
+
+fn default_max_blocklist_age_secs() -> u64 {
+    DEFAULT_MAX_BLOCKLIST_AGE_SECS
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +106,18 @@ pub struct PeerFileConfig {
     pub allowed_subnets: Vec<IpNet>,
     #[serde(default)]
     pub acl_rules: Vec<AclRule>,
+}
+
+/// Render `s` as a TOML basic string (quoted and escaped), via `toml_edit`
+/// serialization.
+///
+/// This is the ONLY way string values (paths, names, keys) may be spliced
+/// into hand-built TOML text. Interpolating a raw value between quotes
+/// breaks on Windows paths (`C:\Users\...` — TOML parses `\U` as an
+/// invalid unicode escape) and lets quotes/newlines inject extra config.
+/// That bug class has bitten twice; do not hand-quote TOML strings.
+pub(crate) fn toml_string(s: &str) -> String {
+    toml_edit::Value::from(s).to_string()
 }
 
 fn default_mtu() -> u16 {
@@ -114,6 +158,17 @@ pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String>
         .join(".config")
         .join("zeroweft")
         .join("node.toml"))
+}
+
+/// Resolve the config path, load it, and parse the node identity —
+/// the opening triple of most commands.
+pub fn load_node_config(
+    config: Option<PathBuf>,
+) -> Result<(PathBuf, FileConfig, Identity), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    Ok((path, cfg, identity))
 }
 
 pub fn load_config(path: &Path) -> Result<FileConfig, String> {
@@ -158,6 +213,31 @@ pub fn set_private_permissions(path: &Path) -> Result<(), String> {
 #[cfg(not(unix))]
 pub fn set_private_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Create `path`'s parent directory if it has a non-empty one.
+pub fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path` (truncating), with a uniform error message.
+/// Use [`write_private_file`] for secret material.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// Write secret material to `path` and restrict it to mode `0600`.
+/// This replaces the open-coded `fs::write` + `set_private_permissions`
+/// pair that was repeated at every config/secret write site.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file(path, bytes)?;
+    set_private_permissions(path)
 }
 
 pub fn parse_identity(iface: &InterfaceConfig) -> Result<Identity, String> {
@@ -335,10 +415,12 @@ pub fn endpoint_cache_path(config_path: &Path) -> PathBuf {
 }
 
 pub fn decode_key32(value: &str, field: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(value.trim()).map_err(|e| format!("invalid hex in {field}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{field} must be exactly 32 bytes (64 hex chars)"))
+    zeroweft_net::decode_hex_array(value.trim()).map_err(|e| match e {
+        zeroweft_net::HexArrayError::InvalidHex(e) => format!("invalid hex in {field}: {e}"),
+        zeroweft_net::HexArrayError::WrongLength { .. } => {
+            format!("{field} must be exactly 32 bytes (64 hex chars)")
+        }
+    })
 }
 
 /// Checks whether any two distinct peers (or a peer and the local interface) map to
@@ -354,7 +436,7 @@ pub fn check_ipv4_collisions(local_addrs: &[IpNet], peers: &[PeerSpec]) -> Resul
     }
 
     for peer in peers {
-        let label = format!("peer {}", hex::encode(&peer.node_id[..4]));
+        let label = format!("peer {}", short_node_id(&peer.node_id));
         for net in &peer.allowed_ips {
             if let IpNet::V4(v4) = net {
                 let ip = v4.addr();
@@ -372,6 +454,16 @@ pub fn check_ipv4_collisions(local_addrs: &[IpNet], peers: &[PeerSpec]) -> Resul
         }
     }
     Ok(())
+}
+
+/// Fresh, empty temp directory for unit tests, unique to this process
+/// and `name`. Any previous contents are removed.
+#[cfg(test)]
+pub(crate) fn test_temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zeroweft-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[cfg(test)]
@@ -426,22 +518,80 @@ mod tests {
     }
 
     #[test]
+    fn max_blocklist_age_defaults_to_seven_days_and_zero_disables() {
+        let key = hex::encode([0x11u8; 32]);
+        let defaulted: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n",
+            toml_string(&key)
+        ))
+        .unwrap();
+        assert_eq!(
+            defaulted.discovery.max_blocklist_age_secs,
+            DEFAULT_MAX_BLOCKLIST_AGE_SECS
+        );
+        assert_eq!(DEFAULT_MAX_BLOCKLIST_AGE_SECS, 604_800);
+
+        let disabled: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nmax_blocklist_age_secs = 0\n",
+            toml_string(&key)
+        ))
+        .unwrap();
+        assert_eq!(disabled.discovery.max_blocklist_age_secs, 0);
+    }
+
+    #[test]
     fn deny_unknown_fields_rejects_typos_in_all_sections() {
         let key = hex::encode([0x11u8; 32]);
 
-        let top_level = format!("[interface]\nprivate_key = \"{key}\"\n[bogus]\nfoo = 1\n");
+        let top_level = format!(
+            "[interface]\nprivate_key = {}\n[bogus]\nfoo = 1\n",
+            toml_string(&key)
+        );
         assert!(toml::from_str::<FileConfig>(&top_level).is_err());
 
-        let iface = format!("[interface]\nprivate_key = \"{key}\"\nlistn_port = 51877\n");
+        let iface = format!(
+            "[interface]\nprivate_key = {}\nlistn_port = 51877\n",
+            toml_string(&key)
+        );
         assert!(toml::from_str::<FileConfig>(&iface).is_err());
 
-        let discovery =
-            format!("[interface]\nprivate_key = \"{key}\"\n[discovery]\nunknown_key = true\n");
+        let discovery = format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nunknown_key = true\n",
+            toml_string(&key)
+        );
         assert!(toml::from_str::<FileConfig>(&discovery).is_err());
 
         let peer = format!(
-            "[interface]\nprivate_key = \"{key}\"\n[[peer]]\npublic_key = \"{key}\"\nendpont = \"127.0.0.1:1234\"\n"
+            "[interface]\nprivate_key = {}\n[[peer]]\npublic_key = {}\nendpont = \"127.0.0.1:1234\"\n",
+            toml_string(&key),
+            toml_string(&key)
         );
         assert!(toml::from_str::<FileConfig>(&peer).is_err());
+    }
+
+    #[test]
+    fn toml_string_round_trips_windows_paths_and_special_chars() {
+        // Regression: a Windows path spliced raw into TOML between quotes
+        // fails to parse (`\U` is an invalid unicode escape). This bit the
+        // doctor tests on Windows CI; toml_string must round-trip it.
+        let key = hex::encode([0x11u8; 32]);
+        for raw_path in [
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\zw-doctor\blocklist.bin",
+            r#"C:\Users\a "quoted" dir\blocklist.bin"#,
+            "/tmp/my \"dir\" [1]\nnode-cert.bin",
+        ] {
+            let raw = format!(
+                "[interface]\nprivate_key = {}\n[discovery]\nblocklist_path = {}\n",
+                toml_string(&key),
+                toml_string(raw_path)
+            );
+            let parsed: FileConfig = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("TOML must parse for {raw_path:?}: {e}\n{raw}"));
+            assert_eq!(
+                parsed.discovery.blocklist_path.as_deref(),
+                Some(std::path::Path::new(raw_path)),
+                "path must round-trip exactly: {raw_path:?}"
+            );
+        }
     }
 }

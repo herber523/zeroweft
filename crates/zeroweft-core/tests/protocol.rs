@@ -218,15 +218,15 @@ fn previous_session_expires_after_lifetime() {
 
 #[test]
 fn replay_window_and_data_replay_rejection() {
-    // Direct unit check on the 64-bit sliding window.
+    // Direct unit check on the 1024-bit sliding window.
     let mut w = ReplayWindow::new();
     assert!(w.accept(10));
     assert!(!w.accept(10)); // duplicate
     assert!(w.accept(5)); // out-of-order within window
     assert!(!w.accept(5)); // duplicate out-of-order
-    assert!(w.accept(73)); // advances window (73 - 63 = 10 still in window)
-    assert!(w.accept(11)); // diff = 62 -> accepted
-    assert!(!w.accept(9)); // diff = 64 -> too old
+    assert!(w.accept(1033)); // advances window head to 1033
+    assert!(w.accept(11)); // diff = 1022 -> accepted
+    assert!(!w.accept(9)); // diff = 1024 -> too old
 
     // End-to-end replay & out-of-order acceptance in SessionEngine.
     let (mut init, mut resp) = new_pair();

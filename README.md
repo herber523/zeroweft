@@ -18,7 +18,7 @@ crates/
 │                    # - Data plane AEAD: ChaCha20Poly1305
 │                    # - Wire v2 HS_INIT (suite_id 0x01 + mac2 stateless CookieReply 0x04 retry)
 │                    # - Pre-signature monotonic timestamp_ns replay guard (persisted to disk)
-│                    # - 64-bit sliding replay window + zero-drop in-band rekey
+│                    # - 1024-packet sliding replay window + zero-drop in-band rekey (120s)
 │                    # - SignedBlocklist (versioned, anti-rollback, paginated gossip <= 64 pages)
 │                    # - NodeCert, DelegationCert & paged SignedRoster (BEP 44 <= 950 B)
 ├── zeroweft-tun/    # Async L3 TUN abstraction (tun-rs, default MTU 1280)
@@ -35,7 +35,7 @@ crates/
 │                    # - Dynamic Roster/Blocklist/Claim gossip + stateless IPv4/IPv6 Port ACL
 │                    # - Live telemetry over 0600 Unix domain IPC socket + JSONL event log
 └── zw-cli/          # `zw` binary (init, id, add, invite [--qr], join, up, status, top, stats, doctor,
-                     #  hosts, share, party, keygen, relay, blocklist, cert, roster, service)
+                     #  hosts, share, party, keygen, relay, blocklist, cert, roster, epoch, service)
 ```
 
 ## Install
@@ -70,11 +70,13 @@ zw id
 - `nostr_relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]`
 - Random 32-byte `network_secret` (`network_epoch = 1` default)
 
-When `network_secret` is set, discovery announcements are encrypted with `ChaCha20Poly1305` (key derived from `(network_secret, network_epoch)`) and Nostr `d`/`t` tags are blinded with `blake3::keyed_hash`. Bumping `network_epoch` (or rotating `network_secret`) invalidates all old announcements. X25519 static keys and deterministic virtual IPs (`100.64.0.0/10` IPv4 and `fd7a::/16` IPv6) are derived automatically from the NodeID.
+When `network_secret` is set, discovery announcements are encrypted with `ChaCha20Poly1305` (key derived from `(network_secret, network_epoch)`) and Nostr `d`/`t` tags are blinded with `blake3::keyed_hash`. Outsiders cannot open announcements, but every member holding the secret can — members see each other's endpoints. X25519 static keys and deterministic virtual IPs (`100.64.0.0/10` IPv4 and `fd7a::/16` IPv6) are derived automatically from the NodeID.
+
+By default (small-network quickstart) the inviting node's own identity is the admin key. For a separate admin key kept offline, initialize with `zw init --separate-admin-key`; tunnel nodes then carry only `admin_pubkey`. See [SECURITY.md](SECURITY.md#admin-tiers-blocklist--epoch-rotation).
 
 ### 2. Invite & join a peer
 
-On node A, export an invite URI (note: `zw invite` warns on `stderr` because the URI embeds `network_secret`—avoid shell history, logs, and screenshots):
+On node A, export an invite URI (note: `zw invite` warns on `stderr` because the URI embeds `network_secret`, the current epoch key—whoever holds it can open current discovery announcements until the epoch is rotated; avoid shell history, logs, and screenshots):
 
 ```sh
 zw invite
@@ -101,7 +103,7 @@ echo '<zw://e/...>' | zw join -
 sudo zw up
 ```
 
-Nodes that trust the admin pubkey admit the member dynamically (over both direct UDP and relay paths) only after cryptographic proof-of-possession in `HS_INIT`; a persisted gossip first-claim registry ensures only the first identity using a delegation is accepted network-wide.
+Nodes that trust the admin pubkey admit the member dynamically (over both direct UDP and relay paths) only after cryptographic proof-of-possession in `HS_INIT`; a persisted gossip first-claim registry (claimant-signed `ZWCLAIM2` claims) ensures only the first identity using a delegation is accepted network-wide. Dynamic admission also rejects derived-IPv4 collisions with existing peers.
 
 ### 3. Bring up the tunnel
 
@@ -135,6 +137,7 @@ enable_peer_relay = false
 relay_url = "ws://203.0.113.20:51878"
 admin_pubkey = "<admin-ed25519-pubkey-hex>"
 blocklist_path = "blocklist.bin"
+max_blocklist_age_secs = 604800   # default; older blocklist => refuse new handshakes
 node_cert_path = "node.cert"
 roster_path = "roster.bin"
 ```
@@ -148,7 +151,7 @@ zw cert issue --admin-key <admin-ed25519-private-hex> --node <peer-node-id-hex> 
 zw cert verify --admin-pubkey <admin-ed25519-pubkey-hex> --in node.cert
 ```
 
-When `admin_pubkey` and `node_cert_path` are configured, `zw up` verifies the local `NodeCert` on startup and rejects invalid or expired certificates. When `roster_path` is configured, `PeerTable::sync_from_roster` verifies the signed paged roster, enforces monotonic anti-rollback (persisted in `EndpointCache`), and registers all roster peers automatically.
+When `admin_pubkey` and `node_cert_path` are configured, `zw up` verifies the local `NodeCert` on startup and rejects invalid or expired certificates. `NodeCert` lifetimes are capped at 90 days (`--days` above that is rejected). When `roster_path` is configured, `PeerTable::sync_from_roster` verifies the signed paged roster, enforces monotonic anti-rollback (persisted in `EndpointCache`), and registers all roster peers automatically. Roster ACL rules use `allow:`/`deny:` with `tcp:<port>`, `udp:<port>`, `icmp`, or `any` (e.g. `allow:tcp:22`, `deny:any`), evaluated first-match; an empty rule list means allow-all.
 
 ### Blind relay (zero-knowledge WebSocket forwarder)
 
@@ -164,7 +167,16 @@ zw blocklist revoke --key <admin-ed25519-private-hex> --in blocklist.bin --node 
 zw blocklist verify --pubkey <admin-ed25519-pubkey-hex> --in blocklist.bin
 ```
 
-Revocation lists propagate peer-to-peer via paginated `BlocklistGossip` (`0x05`) frames, each capped at `MAX_GOSSIP_PAYLOAD = 1100` bytes.
+Revocation lists propagate peer-to-peer via paginated `BlocklistGossip` (`0x05`) frames, each capped at `MAX_GOSSIP_PAYLOAD = 1100` bytes. If the newest verified blocklist is older than `max_blocklist_age` (default 7 days), nodes refuse new handshakes until a fresher one is applied.
+
+Revoking a member does not take back discovery visibility: they keep the old `network_secret` and can still open announcements published under it. Rotate the epoch to cut them off:
+
+```sh
+zw epoch rotate   # admin: fresh random network_secret, epoch+1, signed ZWEPOCH1 bundle
+zw epoch apply    # each non-revoked member: verify bundle, update config, then restart
+```
+
+The bundle is gossiped to non-revoked members only, and the discovery switch takes effect on restart. See [SPEC.md](SPEC.md) §10.
 
 ## License
 
