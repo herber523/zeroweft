@@ -7,8 +7,9 @@ This document is an engineering-grade threat model for external security review 
 ## Trust Boundaries & Key Hierarchy
 
 - **Node identity (`Identity`):** One Ed25519 signing keypair per node; its public key is the 32-byte `NodeId`. Static X25519 keys are derived via `derive_x25519_secret_from_ed25519` / `derive_x25519_public_from_ed25519`. Virtual IPs are derived deterministically via `derive_node_ipv4` (`100.64.0.0/10`) and `derive_node_ipv6` (`fd7a::/16`).
-- **Admin trust anchor (`admin_pubkey`):** Optional offline Ed25519 key signing `NodeCert`, `DelegationCert`, `SignedBlocklist`, and paged `SignedRoster` (`type = 2` and `type = 3`).
-- **Network secret (`network_secret`, `network_epoch`):** Optional 32-byte shared secret used to AEAD-seal `PeerAnnouncement` records and blind Nostr `d`/`t` tags.
+- **Admin trust anchor (`admin_pubkey`):** Ed25519 key signing `NodeCert`, `DelegationCert`, `SignedBlocklist`, paged `SignedRoster`, and epoch bundles. Two tiers: **small network (default quickstart)** — the admin *is* a node identity (the inviting node's own key signs; that node's compromise is admin compromise); **separate admin key (advanced)** — `zw init --separate-admin-key` keeps the admin private key offline, never on tunnel nodes, which carry only `admin_pubkey`.
+- **Network secret (`network_secret`, `network_epoch`):** Optional 32-byte shared secret used to AEAD-seal `PeerAnnouncement` records and blind Nostr `d`/`t` tags. Revocation alone does not claw back discovery visibility: a revoked member keeps the old secret and can still open old-epoch announcements. **Epoch rotation** (`zw epoch rotate`) generates a fresh random secret, bumps the epoch, and distributes the admin-signed `ZWEPOCH1` bundle to non-revoked members only; members `zw epoch apply` and restart to switch discovery. Merely bumping the epoch number is not a rotation.
+- **Per-peer ACLs:** Roster `acl_rules` are first-match `allow:`/`deny:` port filters. **An empty rule list is allow-all (the default)**; adding a first `allow:` rule switches that peer to allowlist mode (non-empty list, no match = deny). ACLs are a coarse filter, not a host firewall — do not read "has ACLs" as "default-deny".
 
 ## Attacker Class Matrix
 
@@ -29,7 +30,7 @@ This document is an engineering-grade threat model for external security review 
   - Handshake messages are Ed25519-signed over domain-separated transcripts binding `suite_id` and recipient `NodeId`; unknown/invalid `MAC1` packets are silently dropped before asymmetric crypto.
   - Under load (`cookie_load_threshold`), `CookieGuard` issues stateless `CookieReply` (`0x04`) cookies bound to `(src_ip, receiver_index)`; initiators retry with `mac2`.
   - `HS_INIT` enforces a pre-signature monotonic nanosecond timestamp floor (`last_hs_ts`, persisted across restarts) and rejects far-future timestamps (`MAX_HS_FUTURE_SKEW_NS`).
-  - Data frames use a 64-bit sliding anti-replay window checked before AEAD decryption and committed only after authentication succeeds.
+  - Data frames use a 1024-packet sliding anti-replay window (1024-bit bitmap) checked before AEAD decryption and committed only after authentication succeeds.
   - Cryptokey routing enforces `allowed_ips` source-IP verification before writing decrypted L3 packets to TUN.
 - **Exact code enforcement:**
   - `crates/zeroweft-core/src/crypto.rs`: `compute_mac1`, `verify_mac1`, `CookieGuard`, `compute_mac2`, `verify_mac2`, `init_signature_payload`, `resp_signature_payload`.
@@ -71,7 +72,9 @@ This document is an engineering-grade threat model for external security review 
 - **Assumed capabilities:** Possesses a valid former `NodeId` and historical `NodeCert` or cached endpoint, and attempts to reconnect or remain connected after revocation or certificate expiry.
 - **Security guarantees:**
   - `SignedBlocklist` uses monotonic `version` anti-rollback checking (`BlocklistState`); applying a newer blocklist immediately tears down active sessions and blocks future handshakes (even via cached endpoints).
-  - `NodeCert::verify` enforces admin signature and expiry with symmetric `CLOCK_SKEW_ALLOWANCE_SECS` (`300s`).
+  - `NodeCert::verify` enforces admin signature and expiry with symmetric `CLOCK_SKEW_ALLOWANCE_SECS` (`300s`); admin-issued cert lifetimes are capped at 90 days.
+  - **Staleness fails closed:** if the newest verified blocklist is older than `max_blocklist_age` (default 7 days since `issued_at`), the node refuses **new** handshakes until a fresher signed blocklist arrives, rather than admitting peers against stale revocation data.
+  - Epoch rotation (above) is what ends a revoked member's discovery visibility; the blocklist alone only stops handshakes.
   - `RosterVerifier` enforces admin signatures, completeness, duplicate rejection, and persisted monotonic `last_roster_version` anti-rollback.
 - **Exact code enforcement:**
   - `crates/zeroweft-core/src/blocklist.rs`: `SignedBlocklist`, `BlocklistState`, `BlocklistGossipReassembler`.
@@ -79,7 +82,7 @@ This document is an engineering-grade threat model for external security review 
   - `crates/zeroweft-core/src/roster.rs`: `RosterVerifier`, `RosterGossipReassembler`.
   - `crates/zeroweft-net/src/tunnel/gossip.rs`: `gossip_blocklist`, `gossip_roster`, `handle_gossip_payload`.
   - `crates/zeroweft-net/src/peer.rs`: `PeerTable::revoke_peer`.
-- **Explicit non-goals / residual risks:** An isolated node that has not yet received a newer blocklist via file copy or gossip will continue trusting a revoked peer until updated.
+- **Explicit non-goals / residual risks:** Within the `max_blocklist_age` window, an isolated node that has not yet received a newer blocklist via file copy or gossip will continue trusting a revoked peer; past the window it fails closed for new handshakes instead (existing sessions are torn down when a newer blocklist is applied). **Operational burden of the advanced tier:** with `--separate-admin-key`, the admin must bring the offline key out and re-sign the blocklist at least every `max_blocklist_age` (default 7 days) even if nothing changed, or the whole network starts refusing new handshakes. Short revocation freshness and a truly offline admin key pull against each other; raising `max_blocklist_age` trades freshness for a lighter re-signing cadence.
 
 ### 6. Local Disk Attacker / Stolen `node.toml`
 
@@ -99,9 +102,9 @@ This document is an engineering-grade threat model for external security review 
 - **Assumed capabilities:** Obtains a `zw://e/...` enrollment URI or compromises the ephemeral enrollment key inside it.
 - **Security guarantees:**
   - `DelegationCert` binds a pre-chosen display name and random 128-bit `delegation_id`, limits issuance to a short window (typically `ENROLL_TTL_SECS = 900` = 15 min, plus symmetric `300s` clock skew), and caps the resulting `NodeCert` lifetime at `MAX_DELEGATED_CERT_LIFETIME_SECS` (7 days).
-  - First-claim-wins: `ZWCLAIM1` gossip records the first claiming `NodeId` per `delegation_id` (persisted in `EndpointCache`, bounded to `MAX_ENROLL_CLAIMS = 256`); later conflicting claimants dynamically admitted under that `delegation_id` are revoked.
+  - First-claim-wins: claimant-signed `ZWCLAIM2` gossip (Ed25519 signature + timestamp, per-sender rate-limited) records the first claiming `NodeId` per `delegation_id` (persisted in `EndpointCache`, bounded to `MAX_ENROLL_CLAIMS = 256`); later conflicting claimants are rejected. Unsigned legacy `ZWCLAIM1` claims are rejected outright — upgrading past this change requires the whole network to move together, since old nodes' claims no longer count.
 - **Exact code enforcement:**
   - `crates/zeroweft-core/src/cert.rs`: `DelegationCert::verify`, `NodeCert::verify_delegated`, `MAX_DELEGATED_CERT_LIFETIME_SECS`.
   - `crates/zeroweft-net/src/tunnel/gossip.rs`: `record_enroll_claim`, `gossip_enroll_claims`, `handle_gossip_payload`.
   - `crates/zeroweft-net/src/cache.rs`: `EndpointCache::record_enroll_claim`.
-- **Explicit non-goals / residual risks:** A `zw://e/...` URI is a bearer credential during its issuance window; if intercepted before the legitimate user claims it, the interceptor can claim that single named slot until revoked by the admin. Compromise of the *offline admin private key* itself is out of scope and requires rotating `admin_pubkey` out-of-band on every node.
+- **Explicit non-goals / residual risks:** A `zw://e/...` URI is a bearer credential during its issuance window; if intercepted before the legitimate user claims it, the interceptor can claim that single named slot until revoked by the admin. Compromise of the *admin private key* itself (in the default tier: compromise of the inviting node) is out of scope and requires rotating `admin_pubkey` out-of-band on every node.

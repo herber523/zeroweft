@@ -178,6 +178,15 @@ zw epoch apply    # each non-revoked member: verify bundle, update config, then 
 
 The bundle is gossiped to non-revoked members only, and the discovery switch takes effect on restart. See [SPEC.md](SPEC.md) §10.
 
+## Upgrading
+
+Upgrade the whole network together. Some changes are deliberately
+incompatible: current builds reject unsigned legacy `ZWCLAIM1` enrollment
+claims outright (only claimant-signed `ZWCLAIM2` counts), so a mixed
+network where some nodes still gossip `ZWCLAIM1` will see those claims
+ignored and later claimants rejected. Coordinate the upgrade across all
+members, then re-issue invites if an enrollment was in flight.
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
