@@ -296,6 +296,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             self.gossip_blocklist().await;
             self.gossip_roster().await;
             self.gossip_enroll_claims().await;
+            self.gossip_epoch_key().await;
         }
     }
 }
