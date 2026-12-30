@@ -1,3 +1,5 @@
+mod common;
+
 use std::process::Command;
 
 use rand_core::OsRng;
@@ -6,8 +8,7 @@ use zeroweft_core::{derive_node_ipv4, Identity};
 #[test]
 fn zero_config_cli_init_id_add_status_flow() {
     let bin = env!("CARGO_BIN_EXE_zw");
-    let dir = std::env::temp_dir().join(format!("zeroweft-zcfg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::temp_dir("zcfg");
     let cfg_path = dir.join("node.toml");
 
     // 1. zw init (using ZW_CONFIG env var, zero --config flags)

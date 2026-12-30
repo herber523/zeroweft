@@ -5,6 +5,7 @@
 pub mod blocklist;
 pub mod cert;
 pub mod crypto;
+pub mod epoch;
 pub mod reassembler;
 pub mod replay;
 pub mod roster;
@@ -18,13 +19,15 @@ pub use blocklist::{
 };
 pub use cert::{
     DelegationCert, NodeCert, CLOCK_SKEW_ALLOWANCE_SECS, MAX_CERT_FUTURE_SKEW_SECS,
-    MAX_CERT_NAME_LEN, MAX_DELEGATED_CERT_LIFETIME_SECS, NODE_CERT_VERSION,
+    MAX_CERT_NAME_LEN, MAX_DELEGATED_CERT_LIFETIME_SECS, MAX_NODE_CERT_LIFETIME_SECS,
+    NODE_CERT_VERSION,
 };
 pub use crypto::{
     compute_mac1, compute_mac2, derive_node_ipv4, derive_node_ipv6,
     derive_x25519_public_from_ed25519, derive_x25519_secret_from_ed25519, verify_bytes,
     verify_mac1, verify_mac2, CookieGuard, Identity, NodeId, PeerConfig, SessionKeys,
 };
+pub use epoch::{EpochError, SignedEpochKey, EPOCH_GOSSIP_MAGIC, SIGNED_EPOCH_KEY_LEN};
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
 pub use roster::{

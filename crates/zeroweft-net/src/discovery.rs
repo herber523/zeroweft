@@ -1,6 +1,7 @@
 //! Pluggable peer discovery (`Discovery`), signed `PeerAnnouncement`,
 //! deterministic `MockDiscovery`, and Mainline DHT BEP 44 `DhtDiscovery`.
 
+use crate::util::short_node_id;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use mainline::{Dht, MutableItem, SigningKey};
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use zeroweft_core::{verify_bytes, Identity, NodeId};
 
 /// Current binary format version for [`PeerAnnouncement`].
@@ -23,7 +24,15 @@ pub const MAX_ANNOUNCEMENT_ADDRS: usize = 8;
 /// Maximum encoded size in bytes (BEP 44 mutable item payload cap).
 pub const MAX_ANNOUNCEMENT_BYTES: usize = 1000;
 
-/// Default epoch for `network_secret` rotation.
+/// Default epoch label for a freshly created network.
+///
+/// The `network_secret` itself is the epoch key material; `network_epoch`
+/// is only a monotonic version label scoping the derived discovery keys.
+/// Bumping the epoch number while keeping the same secret is NOT a
+/// rotation — anyone holding the old secret (including a revoked peer) can
+/// derive every epoch-scoped key from it. A true rotation replaces the
+/// secret with fresh random material and bumps the epoch (`zw epoch
+/// rotate`, see `zeroweft_core::SignedEpochKey`).
 pub const DEFAULT_NETWORK_EPOCH: u32 = 1;
 
 /// Optional trailing flags byte bit indicating this peer enables `0x06` PeerRelay forwarding.
@@ -39,6 +48,18 @@ const ENVELOPE_KEY_CONTEXT: &str = "zeroweft-announce-aead-v1";
 const EPOCH_KEY_CONTEXT: &str = "zeroweft-network-epoch-v1";
 
 /// Derives an epoch-scoped secret from `(network_secret, network_epoch)`.
+///
+/// This derivation is deterministic: the epoch number alone provides no
+/// secrecy against holders of `network_secret`. Revoking a peer's discovery
+/// access requires rotating the secret itself to fresh random material
+/// (`zw epoch rotate`) and distributing it only to current members.
+///
+/// Discovery backends capture `(network_secret, network_epoch)` at
+/// construction time, so a rotated secret only takes effect after the node
+/// updates its config and restarts (rebuilding discovery). Until every
+/// member has restarted on the new secret, discovery is partitioned between
+/// old- and new-epoch nodes; established sessions and known endpoints are
+/// unaffected because session keys do not depend on the network secret.
 pub fn derive_epoch_secret(network_secret: &[u8; 32], network_epoch: u32) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key(EPOCH_KEY_CONTEXT);
     h.update(network_secret);
@@ -82,8 +103,7 @@ pub fn blinded_d_tag_with_epoch(
 pub fn seal_announcement(ann: &PeerAnnouncement, network_secret: &[u8; 32]) -> io::Result<Vec<u8>> {
     let key = blake3::derive_key(ENVELOPE_KEY_CONTEXT, network_secret);
     let cipher = ChaCha20Poly1305::new((&key).into());
-    let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    let nonce = crate::util::random_bytes::<ENVELOPE_NONCE_LEN>();
 
     let plaintext = ann.encode();
     let ct = cipher
@@ -624,8 +644,7 @@ fn build_nostr_event(
     let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
     let id_hex = hex::encode(id_bytes);
 
-    let mut aux_rand = [0u8; 32];
-    OsRng.fill_bytes(&mut aux_rand);
+    let aux_rand = crate::util::random_bytes::<32>();
     let sig = signing_key
         .sign_raw(&id_bytes, &aux_rand)
         .map_err(|_| io::Error::other("nostr BIP-340 Schnorr signing failed"))?;
@@ -676,7 +695,7 @@ async fn lookup_one_relay(
 ) -> Option<PeerAnnouncement> {
     let fut = async move {
         let (mut ws, _) = connect_async(&relay_url).await.ok()?;
-        let sub_id = format!("zw-{}", hex::encode(&target_node_id[..4]));
+        let sub_id = format!("zw-{}", short_node_id(&target_node_id));
         let d_tag = match network_secret {
             Some(ref secret) => blinded_d_tag_with_epoch(secret, network_epoch, &target_node_id),
             None => NOSTR_D_TAG.to_string(),

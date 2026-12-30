@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use rand_core::OsRng;
@@ -19,10 +19,7 @@ async fn roster_gossip_propagates_and_adds_node_c_dynamically() {
     let node_b = id_b.node_id();
     let node_c = id_c.node_id();
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = zeroweft_net::unix_now_secs();
 
     let roster_v1 = RosterBuilder::build_pages(
         1,

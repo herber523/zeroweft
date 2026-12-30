@@ -15,7 +15,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use rand_core::{OsRng, RngCore};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::Message;
@@ -87,8 +86,7 @@ async fn handle_client(stream: TcpStream, clients: ClientMap) -> io::Result<()> 
     let (mut sink, mut source) = ws.split();
 
     // Send 32-byte random nonce challenge to prevent unauthenticated relay hijacking.
-    let mut nonce = [0u8; CHALLENGE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    let nonce = crate::util::random_bytes::<CHALLENGE_LEN>();
     if sink
         .send(Message::Binary(nonce.to_vec().into()))
         .await
@@ -274,6 +272,7 @@ pub async fn probe_relay_latency(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand_core::OsRng;
     use tokio::sync::oneshot;
 
     #[tokio::test]

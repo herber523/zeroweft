@@ -1,3 +1,5 @@
+mod common;
+
 use std::process::Command;
 
 use rand_core::OsRng;
@@ -13,9 +15,7 @@ fn blocklist_cli_init_revoke_and_verify() {
     let admin_pub = hex::encode(admin.node_id());
     let revoked_hex = hex::encode(revoked.node_id());
 
-    let dir = std::env::temp_dir().join(format!("zeroweft-cli-bl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::temp_dir("cli-bl");
     let bl_path = dir.join("blocklist.bin");
 
     // init v1 (empty)

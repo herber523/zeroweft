@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::IpAddr;
 
 use rand_core::OsRng;
@@ -64,8 +66,7 @@ fn peer_table_sync_from_roster_cert_verify_and_cache_persistence() {
     );
 
     // 3. Persist last_roster_version in EndpointCache across restarts.
-    let dir = std::env::temp_dir().join(format!("zw-roster-cache-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = common::temp_dir("roster-cache");
     let cache_path = dir.join("node.endpoints");
     let mut cache = EndpointCache::new();
     cache.set_last_roster_version(meta.version);

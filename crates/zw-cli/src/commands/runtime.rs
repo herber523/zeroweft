@@ -14,12 +14,12 @@ use zeroweft_net::{
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
-use crate::commands::{build_host_entries, ipc_socket_path, unix_now};
+use crate::commands::{build_host_entries, ipc_socket_path};
 use crate::config::{
     check_ipv4_collisions, endpoint_cache_path, load_blocklist, load_config, load_delegation,
-    load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity, parse_network_secret,
-    parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
-    PeerFileConfig,
+    load_node_cert, load_node_config, load_roster_bundle, parse_admin_pubkey, parse_identity,
+    parse_network_secret, parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path,
+    resolve_listen_port, FileConfig, PeerFileConfig,
 };
 use crate::hosts;
 
@@ -46,9 +46,7 @@ async fn shutdown_signal() {
 }
 
 pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(), String> {
-    let config_path = resolve_config_path(config)?;
-    let cfg = load_config(&config_path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (config_path, cfg, identity) = load_node_config(config)?;
     let addresses = resolve_addresses(&cfg.interface, &identity);
     let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;
@@ -104,8 +102,8 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
             return Err("local node_cert does not match interface NodeID".to_string());
         }
         let valid = match delegation {
-            Some(ref d) => cert.verify_delegated(admin_pk, d, unix_now()),
-            None => cert.verify(admin_pk, unix_now()),
+            Some(ref d) => cert.verify_delegated(admin_pk, d, zeroweft_net::unix_now_secs()),
+            None => cert.verify(admin_pk, zeroweft_net::unix_now_secs()),
         };
         if !valid {
             return Err("local node_cert is invalid or expired".to_string());
@@ -119,6 +117,19 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
     tunnel_cfg.event_log_path = event_log;
     tunnel_cfg.admin_pubkey = admin_pubkey;
     tunnel_cfg.blocklist = load_blocklist(&cfg.discovery)?;
+    tunnel_cfg.max_blocklist_age = Duration::from_secs(cfg.discovery.max_blocklist_age_secs);
+    if let Some(ref list) = tunnel_cfg.blocklist {
+        if zeroweft_net::tunnel::is_blocklist_stale(
+            list.issued_at,
+            zeroweft_net::unix_now_secs(),
+            tunnel_cfg.max_blocklist_age,
+        ) {
+            eprintln!(
+                "warning: latest blocklist v{} (issued_at={}) is older than max_blocklist_age_secs={}; new handshakes will be refused until a fresher blocklist arrives",
+                list.version, list.issued_at, cfg.discovery.max_blocklist_age_secs
+            );
+        }
+    }
     tunnel_cfg.node_cert = node_cert;
     tunnel_cfg.delegation = delegation;
     tunnel_cfg.roster = roster;
@@ -164,6 +175,7 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
         tunnel_cfg.enable_stun = true;
         let accept_routes = tunnel_cfg.accept_routes;
         let mut tunnel = Tunnel::with_discovery(tun, socket, tunnel_cfg, multi);
+        tunnel.note_current_network_epoch(network_epoch);
         if accept_routes {
             tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
         }
@@ -174,6 +186,7 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
     } else {
         let accept_routes = tunnel_cfg.accept_routes;
         let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
+        tunnel.note_current_network_epoch(network_epoch);
         if accept_routes {
             tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
         }
@@ -427,6 +440,13 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
         None
     };
 
+    // 1b. Admin-key placement, ACL defaults, and blocklist staleness.
+    if let Some(ref cfg) = cfg_opt {
+        for line in doctor_security_lines(cfg, zeroweft_net::unix_now_secs()) {
+            println!("{line}");
+        }
+    }
+
     // 2. Local dual-stack UDP bind + STUN NAT heuristic against 2 independent servers.
     let listen_port = cfg_opt
         .as_ref()
@@ -528,7 +548,7 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
     // synced clocks. Report local time and the largest peer offset seen
     // in events.jsonl (recorded by the tunnel as `clock_skew` events).
     {
-        let now = unix_now();
+        let now = zeroweft_net::unix_now_secs();
         let events_path = config_path
             .parent()
             .map(|d| d.join("events.jsonl"))
@@ -579,4 +599,182 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Static security posture checks for `zw doctor`: admin private key
+/// placement, empty-ACL (allow-all) peers, and on-disk blocklist staleness.
+/// Pure with respect to `now` so it can be unit-tested; blocklist contents
+/// are read from the configured path.
+fn doctor_security_lines(cfg: &FileConfig, now: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    // Admin key placement.
+    match (
+        parse_identity(&cfg.interface),
+        parse_admin_pubkey(&cfg.discovery),
+    ) {
+        (Ok(identity), Ok(Some(admin_pubkey))) if admin_pubkey == identity.node_id() => {
+            lines.push(
+                "[warn] admin: admin_pubkey == this node's NodeID, so the admin private key lives on this node (small-network mode); for larger networks use `zw init --separate-admin-key` and keep the admin key offline"
+                    .to_string(),
+            );
+        }
+        (Ok(_), Ok(Some(_))) => {
+            lines.push(
+                "[ok] admin: separate admin_pubkey configured (admin key not on this node)"
+                    .to_string(),
+            );
+        }
+        (Ok(_), Ok(None)) => {
+            lines.push(
+                "[info] admin: no admin_pubkey configured; blocklist/roster/epoch gossip cannot be verified"
+                    .to_string(),
+            );
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            lines.push(format!("[fail] admin: {e}"));
+        }
+    }
+
+    // ACL defaults: peers without acl_rules allow all traffic.
+    if cfg.peer.is_empty() {
+        lines.push("[info] acl: no peers configured".to_string());
+    } else {
+        let open: Vec<String> = cfg
+            .peer
+            .iter()
+            .filter(|p| p.acl_rules.is_empty())
+            .map(|p| {
+                p.name
+                    .clone()
+                    .unwrap_or_else(|| p.public_key.chars().take(8).collect())
+            })
+            .collect();
+        if open.is_empty() {
+            lines.push(format!(
+                "[ok] acl: all {} peer(s) have acl_rules",
+                cfg.peer.len()
+            ));
+        } else {
+            lines.push(format!(
+                "[warn] acl: {} of {} peer(s) have no acl_rules and default to allow-all ({}); add acl_rules to restrict them",
+                open.len(),
+                cfg.peer.len(),
+                open.join(", ")
+            ));
+        }
+    }
+
+    // On-disk blocklist staleness (a running tunnel may hold a newer one
+    // received via gossip).
+    let max_age = cfg.discovery.max_blocklist_age_secs;
+    match load_blocklist(&cfg.discovery) {
+        Ok(Some(list)) => {
+            if max_age == 0 {
+                lines.push(format!(
+                    "[info] blocklist: v{} issued_at={}; staleness check disabled (max_blocklist_age_secs = 0)",
+                    list.version, list.issued_at
+                ));
+            } else if list.issued_at > now {
+                lines.push(format!(
+                    "[warn] blocklist: v{} issued_at={} is in the future (clock skew?); not treated as stale",
+                    list.version, list.issued_at
+                ));
+            } else if now - list.issued_at > max_age {
+                lines.push(format!(
+                    "[warn] blocklist: v{} issued_at={} is {}s old, exceeding max_blocklist_age_secs={}; new handshakes will be refused until a fresher blocklist arrives (refresh it or raise/disable the limit)",
+                    list.version,
+                    list.issued_at,
+                    now - list.issued_at,
+                    max_age
+                ));
+            } else {
+                lines.push(format!(
+                    "[ok] blocklist: v{} issued_at={} ({}s old, limit {}s)",
+                    list.version,
+                    list.issued_at,
+                    now - list.issued_at,
+                    max_age
+                ));
+            }
+        }
+        Ok(None) => {
+            if cfg.discovery.blocklist_path.is_some() {
+                lines.push(
+                    "[warn] blocklist: blocklist_path configured but no blocklist file found"
+                        .to_string(),
+                );
+            } else {
+                lines.push("[info] blocklist: none configured".to_string());
+            }
+        }
+        Err(e) => lines.push(format!("[fail] blocklist: {e}")),
+    }
+
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::toml_string;
+    use zeroweft_core::{Identity, SignedBlocklist};
+
+    fn cfg_from_toml(raw: &str) -> FileConfig {
+        toml::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn doctor_warns_on_admin_on_node_open_acl_and_stale_blocklist() {
+        let admin = Identity::generate(&mut rand_core::OsRng);
+        let peer = Identity::generate(&mut rand_core::OsRng);
+        let dir = crate::config::test_temp_dir("doctor");
+        let bl_path = dir.join("blocklist.bin");
+        let now = 2_000_000_000u64;
+        let stale = SignedBlocklist::sign(&admin, 3, now - 8 * 86_400, Vec::new());
+        std::fs::write(&bl_path, stale.encode()).unwrap();
+
+        let cfg = cfg_from_toml(&format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nadmin_pubkey = {}\nblocklist_path = {}\n[[peer]]\npublic_key = {}\nname = \"laptop\"\n",
+            toml_string(&hex::encode(admin.ed25519_secret_bytes())),
+            toml_string(&hex::encode(admin.node_id())),
+            toml_string(&bl_path.display().to_string()),
+            toml_string(&hex::encode(peer.node_id())),
+        ));
+        let lines = doctor_security_lines(&cfg, now);
+        let joined = lines.join("\n");
+        assert!(joined.contains("[warn] admin:"), "{joined}");
+        assert!(joined.contains("small-network mode"), "{joined}");
+        assert!(joined.contains("[warn] acl:"), "{joined}");
+        assert!(joined.contains("allow-all"), "{joined}");
+        assert!(joined.contains("[warn] blocklist:"), "{joined}");
+        assert!(joined.contains("max_blocklist_age_secs=604800"), "{joined}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_ok_for_separate_admin_acl_rules_and_fresh_blocklist() {
+        let node = Identity::generate(&mut rand_core::OsRng);
+        let admin = Identity::generate(&mut rand_core::OsRng);
+        let peer = Identity::generate(&mut rand_core::OsRng);
+        let dir = crate::config::test_temp_dir("doctor-ok");
+        let bl_path = dir.join("blocklist.bin");
+        let now = 2_000_000_000u64;
+        let fresh = SignedBlocklist::sign(&admin, 1, now - 60, Vec::new());
+        std::fs::write(&bl_path, fresh.encode()).unwrap();
+
+        let cfg = cfg_from_toml(&format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nadmin_pubkey = {}\nblocklist_path = {}\n[[peer]]\npublic_key = {}\nacl_rules = [{{ proto = \"tcp\", port = 22, allow = true }}]\n",
+            toml_string(&hex::encode(node.ed25519_secret_bytes())),
+            toml_string(&hex::encode(admin.node_id())),
+            toml_string(&bl_path.display().to_string()),
+            toml_string(&hex::encode(peer.node_id())),
+        ));
+        let lines = doctor_security_lines(&cfg, now);
+        let joined = lines.join("\n");
+        assert!(joined.contains("[ok] admin:"), "{joined}");
+        assert!(joined.contains("[ok] acl:"), "{joined}");
+        assert!(joined.contains("[ok] blocklist:"), "{joined}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

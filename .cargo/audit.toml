@@ -1,3 +1,7 @@
+# Temporary cargo-audit ignores. Audit-ignore expiry: 2027-03-31.
+# scripts/check_audit_ignores.sh parses the expiry date above (and the matching
+# date in SECURITY.md) and fails CI once it has passed; do not extend these
+# ignores without updating both dates and re-reviewing Issue #6.
 [advisories]
 ignore = [
     # Transitive via k256 0.13.4 (used only for ephemeral NIP-01 Nostr event signing,

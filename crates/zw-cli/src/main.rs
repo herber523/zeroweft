@@ -13,7 +13,7 @@ use std::process;
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
-    BlocklistAction, CertAction, HostsAction, PartyAction, RosterAction, ServiceAction,
+    BlocklistAction, CertAction, EpochAction, HostsAction, PartyAction, RosterAction, ServiceAction,
 };
 
 #[derive(Parser)]
@@ -39,6 +39,14 @@ enum Commands {
         /// Overwrite an existing configuration file
         #[arg(short, long)]
         force: bool,
+        /// Generate a separate admin identity: private key to `admin-key.hex`
+        /// beside the config (move it offline), `admin_pubkey` into config
+        #[arg(long)]
+        separate_admin_key: bool,
+        /// Where to write the separate admin private key (requires
+        /// --separate-admin-key)
+        #[arg(long)]
+        admin_key_out: Option<PathBuf>,
     },
     /// Print local NodeID and derived virtual IPv4/IPv6 addresses
     Id {
@@ -143,6 +151,11 @@ enum Commands {
         #[arg(short, long, default_value = "0.0.0.0:51878")]
         listen: String,
     },
+    /// Rotate or apply the network secret (epoch key rotation)
+    Epoch {
+        #[command(subcommand)]
+        action: EpochAction,
+    },
     /// Manage Ed25519 admin-signed revocation blocklists
     Blocklist {
         #[command(subcommand)]
@@ -173,7 +186,15 @@ async fn main() {
             config,
             network_secret,
             force,
-        } => commands::node::cmd_init(config, network_secret, force),
+            separate_admin_key,
+            admin_key_out,
+        } => commands::node::cmd_init(
+            config,
+            network_secret,
+            force,
+            separate_admin_key,
+            admin_key_out,
+        ),
         Commands::Id {
             config,
             show_secret,
@@ -208,6 +229,7 @@ async fn main() {
         } => commands::cmd_share(target, port, config).await,
         Commands::Party { action } => commands::cmd_party(action).await,
         Commands::Relay { listen } => commands::runtime::cmd_relay(listen).await,
+        Commands::Epoch { action } => commands::admin::cmd_epoch(action),
         Commands::Blocklist { action } => commands::admin::cmd_blocklist(action),
         Commands::Cert { action } => commands::admin::cmd_cert(action),
         Commands::Roster { action } => commands::admin::cmd_roster(action),

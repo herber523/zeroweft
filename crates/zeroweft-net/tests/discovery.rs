@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -113,11 +115,7 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
     let addr_b = sock_b.local_addr().unwrap();
 
     // Seed a cached Tier 0 endpoint for B.
-    let cache_dir = std::env::temp_dir().join(format!(
-        "zeroweft-bl-{}-{}",
-        std::process::id(),
-        addr_a.port()
-    ));
+    let cache_dir = common::temp_dir(&format!("bl-{}", addr_a.port()));
     let cache_a = cache_dir.join("a.endpoints");
     let mut cache = EndpointCache::new();
     cache.set(node_b, addr_b);
@@ -231,10 +229,7 @@ async fn e2e_zero_config_discovery_simultaneous_probe_and_pq_exchange() {
     // Publish a bogus unreachable port alongside the real port for B to test
     // simultaneous multi-candidate UDP probing (first authenticated response wins).
     let dead_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now_secs = zeroweft_net::unix_now_secs();
     let ann_b = PeerAnnouncement::sign(&id_b, now_secs, vec![dead_port, addr_b]);
     discovery.publish(&id_b, &ann_b).await.unwrap();
 

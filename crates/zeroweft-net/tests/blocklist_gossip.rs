@@ -28,7 +28,9 @@ async fn blocklist_gossip_propagates_and_revokes_node_c() {
     let (tun_b, _hb) = MockTun::pair(16);
 
     // Node A already holds signed blocklist v2 revoking Node C.
-    let v2 = SignedBlocklist::sign(&admin, 2, 1_700_000_200, vec![node_c]);
+    // issued_at must be fresh: max_blocklist_age (7d default) fails closed on stale lists.
+    let now = zeroweft_net::unix_now_secs();
+    let v2 = SignedBlocklist::sign(&admin, 2, now, vec![node_c]);
     let mut cfg_a = TunnelConfig::new(
         id_a.clone(),
         vec![PeerSpec {
@@ -46,7 +48,7 @@ async fn blocklist_gossip_propagates_and_revokes_node_c() {
     cfg_a.handshake_retry_interval = Duration::from_millis(80);
 
     // Node B starts with older v1 (Node C NOT revoked yet).
-    let v1 = SignedBlocklist::sign(&admin, 1, 1_700_000_100, vec![]);
+    let v1 = SignedBlocklist::sign(&admin, 1, now - 100, vec![]);
     let mut cfg_b = TunnelConfig::new(
         id_b.clone(),
         vec![
