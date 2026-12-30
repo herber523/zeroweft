@@ -14,7 +14,7 @@ use zeroweft_net::{
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
-use crate::commands::{build_host_entries, ipc_socket_path, unix_now};
+use crate::commands::{build_host_entries, ipc_socket_path};
 use crate::config::{
     check_ipv4_collisions, endpoint_cache_path, load_blocklist, load_config, load_delegation,
     load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity, parse_network_secret,
@@ -104,8 +104,8 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
             return Err("local node_cert does not match interface NodeID".to_string());
         }
         let valid = match delegation {
-            Some(ref d) => cert.verify_delegated(admin_pk, d, unix_now()),
-            None => cert.verify(admin_pk, unix_now()),
+            Some(ref d) => cert.verify_delegated(admin_pk, d, zeroweft_net::unix_now_secs()),
+            None => cert.verify(admin_pk, zeroweft_net::unix_now_secs()),
         };
         if !valid {
             return Err("local node_cert is invalid or expired".to_string());
@@ -123,7 +123,7 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
     if let Some(ref list) = tunnel_cfg.blocklist {
         if zeroweft_net::tunnel::is_blocklist_stale(
             list.issued_at,
-            unix_now(),
+            zeroweft_net::unix_now_secs(),
             tunnel_cfg.max_blocklist_age,
         ) {
             eprintln!(
@@ -444,7 +444,7 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
 
     // 1b. Admin-key placement, ACL defaults, and blocklist staleness.
     if let Some(ref cfg) = cfg_opt {
-        for line in doctor_security_lines(cfg, unix_now()) {
+        for line in doctor_security_lines(cfg, zeroweft_net::unix_now_secs()) {
             println!("{line}");
         }
     }
@@ -550,7 +550,7 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
     // synced clocks. Report local time and the largest peer offset seen
     // in events.jsonl (recorded by the tunnel as `clock_skew` events).
     {
-        let now = unix_now();
+        let now = zeroweft_net::unix_now_secs();
         let events_path = config_path
             .parent()
             .map(|d| d.join("events.jsonl"))

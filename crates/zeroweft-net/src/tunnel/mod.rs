@@ -6,13 +6,14 @@ mod handshake;
 mod maintenance;
 mod relay_io;
 
+use crate::util::short_node_id;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rand_core::OsRng;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -404,10 +405,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         if let (Some(ref mut verifier), Some((ref meta, ref pages))) =
             (&mut roster_verifier, &config.roster)
         {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now_secs = crate::util::unix_now_secs();
             match peers.sync_from_roster(pages, meta, now_secs, verifier) {
                 Ok(_) => {
                     cache.set_last_roster_version(meta.version);
@@ -423,16 +421,13 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         // without a valid, unexpired admin-signed NodeCert.
         if let Some(admin_pk) = config.admin_pubkey {
             if !config.peer_certs.is_empty() {
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let now_secs = crate::util::unix_now_secs();
                 for node_id in peers.peer_ids() {
                     let ok = config.peer_certs.get(&node_id).is_some_and(|c| {
                         PeerTable::verify_peer_cert(c, &admin_pk, &node_id, now_secs)
                     });
                     if !ok {
-                        tracing::warn!(peer = %hex::encode(&node_id[..4]), "removing uncertified peer");
+                        tracing::warn!(peer = %short_node_id(&node_id), "removing uncertified peer");
                         peers.remove_peer(&node_id);
                     }
                 }
@@ -686,7 +681,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 PathKind::Direct(ep)
             } else if let Some(relay_id) = peer.relay_peer.or(peer.learned_relay_peer) {
                 if peer.engine.is_established() {
-                    PathKind::Relayed(format!("peer:{}", hex::encode(&relay_id[..4])))
+                    PathKind::Relayed(format!("peer:{}", short_node_id(&relay_id)))
                 } else {
                     PathKind::Offline
                 }
@@ -849,7 +844,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         let now = Instant::now();
-        let now_ns = unix_now_ns();
+        let now_ns = crate::util::unix_now_nanos();
         let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut to_relay: Vec<Vec<u8>> = Vec::new();
         let has_peer_relay = self.peer_relay_target(&node_id).is_some();
@@ -1048,7 +1043,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 let rtt_ms = self.peers.get(&node_id).and_then(|p| p.rtt_ms);
                 log.log(
                     "handshake_ok",
-                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "rtt_ms": rtt_ms}),
+                    serde_json::json!({"peer": short_node_id(&node_id), "rtt_ms": rtt_ms}),
                 );
                 if let Some(skew) = self
                     .peers
@@ -1058,7 +1053,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     if skew.abs() > 120 {
                         log.log(
                             "clock_skew",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4]), "skew_secs": skew}),
+                            serde_json::json!({"peer": short_node_id(&node_id), "skew_secs": skew}),
                         );
                     }
                 }
@@ -1146,14 +1141,6 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     }
 }
 
-/// Returns Unix timestamp in nanoseconds (`u64`, valid until year 2554).
-pub(super) fn unix_now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-}
-
 #[cfg(unix)]
 const IPC_ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
@@ -1235,23 +1222,16 @@ mod tests {
     use zeroweft_core::derive_node_ipv4;
     use zeroweft_tun::MockTun;
 
-    fn now_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
-
     /// Genuine ZWCLAIM2 signed by the claimant itself.
     fn make_claim(id: [u8; 16], claimant: &Identity) -> Vec<u8> {
-        EnrollClaim::sign(claimant, id, now_secs())
+        EnrollClaim::sign(claimant, id, crate::util::unix_now_secs())
             .encode_gossip()
             .unwrap()
     }
 
     /// ZWCLAIM2 naming `victim` as claimant but signed by `attacker`.
     fn make_forged_claim(id: [u8; 16], victim: NodeId, attacker: &Identity) -> Vec<u8> {
-        let mut claim = EnrollClaim::sign(attacker, id, now_secs());
+        let mut claim = EnrollClaim::sign(attacker, id, crate::util::unix_now_secs());
         claim.claimant = victim;
         claim.encode_gossip().unwrap()
     }
@@ -1327,7 +1307,7 @@ mod tests {
         let stale = EnrollClaim::sign(
             &legitimate,
             stale_id,
-            now_secs() - crate::cache::ENROLL_CLAIM_MAX_AGE_SECS - 1,
+            crate::util::unix_now_secs() - crate::cache::ENROLL_CLAIM_MAX_AGE_SECS - 1,
         );
         tunnel
             .handle_gossip_payload(admin.node_id(), &stale.encode_gossip().unwrap())
@@ -1428,10 +1408,7 @@ mod tests {
         let claimant_1 = Identity::generate(&mut OsRng);
         let claimant_2 = Identity::generate(&mut OsRng);
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::util::unix_now_secs();
         let delegation = DelegationCert::sign(
             &admin,
             [0x55u8; 16],
@@ -1511,10 +1488,7 @@ mod tests {
         let claimant =
             Identity::from_ed25519_bytes(Identity::generate(&mut OsRng).ed25519_secret_bytes());
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::util::unix_now_secs();
         let delegation = DelegationCert::sign(
             &admin,
             [0x33u8; 16],
@@ -1558,7 +1532,7 @@ mod tests {
                 x25519_public: admin.x25519_public(),
             },
         );
-        let chunks = fake_engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let chunks = fake_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         let mut raw = Vec::new();
         for c in chunks {
             raw.extend_from_slice(&c[5..]);
@@ -1632,7 +1606,7 @@ mod tests {
                 x25519_public: local.x25519_public(),
             },
         );
-        let chunks = peer_engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let chunks = peer_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         for chunk in chunks {
             tunnel.handle_udp_packet(&chunk, peer_addr).await;
         }
@@ -1834,7 +1808,7 @@ mod tests {
                 x25519_public: id_r.x25519_public(),
             },
         );
-        let init = engine_a.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let init = engine_a.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         let mut resp_chunks = Vec::new();
         for pkt in init {
             let chunk = zeroweft_core::HandshakeChunk::decode(&pkt).unwrap();
@@ -1849,7 +1823,11 @@ mod tests {
                     .get_mut(&id_a.node_id())
                     .unwrap()
                     .engine
-                    .handle_reassembled_handshake_at(&body, Some(unix_now_ns()), &mut OsRng);
+                    .handle_reassembled_handshake_at(
+                        &body,
+                        Some(crate::util::unix_now_nanos()),
+                        &mut OsRng,
+                    );
                 resp_chunks = outcome.outbound;
                 tunnel_r
                     .peers

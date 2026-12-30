@@ -4,7 +4,6 @@ pub mod runtime;
 pub mod service;
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -353,7 +352,7 @@ pub async fn cmd_party(action: PartyAction) -> Result<(), String> {
             let enroll_identity = Identity::generate(&mut OsRng);
             let mut id = [0u8; 16];
             OsRng.fill_bytes(&mut id);
-            let now = unix_now();
+            let now = zeroweft_net::unix_now_secs();
             let ttl_secs = ttl_mins.saturating_mul(60).min(u64::from(u16::MAX)).max(60);
             let delegation = DelegationCert::sign(
                 &admin,
@@ -405,11 +404,4 @@ pub(crate) fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), St
     file.write_all(bytes)
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     crate::config::set_private_permissions(path)
-}
-
-pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

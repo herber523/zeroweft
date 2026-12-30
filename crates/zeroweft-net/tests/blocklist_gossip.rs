@@ -29,10 +29,7 @@ async fn blocklist_gossip_propagates_and_revokes_node_c() {
 
     // Node A already holds signed blocklist v2 revoking Node C.
     // issued_at must be fresh: max_blocklist_age (7d default) fails closed on stale lists.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = zeroweft_net::unix_now_secs();
     let v2 = SignedBlocklist::sign(&admin, 2, now, vec![node_c]);
     let mut cfg_a = TunnelConfig::new(
         id_a.clone(),

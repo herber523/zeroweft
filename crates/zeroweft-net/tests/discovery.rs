@@ -231,10 +231,7 @@ async fn e2e_zero_config_discovery_simultaneous_probe_and_pq_exchange() {
     // Publish a bogus unreachable port alongside the real port for B to test
     // simultaneous multi-candidate UDP probing (first authenticated response wins).
     let dead_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now_secs = zeroweft_net::unix_now_secs();
     let ann_b = PeerAnnouncement::sign(&id_b, now_secs, vec![dead_port, addr_b]);
     discovery.publish(&id_b, &ann_b).await.unwrap();
 

@@ -10,8 +10,8 @@ use zeroweft_core::{
 };
 
 use crate::commands::{
-    decode_enroll_uri, encode_enroll_uri, unix_now, write_private_file_new, DecodedEnroll,
-    ENROLL_TTL_SECS, ENROLL_URI_PREFIX,
+    decode_enroll_uri, encode_enroll_uri, write_private_file_new, DecodedEnroll, ENROLL_TTL_SECS,
+    ENROLL_URI_PREFIX,
 };
 use crate::config::{
     check_ipv4_collisions, decode_key32, load_config, parse_identity, parse_network_secret,
@@ -339,7 +339,7 @@ fn cmd_invite_enroll(config: Option<PathBuf>, name: String, qr: bool) -> Result<
     let enroll_identity = Identity::generate(&mut OsRng);
     let mut id = [0u8; 16];
     OsRng.fill_bytes(&mut id);
-    let now = unix_now();
+    let now = zeroweft_net::unix_now_secs();
     let delegation = DelegationCert::sign(
         &admin,
         id,
@@ -398,7 +398,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
         enroll_key,
         delegation,
     } = decode_enroll_uri(encoded)?;
-    if !delegation.verify(&admin_id, unix_now()) {
+    if !delegation.verify(&admin_id, zeroweft_net::unix_now_secs()) {
         return Err("enrollment delegation invalid or expired (15 min window)".to_string());
     }
     let enroll_identity = Identity::from_ed25519_bytes(enroll_key);
@@ -437,7 +437,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
         }
     }
     let identity = parse_identity(&cfg.interface)?;
-    let now = unix_now();
+    let now = zeroweft_net::unix_now_secs();
     let issued_at = now.max(delegation.issued_at);
     let expires_at = delegation
         .issued_at

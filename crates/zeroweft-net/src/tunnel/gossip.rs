@@ -14,7 +14,7 @@
 //! node self-signs and gossips its claim from `gossip_enroll_claims` when it
 //! holds the delegation.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use zeroweft_core::{
     encode_roster_meta_gossip, encode_roster_page_gossip, NodeId, SignedEpochKey,
@@ -40,13 +40,6 @@ const MAX_CLAIM_RATE_SENDERS: usize = 512;
 /// Re-sign our own claim when the stored copy is older than this, keeping it
 /// well inside the gossip acceptance age bound.
 const OWN_CLAIM_REFRESH_AGE_SECS: u64 = 86_400;
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 
 impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
@@ -242,7 +235,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
         // Forged claims (signature not by the named claimant) and claims
         // outside the timestamp window are rejected without recording.
-        if !claim.verify_at(unix_now_secs()) {
+        if !claim.verify_at(crate::util::unix_now_secs()) {
             return;
         }
         match self.enroll_claims.get(&claim.delegation_id) {
@@ -288,10 +281,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 .entry(sender_node_id)
                 .or_default();
             if let Some((meta, pages)) = reasm.insert(bytes) {
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let now_secs = crate::util::unix_now_secs();
                 let accepted = match self.roster_verifier.as_mut() {
                     Some(verifier) => {
                         match self
@@ -338,7 +328,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         // different claimant already holds first claim locally, we lost the
         // race and do not broadcast a conflicting claim.
         if let Some(delegation_id) = self.delegation.as_ref().map(|d| d.id) {
-            let now = unix_now_secs();
+            let now = crate::util::unix_now_secs();
             let needs_sign = match self.enroll_claims.get(&delegation_id) {
                 None => true,
                 Some(existing) if existing.claimant == self.identity.node_id() => {

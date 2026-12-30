@@ -1,5 +1,6 @@
 //! Peer table and longest-prefix L3 routing (`allowed_ips`).
 
+use crate::util::short_node_id;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -261,7 +262,7 @@ impl PeerTable {
             // peer is skipped rather than creating ambiguous routing.
             if self.derived_ipv4_collides(&entry.node_id) {
                 tracing::warn!(
-                    peer = %hex::encode(&entry.node_id[..4]),
+                    peer = %short_node_id(&entry.node_id),
                     ipv4 = %derive_node_ipv4(&entry.node_id),
                     "skipping roster peer: derived IPv4 collision"
                 );
@@ -375,7 +376,7 @@ impl PeerTable {
         }
         if self.derived_ipv4_collides(&node_id) {
             tracing::warn!(
-                peer = %hex::encode(&node_id[..4]),
+                peer = %short_node_id(&node_id),
                 ipv4 = %derive_node_ipv4(&node_id),
                 "rejecting dynamic peer: derived IPv4 collision"
             );

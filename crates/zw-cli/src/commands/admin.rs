@@ -9,7 +9,7 @@ use zeroweft_core::{
 
 use crate::commands::node::update_discovery_toml;
 use crate::commands::{
-    unix_now, write_private_file_new, BlocklistAction, CertAction, EpochAction, RosterAction,
+    write_private_file_new, BlocklistAction, CertAction, EpochAction, RosterAction,
 };
 use crate::config::{
     decode_key32, load_config, parse_admin_pubkey, parse_identity, parse_network_secret,
@@ -50,7 +50,7 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
         BlocklistAction::Init { key, key_file, out } => {
             let secret = read_secret_key(key, key_file, "key")?;
             let admin = Identity::from_ed25519_bytes(secret);
-            let now = unix_now();
+            let now = zeroweft_net::unix_now_secs();
             let list = SignedBlocklist::sign(&admin, 1, now, Vec::new());
             fs::write(&out, list.encode())
                 .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
@@ -85,7 +85,8 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
                 revoked.push(node_id);
             }
             let next_version = current.version + 1;
-            let updated = SignedBlocklist::sign(&admin, next_version, unix_now(), revoked);
+            let updated =
+                SignedBlocklist::sign(&admin, next_version, zeroweft_net::unix_now_secs(), revoked);
             let target = out.unwrap_or(input);
             fs::write(&target, updated.encode())
                 .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
@@ -177,7 +178,7 @@ fn cmd_epoch_rotate(
             break;
         }
     }
-    let bundle = SignedEpochKey::sign(&signer, new_epoch, new_key, unix_now());
+    let bundle = SignedEpochKey::sign(&signer, new_epoch, new_key, zeroweft_net::unix_now_secs());
 
     let bundle_path = out.unwrap_or_else(|| {
         path.parent()
@@ -288,7 +289,7 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
             let secret = read_secret_key(admin_key, admin_key_file, "admin-key")?;
             let admin = Identity::from_ed25519_bytes(secret);
             let node_id: NodeId = decode_key32(&node, "node")?;
-            let now = unix_now();
+            let now = zeroweft_net::unix_now_secs();
             let expires_at = now.saturating_add(days.saturating_mul(86_400));
             let cert = NodeCert::sign(&admin, node_id, name, now, expires_at)
                 .map_err(|e| format!("failed to issue cert: {e}"))?;
@@ -312,7 +313,7 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
                 fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
             let cert = NodeCert::decode(&raw)
                 .map_err(|e| format!("failed to decode {}: {e}", input.display()))?;
-            if !cert.verify(&pubkey, unix_now()) {
+            if !cert.verify(&pubkey, zeroweft_net::unix_now_secs()) {
                 return Err("invalid or expired node certificate".to_string());
             }
             println!(
@@ -388,8 +389,13 @@ pub fn cmd_roster(action: RosterAction) -> Result<(), String> {
             for spec in &peers {
                 entries.push(parse_roster_peer_spec(spec)?);
             }
-            let (meta, pages) = RosterBuilder::build_pages(version, unix_now(), &entries, &admin)
-                .map_err(|e| format!("failed to build signed roster: {e}"))?;
+            let (meta, pages) = RosterBuilder::build_pages(
+                version,
+                zeroweft_net::unix_now_secs(),
+                &entries,
+                &admin,
+            )
+            .map_err(|e| format!("failed to build signed roster: {e}"))?;
             fs::create_dir_all(&out)
                 .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
             let meta_path = out.join("meta.bin");

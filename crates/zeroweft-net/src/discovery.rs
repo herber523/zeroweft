@@ -1,6 +1,7 @@
 //! Pluggable peer discovery (`Discovery`), signed `PeerAnnouncement`,
 //! deterministic `MockDiscovery`, and Mainline DHT BEP 44 `DhtDiscovery`.
 
+use crate::util::short_node_id;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -696,7 +697,7 @@ async fn lookup_one_relay(
 ) -> Option<PeerAnnouncement> {
     let fut = async move {
         let (mut ws, _) = connect_async(&relay_url).await.ok()?;
-        let sub_id = format!("zw-{}", hex::encode(&target_node_id[..4]));
+        let sub_id = format!("zw-{}", short_node_id(&target_node_id));
         let d_tag = match network_secret {
             Some(ref secret) => blinded_d_tag_with_epoch(secret, network_epoch, &target_node_id),
             None => NOSTR_D_TAG.to_string(),

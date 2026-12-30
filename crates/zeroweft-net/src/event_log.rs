@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -67,10 +66,7 @@ impl EventLog {
             let _ = std::fs::rename(&self.path, &rotated);
             self.written = 0;
         }
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let ts_ms = crate::util::unix_now_millis();
         if let Some(obj) = fields.as_object_mut() {
             obj.insert("ts_ms".into(), ts_ms.into());
             obj.insert("event".into(), event.into());

@@ -187,10 +187,10 @@ impl EndpointCache {
                     (parts.next(), parts.next(), parts.next(), parts.next())
                 {
                     let parsed = (|| {
-                        let id: [u8; 16] = hex::decode(id_hex).ok()?.try_into().ok()?;
-                        let claimant: NodeId = hex::decode(node_hex).ok()?.try_into().ok()?;
+                        let id: [u8; 16] = crate::util::decode_hex_array(id_hex).ok()?;
+                        let claimant: NodeId = crate::util::decode_hex_array(node_hex).ok()?;
                         let timestamp: u64 = ts_str.parse().ok()?;
-                        let signature: [u8; 64] = hex::decode(sig_hex).ok()?.try_into().ok()?;
+                        let signature: [u8; 64] = crate::util::decode_hex_array(sig_hex).ok()?;
                         Some(EnrollClaim {
                             delegation_id: id,
                             claimant,
@@ -209,10 +209,10 @@ impl EndpointCache {
                 // never gossiped): `# claim-local <id_hex> <claimant_hex>`.
                 let mut parts = rest.split_whitespace();
                 if let (Some(id_hex), Some(node_hex)) = (parts.next(), parts.next()) {
-                    if let (Ok(raw_id), Ok(raw_node)) = (hex::decode(id_hex), hex::decode(node_hex))
-                    {
-                        if let (Ok(id), Ok(node_id)) =
-                            (<[u8; 16]>::try_from(raw_id), NodeId::try_from(raw_node))
+                    if let (Ok(id), Ok(node_id)) = (
+                        crate::util::decode_hex_array::<16>(id_hex),
+                        crate::util::decode_hex_array::<32>(node_hex),
+                    ) {
                         {
                             cache.record_enroll_claim(EnrollClaim::local(id, node_id));
                         }
@@ -236,10 +236,7 @@ impl EndpointCache {
             let (Some(hex_id), Some(addr_str)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            let Ok(raw_id) = hex::decode(hex_id) else {
-                continue;
-            };
-            let Ok(node_id): Result<NodeId, _> = raw_id.try_into() else {
+            let Ok(node_id) = crate::util::decode_hex_array::<32>(hex_id) else {
                 continue;
             };
             if let Ok(addr) = addr_str.parse::<SocketAddr>() {

@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use rand_core::OsRng;
@@ -11,13 +11,6 @@ use zeroweft_net::{
     PeerSpec, Tunnel, TunnelConfig, DEFAULT_MAX_ANNOUNCEMENT_AGE,
 };
 use zeroweft_tun::MockTun;
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
 
 #[test]
 fn announcement_freshness_window_and_backoff_curve() {
@@ -66,7 +59,7 @@ async fn tunnel_rejects_expired_and_older_announcements() {
     let node_b = id_b.node_id();
 
     let dead_ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let now = unix_now();
+    let now = zeroweft_net::unix_now_secs();
     // Expired announcement (older than default 900s).
     let expired = PeerAnnouncement::sign(&id_b, now - 1000, vec![dead_ep]);
     discovery.publish(&id_b, &expired).await.unwrap();

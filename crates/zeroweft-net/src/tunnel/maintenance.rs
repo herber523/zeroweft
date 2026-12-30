@@ -1,8 +1,9 @@
 //! Periodic maintenance: relay reconnect, UPnP renewal, stale self-heal,
 //! STUN recovery, discovery publish/lookup, keepalive, rekey, and ICE direct upgrade.
 
+use crate::util::short_node_id;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rand_core::{OsRng, RngCore};
 use zeroweft_core::NodeId;
@@ -15,9 +16,8 @@ use crate::stun::{build_binding_request, stun_servers_from_env};
 use crate::upnp::{try_upnp_port_mapping, DEFAULT_UPNP_TIMEOUT};
 
 use super::{
-    is_announcement_fresh, lookup_backoff_for_failures, probe_targets, send_udp, unix_now_ns,
-    MaintEvent, Tunnel, COOKIE_TTL, DEFAULT_UPNP_RENEWAL_INTERVAL, MAX_PENDING_STUN,
-    STUN_PROBE_TTL,
+    is_announcement_fresh, lookup_backoff_for_failures, probe_targets, send_udp, MaintEvent,
+    Tunnel, COOKIE_TTL, DEFAULT_UPNP_RENEWAL_INTERVAL, MAX_PENDING_STUN, STUN_PROBE_TTL,
 };
 
 const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -158,10 +158,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         if addrs.is_empty() {
             return;
         }
-        let now_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_ts = crate::util::unix_now_secs();
         let ts = now_ts.max(self.last_published_ts.saturating_add(1));
         self.last_published_ts = ts;
         let ann = PeerAnnouncement::sign_with_flags(
@@ -256,10 +253,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 if self.is_revoked(&node_id) {
                     return;
                 }
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let now_secs = crate::util::unix_now_secs();
                 let mut accepted = false;
                 if let Ok(Some(ann)) = result {
                     let fresh = is_announcement_fresh(
@@ -290,7 +284,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         if !filtered_addrs.is_empty() {
                             println!(
                                 "discovery: lookup {} found {} candidate(s): {:?} (can_relay={})",
-                                hex::encode(&node_id[..4]),
+                                short_node_id(&node_id),
                                 filtered_addrs.len(),
                                 filtered_addrs,
                                 can_relay
@@ -305,7 +299,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                             if let Some(log) = self.event_log.as_mut() {
                                 log.log(
                                     "discovery_ok",
-                                    serde_json::json!({"peer": hex::encode(&node_id[..4]), "candidates": count}),
+                                    serde_json::json!({"peer": short_node_id(&node_id), "candidates": count}),
                                 );
                             }
                             accepted = true;
@@ -316,7 +310,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     if let Some(log) = self.event_log.as_mut() {
                         log.log(
                             "discovery_fail",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                            serde_json::json!({"peer": short_node_id(&node_id)}),
                         );
                     }
                     if let Some(peer) = self.peers.get_mut(&node_id) {
@@ -385,12 +379,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             if is_stale {
                 println!(
                     "peer {} stale; re-probing STUN and re-running discovery",
-                    hex::encode(&node_id[..4])
+                    short_node_id(&node_id)
                 );
                 if let Some(log) = self.event_log.as_mut() {
                     log.log(
                         "peer_stale",
-                        serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                        serde_json::json!({"peer": short_node_id(&node_id)}),
                     );
                 }
                 self.peers.revoke_peer(node_id);
@@ -423,12 +417,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 if attempt_due {
                     println!(
                         "peer {} direct path suspect; re-probing STUN, republishing, re-running discovery",
-                        hex::encode(&node_id[..4])
+                        short_node_id(&node_id)
                     );
                     if let Some(log) = self.event_log.as_mut() {
                         log.log(
                             "peer_path_suspect",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                            serde_json::json!({"peer": short_node_id(&node_id)}),
                         );
                     }
                     if let Some(peer) = self.peers.get_mut(&node_id) {
@@ -548,7 +542,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    let chunks = peer.engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+                    let chunks = peer
+                        .engine
+                        .initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
                     if !targets.is_empty() {
                         // Probe all candidate endpoints simultaneously with the same HS_INIT.
                         for addr in targets {
@@ -582,7 +578,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    let chunks = peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng);
+                    let chunks = peer
+                        .engine
+                        .initiate_rekey(crate::util::unix_now_nanos(), &mut OsRng);
                     let mut targets = peer.candidate_endpoints.clone();
                     if !targets.contains(&endpoint) {
                         targets.push(endpoint);
@@ -606,12 +604,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 {
                     println!(
                         "peer {} direct path still suspect; downgrading to relay",
-                        hex::encode(&node_id[..4])
+                        short_node_id(&node_id)
                     );
                     if let Some(log) = self.event_log.as_mut() {
                         log.log(
                             "peer_path_downgrade_relay",
-                            serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                            serde_json::json!({"peer": short_node_id(&node_id)}),
                         );
                     }
                     peer.endpoint = None;
@@ -623,7 +621,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 {
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
-                    for pkt in peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng) {
+                    for pkt in peer
+                        .engine
+                        .initiate_rekey(crate::util::unix_now_nanos(), &mut OsRng)
+                    {
                         outbound.push((endpoint, pkt));
                     }
                 }
@@ -660,7 +661,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     {
                         peer.last_handshake_attempt = Some(now);
                         peer.last_tx = Some(now);
-                        for pkt in peer.engine.initiate_rekey(unix_now_ns(), &mut OsRng) {
+                        for pkt in peer
+                            .engine
+                            .initiate_rekey(crate::util::unix_now_nanos(), &mut OsRng)
+                        {
                             relay_outbound.push((node_id, pkt));
                         }
                     }

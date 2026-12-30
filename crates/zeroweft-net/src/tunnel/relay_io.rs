@@ -13,7 +13,7 @@ use crate::acl::allow_packet;
 use crate::discovery::Discovery;
 use crate::relay::RelayClient;
 
-use super::{send_udp, unix_now_ns, Tunnel, MAX_REASSEMBLERS, UDP_BUF_SIZE};
+use super::{send_udp, Tunnel, MAX_REASSEMBLERS, UDP_BUF_SIZE};
 
 /// Peer-relay forwarding quota per authenticated sender (1-hop rule enforced separately).
 const MAX_RELAY_PACKETS_PER_PEER_PER_SEC: u32 = 4000;
@@ -224,8 +224,11 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 let Some(peer) = self.peers.get_mut(&peer_id) else {
                     return;
                 };
-                peer.engine
-                    .handle_reassembled_handshake_at(&raw, Some(unix_now_ns()), &mut OsRng)
+                peer.engine.handle_reassembled_handshake_at(
+                    &raw,
+                    Some(crate::util::unix_now_nanos()),
+                    &mut OsRng,
+                )
             }
             Some(PacketType::DataFrame)
             | Some(PacketType::Keepalive)

@@ -1,5 +1,5 @@
 use std::net::Ipv4Addr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use rand_core::OsRng;
@@ -13,13 +13,6 @@ use zeroweft_net::{
     TunnelConfig,
 };
 use zeroweft_tun::MockTun;
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
 
 fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     let total_len = (20 + payload.len()) as u16;
@@ -42,7 +35,7 @@ fn network_epoch_rotation_invalidates_old_announcements_and_tags() {
     let id = Identity::generate(&mut OsRng);
     let secret = [0x55u8; 32];
     let addr = "203.0.113.5:51877".parse().unwrap();
-    let ann = PeerAnnouncement::sign(&id, unix_now(), vec![addr]);
+    let ann = PeerAnnouncement::sign(&id, zeroweft_net::unix_now_secs(), vec![addr]);
 
     let sealed_e1 = seal_announcement_with_epoch(&ann, &secret, 1).unwrap();
     assert!(open_announcement_with_epoch(&sealed_e1, &secret, 1).is_ok());
@@ -273,7 +266,7 @@ async fn one_sided_udp_probe_promotes_both_peers_from_relay_to_direct() {
     disc_a
         .publish(
             &id_b,
-            &PeerAnnouncement::sign(&id_b, unix_now(), vec![addr_b]),
+            &PeerAnnouncement::sign(&id_b, zeroweft_net::unix_now_secs(), vec![addr_b]),
         )
         .await
         .unwrap();

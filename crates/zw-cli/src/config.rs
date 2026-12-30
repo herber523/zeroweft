@@ -9,7 +9,7 @@ use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
     Identity, NodeCert, NodeId, RosterMeta, RosterPage, SignedBlocklist,
 };
-use zeroweft_net::{AclRule, PeerSpec, DEFAULT_NETWORK_EPOCH};
+use zeroweft_net::{short_node_id, AclRule, PeerSpec, DEFAULT_NETWORK_EPOCH};
 use zeroweft_tun::DEFAULT_MTU;
 
 #[derive(Debug, Deserialize)]
@@ -379,10 +379,12 @@ pub fn endpoint_cache_path(config_path: &Path) -> PathBuf {
 }
 
 pub fn decode_key32(value: &str, field: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(value.trim()).map_err(|e| format!("invalid hex in {field}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{field} must be exactly 32 bytes (64 hex chars)"))
+    zeroweft_net::decode_hex_array(value.trim()).map_err(|e| match e {
+        zeroweft_net::HexArrayError::InvalidHex(e) => format!("invalid hex in {field}: {e}"),
+        zeroweft_net::HexArrayError::WrongLength { .. } => {
+            format!("{field} must be exactly 32 bytes (64 hex chars)")
+        }
+    })
 }
 
 /// Checks whether any two distinct peers (or a peer and the local interface) map to
@@ -398,7 +400,7 @@ pub fn check_ipv4_collisions(local_addrs: &[IpNet], peers: &[PeerSpec]) -> Resul
     }
 
     for peer in peers {
-        let label = format!("peer {}", hex::encode(&peer.node_id[..4]));
+        let label = format!("peer {}", short_node_id(&peer.node_id));
         for net in &peer.allowed_ips {
             if let IpNet::V4(v4) = net {
                 let ip = v4.addr();

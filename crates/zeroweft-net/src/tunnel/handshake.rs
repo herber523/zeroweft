@@ -1,8 +1,9 @@
 //! Handshake chunking, stateless `CookieReply` challenges, `CertPresent`
 //! verification, and proof-of-possession dynamic peer admission.
 
+use crate::util::short_node_id;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rand_core::OsRng;
 use zeroweft_core::{
@@ -14,7 +15,7 @@ use zeroweft_tun::AsyncTun;
 use crate::discovery::Discovery;
 use crate::peer::PeerTable;
 
-use super::{ip_bytes, send_udp, unix_now_ns, Tunnel, MAX_REASSEMBLERS};
+use super::{ip_bytes, send_udp, Tunnel, MAX_REASSEMBLERS};
 
 impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// Verify an admin-signed NodeCert presentation and remember it briefly so
@@ -59,10 +60,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         if cert.node_id == self.identity.node_id() || self.is_revoked(&cert.node_id) {
             return;
         }
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs = crate::util::unix_now_secs();
         let verified = match &delegation {
             Some(d) => cert.verify_delegated(&admin_pk, d, now_secs),
             None => PeerTable::verify_peer_cert(&cert, &admin_pk, &cert.node_id, now_secs),
@@ -108,10 +106,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
     /// (`handle_handshake_chunk`) and the relay path (via
     /// `resolve_handshake_peer`).
     pub(super) fn refuse_for_stale_blocklist(&mut self, raw: &[u8], now: Instant) -> bool {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs = crate::util::unix_now_secs();
         if !self.blocklist_is_stale(now_secs) {
             return false;
         }
@@ -214,9 +209,11 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         let Some(peer) = self.peers.get_mut(&node_id) else {
             return;
         };
-        let outcome =
-            peer.engine
-                .handle_reassembled_handshake_at(&raw, Some(unix_now_ns()), &mut OsRng);
+        let outcome = peer.engine.handle_reassembled_handshake_at(
+            &raw,
+            Some(crate::util::unix_now_nanos()),
+            &mut OsRng,
+        );
         self.apply_outcome(node_id, src, now, outcome).await;
     }
 
@@ -253,7 +250,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         let chunks = peer.engine.retry_handshake_with_cookie(
             reply.cookie,
             reply.receiver_index,
-            unix_now_ns(),
+            crate::util::unix_now_nanos(),
             &mut OsRng,
         );
         peer.last_handshake_attempt = Some(now);
@@ -310,8 +307,11 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                             x25519_public,
                         },
                     );
-                    let probe_out =
-                        probe.handle_reassembled_handshake_at(raw, Some(unix_now_ns()), &mut OsRng);
+                    let probe_out = probe.handle_reassembled_handshake_at(
+                        raw,
+                        Some(crate::util::unix_now_nanos()),
+                        &mut OsRng,
+                    );
                     if !matches!(probe_out.event, ReceiveEvent::HandshakeComplete { .. }) {
                         return None;
                     }
@@ -325,11 +325,11 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                             self.record_local_enroll_claim(id, node_id);
                             self.admitted_delegations.insert(node_id, id);
                         }
-                        tracing::info!(peer = %hex::encode(&node_id[..4]), "admitted peer via NodeCert");
+                        tracing::info!(peer = %short_node_id(&node_id), "admitted peer via NodeCert");
                         if let Some(log) = self.event_log.as_mut() {
                             log.log(
                                 "cert_admitted",
-                                serde_json::json!({"peer": hex::encode(&node_id[..4])}),
+                                serde_json::json!({"peer": short_node_id(&node_id)}),
                             );
                         }
                         return Some(node_id);
@@ -405,7 +405,7 @@ mod tests {
                 x25519_public: tunnel.identity.x25519_public(),
             },
         );
-        let chunks = engine.initiate_handshake(unix_now_ns(), &mut OsRng);
+        let chunks = engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
         for chunk in chunks {
             tunnel
                 .handle_handshake_chunk(&chunk, src, Instant::now(), 1_000)
@@ -415,10 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_blocklist_refuses_new_handshake_but_disabled_limit_allows() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = crate::util::unix_now_secs();
 
         // Blocklist issued 8 days ago with the default 7-day limit: refused.
         let (mut tunnel, peer, addr) =
