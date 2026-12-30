@@ -53,5 +53,6 @@ pub use upnp::{
     validate_ssdp_location, UpnpLease, DEFAULT_UPNP_TIMEOUT,
 };
 pub use util::{
-    decode_hex_array, short_node_id, unix_now_millis, unix_now_nanos, unix_now_secs, HexArrayError,
+    decode_hex_array, random_bytes, short_node_id, unix_now_millis, unix_now_nanos, unix_now_secs,
+    HexArrayError,
 };

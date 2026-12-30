@@ -160,6 +160,17 @@ pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String>
         .join("node.toml"))
 }
 
+/// Resolve the config path, load it, and parse the node identity —
+/// the opening triple of most commands.
+pub fn load_node_config(
+    config: Option<PathBuf>,
+) -> Result<(PathBuf, FileConfig, Identity), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    Ok((path, cfg, identity))
+}
+
 pub fn load_config(path: &Path) -> Result<FileConfig, String> {
     check_config_permissions(path)?;
     let raw = fs::read_to_string(path)

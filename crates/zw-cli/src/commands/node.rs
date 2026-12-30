@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use toml_edit::{value, ArrayOfTables, DocumentMut, Item, Table};
 use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
@@ -14,9 +14,9 @@ use crate::commands::{
     ENROLL_URI_PREFIX,
 };
 use crate::config::{
-    check_ipv4_collisions, decode_key32, ensure_parent_dir, load_config, parse_identity,
-    parse_network_secret, parse_peers, resolve_addresses, resolve_config_path, toml_string,
-    write_private_file,
+    check_ipv4_collisions, decode_key32, ensure_parent_dir, load_config, load_node_config,
+    parse_identity, parse_network_secret, parse_peers, resolve_addresses, resolve_config_path,
+    toml_string, write_private_file,
 };
 
 pub fn cmd_init(
@@ -81,11 +81,7 @@ fn cmd_init_inner(
 
     let secret = match network_secret {
         Some(hex_str) => decode_key32(&hex_str, "network_secret")?,
-        None => {
-            let mut s = [0u8; 32];
-            OsRng.fill_bytes(&mut s);
-            s
-        }
+        None => zeroweft_net::random_bytes::<32>(),
     };
     let secret_hex = hex::encode(secret);
 
@@ -155,9 +151,7 @@ fn cmd_init_inner(
 }
 
 pub fn cmd_id(config: Option<PathBuf>, show_secret: bool) -> Result<(), String> {
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (_path, cfg, identity) = load_node_config(config)?;
     let node_id = identity.node_id();
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
@@ -320,14 +314,11 @@ pub fn render_ascii_qr(data: &str) -> Result<String, String> {
 }
 
 fn cmd_invite_enroll(config: Option<PathBuf>, name: String, qr: bool) -> Result<(), String> {
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let admin = parse_identity(&cfg.interface)?;
+    let (_path, cfg, admin) = load_node_config(config)?;
     let secret = parse_network_secret(&cfg.discovery)?
         .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
     let enroll_identity = Identity::generate(&mut OsRng);
-    let mut id = [0u8; 16];
-    OsRng.fill_bytes(&mut id);
+    let id = zeroweft_net::random_bytes::<16>();
     let now = zeroweft_net::unix_now_secs();
     let delegation = DelegationCert::sign(
         &admin,
@@ -357,9 +348,7 @@ pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>, qr: bool) -> 
     if let Some(name) = enroll {
         return cmd_invite_enroll(config, name, qr);
     }
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (_path, cfg, identity) = load_node_config(config)?;
     let secret = parse_network_secret(&cfg.discovery)?
         .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
     let epoch = cfg.discovery.network_epoch;

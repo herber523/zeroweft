@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use clap::Subcommand;
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use zeroweft_core::{derive_node_ipv4, derive_node_ipv6, DelegationCert, Identity, NodeId};
 
 use crate::config::{
-    decode_key32, load_config, parse_identity, parse_network_secret, parse_peers,
+    decode_key32, load_config, load_node_config, parse_network_secret, parse_peers,
     resolve_config_path, PeerFileConfig,
 };
 use crate::{hosts, party, share};
@@ -329,9 +329,7 @@ pub fn cmd_hosts(action: HostsAction) -> Result<(), String> {
 }
 
 pub async fn cmd_share(target: String, port: u16, config: Option<PathBuf>) -> Result<(), String> {
-    let config_path = resolve_config_path(config)?;
-    let cfg = load_config(&config_path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (_config_path, cfg, identity) = load_node_config(config)?;
     let bind_ip = derive_node_ipv4(&identity.node_id());
     share::run_share(target, bind_ip, port, cfg.interface.name).await
 }
@@ -344,14 +342,11 @@ pub async fn cmd_party(action: PartyAction) -> Result<(), String> {
             ttl_mins,
             config,
         } => {
-            let config_path = resolve_config_path(config)?;
-            let cfg = load_config(&config_path)?;
-            let admin = parse_identity(&cfg.interface)?;
+            let (_config_path, cfg, admin) = load_node_config(config)?;
             let secret = parse_network_secret(&cfg.discovery)?
                 .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
             let enroll_identity = Identity::generate(&mut OsRng);
-            let mut id = [0u8; 16];
-            OsRng.fill_bytes(&mut id);
+            let id = zeroweft_net::random_bytes::<16>();
             let now = zeroweft_net::unix_now_secs();
             let ttl_secs = ttl_mins.saturating_mul(60).min(u64::from(u16::MAX)).max(60);
             let delegation = DelegationCert::sign(

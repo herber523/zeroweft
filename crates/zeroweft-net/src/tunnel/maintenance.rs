@@ -5,7 +5,7 @@ use crate::util::short_node_id;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use zeroweft_core::NodeId;
 use zeroweft_tun::AsyncTun;
 
@@ -103,8 +103,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         if self.pending_stun.len() >= MAX_PENDING_STUN {
             return;
         }
-        let mut tx_id = [0u8; 12];
-        OsRng.fill_bytes(&mut tx_id);
+        let tx_id = crate::util::random_bytes::<12>();
         let req = build_binding_request(tx_id);
 
         let mut sent_any = false;

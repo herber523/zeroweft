@@ -7,6 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rand_core::{OsRng, RngCore};
 use zeroweft_core::NodeId;
 
 /// Short display form of a node id: hex of the first 4 bytes (8 chars).
@@ -38,6 +39,13 @@ pub fn unix_now_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+/// Fresh random bytes from the OS RNG (nonces, ids, secrets).
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
 }
 
 /// Why [`decode_hex_array`] failed, so callers can keep their own

@@ -17,9 +17,9 @@ use zeroweft_tun::{RealTun, TunConfig};
 use crate::commands::{build_host_entries, ipc_socket_path};
 use crate::config::{
     check_ipv4_collisions, endpoint_cache_path, load_blocklist, load_config, load_delegation,
-    load_node_cert, load_roster_bundle, parse_admin_pubkey, parse_identity, parse_network_secret,
-    parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path, resolve_listen_port,
-    FileConfig, PeerFileConfig,
+    load_node_cert, load_node_config, load_roster_bundle, parse_admin_pubkey, parse_identity,
+    parse_network_secret, parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path,
+    resolve_listen_port, FileConfig, PeerFileConfig,
 };
 use crate::hosts;
 
@@ -46,9 +46,7 @@ async fn shutdown_signal() {
 }
 
 pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(), String> {
-    let config_path = resolve_config_path(config)?;
-    let cfg = load_config(&config_path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (config_path, cfg, identity) = load_node_config(config)?;
     let addresses = resolve_addresses(&cfg.interface, &identity);
     let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;

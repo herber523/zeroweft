@@ -2,7 +2,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rand_core::{OsRng, RngCore};
 use zeroweft_core::{
     Identity, NodeCert, NodeId, RosterBuilder, RosterEntry, SignedBlocklist, SignedEpochKey,
 };
@@ -12,8 +11,8 @@ use crate::commands::{
     write_private_file_new, BlocklistAction, CertAction, EpochAction, RosterAction,
 };
 use crate::config::{
-    decode_key32, load_config, parse_admin_pubkey, parse_identity, parse_network_secret,
-    resolve_config_path, write_file, write_private_file,
+    decode_key32, load_node_config, parse_admin_pubkey, parse_network_secret, write_file,
+    write_private_file,
 };
 
 fn read_secret_key(
@@ -140,9 +139,7 @@ fn cmd_epoch_rotate(
     out: Option<PathBuf>,
     admin_key_file: Option<PathBuf>,
 ) -> Result<(), String> {
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (path, cfg, identity) = load_node_config(config)?;
     let current_epoch = cfg.discovery.network_epoch;
     let new_epoch = current_epoch
         .checked_add(1)
@@ -169,9 +166,9 @@ fn cmd_epoch_rotate(
     // True rotation: fresh random secret, unrelated to the old one, so
     // holders of the old secret (e.g. a revoked peer) cannot derive it.
     let old_secret = parse_network_secret(&cfg.discovery)?;
-    let mut new_key = [0u8; 32];
+    let mut new_key;
     loop {
-        OsRng.fill_bytes(&mut new_key);
+        new_key = zeroweft_net::random_bytes::<32>();
         if old_secret != Some(new_key) {
             break;
         }
@@ -229,9 +226,7 @@ fn cmd_epoch_rotate(
 }
 
 fn cmd_epoch_apply(bundle: PathBuf, config: Option<PathBuf>) -> Result<(), String> {
-    let path = resolve_config_path(config)?;
-    let cfg = load_config(&path)?;
-    let identity = parse_identity(&cfg.interface)?;
+    let (path, cfg, identity) = load_node_config(config)?;
     // Verify against the configured admin; in small-network mode (no
     // admin_pubkey configured) the admin is this node itself.
     let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?.unwrap_or_else(|| identity.node_id());

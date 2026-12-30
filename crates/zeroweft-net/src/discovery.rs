@@ -12,7 +12,7 @@ use std::time::Duration;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use mainline::{Dht, MutableItem, SigningKey};
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use zeroweft_core::{verify_bytes, Identity, NodeId};
 
 /// Current binary format version for [`PeerAnnouncement`].
@@ -103,8 +103,7 @@ pub fn blinded_d_tag_with_epoch(
 pub fn seal_announcement(ann: &PeerAnnouncement, network_secret: &[u8; 32]) -> io::Result<Vec<u8>> {
     let key = blake3::derive_key(ENVELOPE_KEY_CONTEXT, network_secret);
     let cipher = ChaCha20Poly1305::new((&key).into());
-    let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    let nonce = crate::util::random_bytes::<ENVELOPE_NONCE_LEN>();
 
     let plaintext = ann.encode();
     let ct = cipher
@@ -645,8 +644,7 @@ fn build_nostr_event(
     let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
     let id_hex = hex::encode(id_bytes);
 
-    let mut aux_rand = [0u8; 32];
-    OsRng.fill_bytes(&mut aux_rand);
+    let aux_rand = crate::util::random_bytes::<32>();
     let sig = signing_key
         .sign_raw(&id_bytes, &aux_rand)
         .map_err(|_| io::Error::other("nostr BIP-340 Schnorr signing failed"))?;
