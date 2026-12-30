@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Async L3 TUN interface abstraction for `zeroweft`.
 //!
 //! Provides the [`AsyncTun`] trait implemented for both real `tun-rs` devices
