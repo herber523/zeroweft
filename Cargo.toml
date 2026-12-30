@@ -40,6 +40,6 @@ tracing = "0.1"
 tun-rs = { version = "2", features = ["async"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
-zeroweft-core = { path = "crates/zeroweft-core" }
-zeroweft-net = { path = "crates/zeroweft-net" }
-zeroweft-tun = { path = "crates/zeroweft-tun" }
+zeroweft-core = { path = "crates/zeroweft-core", version = "0.4.0" }
+zeroweft-net = { path = "crates/zeroweft-net", version = "0.4.0" }
+zeroweft-tun = { path = "crates/zeroweft-tun", version = "0.4.0" }

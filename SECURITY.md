@@ -1,6 +1,6 @@
 # Security Policy & Threat Model
 
-`zeroweft` is early-stage security software written in pure Rust. It implements the ML-KEM-768 (FIPS 203 algorithm) together with X25519, Ed25519, ChaCha20Poly1305, and BLAKE3. It has **not** undergone an independent third-party cryptographic audit or FIPS 140-3 module certification.
+`zeroweft` is early-stage security software written in pure Rust. It implements the ML-KEM-768 (FIPS 203 algorithm) together with X25519, Ed25519, ChaCha20Poly1305, and BLAKE3. It has **not** undergone an independent third-party cryptographic audit or FIPS 140-3 module certification. For the formal auditor-facing attacker matrix, see [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Reporting a Vulnerability
 
@@ -54,7 +54,7 @@ Only the latest release is supported with security fixes. The wire protocol is n
 
 Current measures (no third-party audit yet):
 
-- **Fuzzing:** `fuzz/` contains libFuzzer targets for wire, discovery, blocklist, cert, and roster parsers, run as smoke tests in CI on every push. Longer campaigns are run manually before releases.
+- **Fuzzing:** `fuzz/` contains libFuzzer targets for wire, wire v2 packets/reassembler, discovery, blocklist, cert, roster (including v2 routes/ACLs), ACL packet parser, and compact `zw://e/` enroll URI parser. CI runs 10s smoke tests per PR, `.github/workflows/fuzz-nightly.yml` runs 60s nightly campaigns, and `fuzz/oss-fuzz/` provides a ready-to-submit Google OSS-Fuzz template.
 - **Specification and vectors:** `SPEC.md` documents the wire format; `crates/zeroweft-core/tests/vectors.rs` pins deterministic test vectors so independent implementations can verify compatibility.
 - **CI gates:** Three-OS test/lint, `cargo audit` (plus the audit-ignore expiry check below, once its workflow step is added), and fuzz smoke must pass before merge.
 - **Release integrity:** Release archives and `SHA256SUMS.txt` are signed in `.github/workflows/release.yml` using Sigstore keyless `cosign` (`.bundle` files). Verify with:

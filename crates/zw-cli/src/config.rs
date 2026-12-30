@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
+use zeroize::Zeroize;
 use zeroweft_core::{
     derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519, DelegationCert,
     Identity, NodeCert, NodeId, RosterMeta, RosterPage, SignedBlocklist,
@@ -22,7 +23,7 @@ pub struct FileConfig {
     pub discovery: DiscoveryConfig,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     #[serde(default)]
@@ -44,6 +45,36 @@ pub struct DiscoveryConfig {
     pub node_cert_path: Option<PathBuf>,
     pub delegation_path: Option<PathBuf>,
     pub roster_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for DiscoveryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveryConfig")
+            .field("dht", &self.dht)
+            .field("nostr_relays", &self.nostr_relays)
+            .field(
+                "network_secret",
+                &self.network_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("network_epoch", &self.network_epoch)
+            .field("relay_url", &self.relay_url)
+            .field("enable_peer_relay", &self.enable_peer_relay)
+            .field("admin_pubkey", &self.admin_pubkey)
+            .field("blocklist_path", &self.blocklist_path)
+            .field("max_blocklist_age_secs", &self.max_blocklist_age_secs)
+            .field("node_cert_path", &self.node_cert_path)
+            .field("delegation_path", &self.delegation_path)
+            .field("roster_path", &self.roster_path)
+            .finish()
+    }
+}
+
+impl Drop for DiscoveryConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.network_secret {
+            s.zeroize();
+        }
+    }
 }
 
 /// Manual `Default` so a missing `[discovery]` section gets the same
@@ -78,7 +109,7 @@ fn default_max_blocklist_age_secs() -> u64 {
     DEFAULT_MAX_BLOCKLIST_AGE_SECS
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     pub name: Option<String>,
@@ -91,6 +122,32 @@ pub struct InterfaceConfig {
     pub mtu: u16,
     #[serde(default)]
     pub accept_routes: bool,
+}
+
+impl std::fmt::Debug for InterfaceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InterfaceConfig")
+            .field("name", &self.name)
+            .field("private_key", &"<redacted>")
+            .field(
+                "x25519_private_key",
+                &self.x25519_private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("address", &self.address)
+            .field("listen_port", &self.listen_port)
+            .field("mtu", &self.mtu)
+            .field("accept_routes", &self.accept_routes)
+            .finish()
+    }
+}
+
+impl Drop for InterfaceConfig {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+        if let Some(ref mut s) = self.x25519_private_key {
+            s.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

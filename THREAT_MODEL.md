@@ -1,0 +1,107 @@
+# zeroweft Threat Model
+
+This document is an engineering-grade threat model for external security review of `zeroweft`. It maps 7 concrete attacker classes to their assumed capabilities, security guarantees, exact enforcement sites in the repository, and explicit non-goals.
+
+> **Status:** `zeroweft` has **not** undergone an independent third-party cryptographic audit or FIPS 140-3 certification. All four workspace crates compile with `#![forbid(unsafe_code)]`.
+
+## Trust Boundaries & Key Hierarchy
+
+- **Node identity (`Identity`):** One Ed25519 signing keypair per node; its public key is the 32-byte `NodeId`. Static X25519 keys are derived via `derive_x25519_secret_from_ed25519` / `derive_x25519_public_from_ed25519`. Virtual IPs are derived deterministically via `derive_node_ipv4` (`100.64.0.0/10`) and `derive_node_ipv6` (`fd7a::/16`).
+- **Admin trust anchor (`admin_pubkey`):** Optional offline Ed25519 key signing `NodeCert`, `DelegationCert`, `SignedBlocklist`, and paged `SignedRoster` (`type = 2` and `type = 3`).
+- **Network secret (`network_secret`, `network_epoch`):** Optional 32-byte shared secret used to AEAD-seal `PeerAnnouncement` records and blind Nostr `d`/`t` tags.
+
+## Attacker Class Matrix
+
+### 1. Passive Network Observer (Harvest Now, Decrypt Later — HNDL)
+
+- **Assumed capabilities:** Full passive capture of all UDP tunnel packets, STUN/DHT/Nostr traffic, and WebSocket relay frames indefinitely, plus a future cryptographically relevant quantum computer (CRQC).
+- **Security guarantees:** Data-plane session keys are derived from a hybrid `X25519 + ML-KEM-768` handshake bound to static-static X25519 DH and the full handshake transcript (`suite_id || init_body || resp_body`). Breaking X25519 alone does not recover `send_key`/`recv_key`.
+- **Exact code enforcement:**
+  - `crates/zeroweft-core/src/crypto.rs`: `HybridSecrets`, `SessionKeys::derive` (`BLAKE3` derive_key `"zeroweft-v2-session-keys"`), `ChaCha20Poly1305` AEAD with 96-bit counter nonce (`counter_nonce`).
+  - `crates/zeroweft-core/src/session.rs`: `SessionEngine::initiate_handshake_inner`, `handle_hs_init_at`, `handle_hs_resp`.
+  - `crates/zeroweft-net/src/discovery.rs`: `seal_announcement_with_epoch`, `open_announcement_with_epoch`, `blinded_d_tag_with_epoch`.
+- **Explicit non-goals / residual risks:** Packet sizes, inter-packet timing, burst patterns, and connection metadata (IP:port) are not obfuscated (no cover traffic or constant-rate padding).
+
+### 2. Active On-Path MITM / Spoofing / Amplification Attacker
+
+- **Assumed capabilities:** Can inject, drop, reorder, replay, or spoof source IPs of UDP datagrams between peers and flood handshake endpoints.
+- **Security guarantees:**
+  - Handshake messages are Ed25519-signed over domain-separated transcripts binding `suite_id` and recipient `NodeId`; unknown/invalid `MAC1` packets are silently dropped before asymmetric crypto.
+  - Under load (`cookie_load_threshold`), `CookieGuard` issues stateless `CookieReply` (`0x04`) cookies bound to `(src_ip, receiver_index)`; initiators retry with `mac2`.
+  - `HS_INIT` enforces a pre-signature monotonic nanosecond timestamp floor (`last_hs_ts`, persisted across restarts) and rejects far-future timestamps (`MAX_HS_FUTURE_SKEW_NS`).
+  - Data frames use a 64-bit sliding anti-replay window checked before AEAD decryption and committed only after authentication succeeds.
+  - Cryptokey routing enforces `allowed_ips` source-IP verification before writing decrypted L3 packets to TUN.
+- **Exact code enforcement:**
+  - `crates/zeroweft-core/src/crypto.rs`: `compute_mac1`, `verify_mac1`, `CookieGuard`, `compute_mac2`, `verify_mac2`, `init_signature_payload`, `resp_signature_payload`.
+  - `crates/zeroweft-core/src/session.rs`: `SessionEngine::handle_hs_init_at`, `handle_hs_resp`, `receive_packet`.
+  - `crates/zeroweft-core/src/replay.rs`: `ReplayWindow`.
+  - `crates/zeroweft-net/src/tunnel/mod.rs`: `handle_tun_packet`, `apply_outcome`, `ip_chunk_rates`.
+  - `crates/zeroweft-net/src/tunnel/handshake.rs`: `handle_handshake_chunk`, `handle_cookie_reply`.
+  - `crates/zeroweft-net/src/peer.rs`: `PeerEntry::allows_ip`, `PeerTable::route_by_dst_ip`.
+- **Explicit non-goals / residual risks:** Active attackers can still perform denial-of-service by dropping packets or saturating host network bandwidth.
+
+### 3. Compromised / Malicious Blind WebSocket Relay or Peer-Relay
+
+- **Assumed capabilities:** Full control over a `zw relay` server or a relaying peer (`enable_peer_relay = true`), including reading, dropping, reordering, delaying, duplicating, or injecting relay frames.
+- **Security guarantees:**
+  - Relays see only opaque inner zeroweft packets and cannot decrypt handshake secrets or L3 payloads (end-to-end PQ session runs between endpoints).
+  - `0x06` `PeerRelay` envelopes enforce a strict 1-hop rule (nested `0x06` frames are dropped), per-sender packet/byte quotas (`MAX_RELAY_PACKETS_PER_PEER_PER_SEC`, `MAX_RELAY_BYTES_PER_PEER_PER_SEC`), and a 16-byte BLAKE3 keyed session MAC verified in constant time **before** quota accounting or forwarding.
+- **Exact code enforcement:**
+  - `crates/zeroweft-net/src/relay.rs`: `RelayServer`, `RelayClient`.
+  - `crates/zeroweft-net/src/tunnel/relay_io.rs`: `handle_peer_relay_packet`, `send_relayed`, `allow_relay_forward`.
+  - `crates/zeroweft-core/src/crypto.rs`: `SessionKeys::compute_peer_relay_tag`, `SessionKeys::verify_peer_relay_tag` (`"zeroweft-v2-peer-relay-auth"`).
+  - `crates/zeroweft-core/src/wire.rs`: `PEER_RELAY_TAG_LEN`, `PEER_RELAY_HEADER_LEN`.
+- **Explicit non-goals / residual risks:** A malicious relay can drop traffic, log endpoint IP/timing metadata, or observe peer communication graphs.
+
+### 4. Compromised / Malicious Nostr Relay or Mainline DHT Node
+
+- **Assumed capabilities:** Can store, censor, withhold, replay old records, or return forged/malicious candidate addresses (including SSRF targets like `127.0.0.1`, `0.0.0.0`, multicast, or broadcast).
+- **Security guarantees:**
+  - Every `PeerAnnouncement` is Ed25519-signed by the peer's `NodeId` (covering `version`, `timestamp`, `addrs`, and optional `can_relay` flag byte `0x01`).
+  - When `network_secret` is configured, announcements are sealed inside `ChaCha20Poly1305` scoped to `network_epoch`, and Nostr `d`/`t` tags are blinded with `blake3::keyed_hash`.
+  - Lookups enforce announcement freshness (`is_announcement_fresh`), monotonic timestamp ordering, and SSRF candidate filtering (`is_allowed_candidate`).
+- **Exact code enforcement:**
+  - `crates/zeroweft-net/src/discovery.rs`: `PeerAnnouncement::verify`, `seal_announcement_with_epoch`, `open_announcement_with_epoch`, `blinded_d_tag_with_epoch`, `NostrDiscovery`, `DhtDiscovery`, `MultiDiscovery`.
+  - `crates/zeroweft-net/src/tunnel/maintenance.rs`: `is_allowed_candidate`, `handle_maint_event` (`MaintEvent::LookupResult`).
+  - `crates/zeroweft-net/src/tunnel/mod.rs`: `is_announcement_fresh`.
+- **Explicit non-goals / residual risks:** Discovery providers can still censor records (mitigated partially by `MultiDiscovery` across DHT + multiple Nostr relays) and observe publisher/requester source IPs.
+
+### 5. Revoked or Expired Member (Offline & Online Revocation)
+
+- **Assumed capabilities:** Possesses a valid former `NodeId` and historical `NodeCert` or cached endpoint, and attempts to reconnect or remain connected after revocation or certificate expiry.
+- **Security guarantees:**
+  - `SignedBlocklist` uses monotonic `version` anti-rollback checking (`BlocklistState`); applying a newer blocklist immediately tears down active sessions and blocks future handshakes (even via cached endpoints).
+  - `NodeCert::verify` enforces admin signature and expiry with symmetric `CLOCK_SKEW_ALLOWANCE_SECS` (`300s`).
+  - `RosterVerifier` enforces admin signatures, completeness, duplicate rejection, and persisted monotonic `last_roster_version` anti-rollback.
+- **Exact code enforcement:**
+  - `crates/zeroweft-core/src/blocklist.rs`: `SignedBlocklist`, `BlocklistState`, `BlocklistGossipReassembler`.
+  - `crates/zeroweft-core/src/cert.rs`: `NodeCert::verify`, `CLOCK_SKEW_ALLOWANCE_SECS`.
+  - `crates/zeroweft-core/src/roster.rs`: `RosterVerifier`, `RosterGossipReassembler`.
+  - `crates/zeroweft-net/src/tunnel/gossip.rs`: `gossip_blocklist`, `gossip_roster`, `handle_gossip_payload`.
+  - `crates/zeroweft-net/src/peer.rs`: `PeerTable::revoke_peer`.
+- **Explicit non-goals / residual risks:** An isolated node that has not yet received a newer blocklist via file copy or gossip will continue trusting a revoked peer until updated.
+
+### 6. Local Disk Attacker / Stolen `node.toml`
+
+- **Assumed capabilities:** Unprivileged co-tenant user on a shared Unix host, or an attacker who obtains a copy of `node.toml`.
+- **Security guarantees:**
+  - *Protected (co-tenant OS user):* `zw-cli` writes `node.toml` with mode `0600` on Unix and refuses to load configs with group/other permission bits (`mode & 0o077 != 0`). Unix IPC socket is bound with mode `0600` and refuses to unlink non-socket files.
+  - *Protected (memory/logs):* Secret types implement `ZeroizeOnDrop` / `Drop` zeroization and redacted `fmt::Debug` (`"<redacted>"`).
+- **Exact code enforcement:**
+  - `crates/zw-cli/src/config.rs`: `InterfaceConfig` (`Debug` + `Drop`), `DiscoveryConfig` (`Debug` + `Drop`), Unix `0600` check.
+  - `crates/zeroweft-core/src/crypto.rs`: `Identity`, `CookieGuard`, `HybridSecrets`, `SessionKeys` (`ZeroizeOnDrop` + redacted `Debug`).
+  - `crates/zeroweft-core/src/session.rs`: `PendingHandshake` (redacted `Debug`).
+  - `crates/zeroweft-net/src/telemetry.rs`: `bind_ipc_listener`.
+- **Explicit non-goals / residual risks:** A root attacker or anyone who steals `node.toml` plaintext gets that node's static Ed25519 private key and `network_secret`; recovery requires revoking the node via `SignedBlocklist` and rotating `network_epoch` / `network_secret`.
+
+### 7. Rogue or Compromised `DelegationCert` Issuer
+
+- **Assumed capabilities:** Obtains a `zw://e/...` enrollment URI or compromises the ephemeral enrollment key inside it.
+- **Security guarantees:**
+  - `DelegationCert` binds a pre-chosen display name and random 128-bit `delegation_id`, limits issuance to a short window (typically `ENROLL_TTL_SECS = 900` = 15 min, plus symmetric `300s` clock skew), and caps the resulting `NodeCert` lifetime at `MAX_DELEGATED_CERT_LIFETIME_SECS` (7 days).
+  - First-claim-wins: `ZWCLAIM1` gossip records the first claiming `NodeId` per `delegation_id` (persisted in `EndpointCache`, bounded to `MAX_ENROLL_CLAIMS = 256`); later conflicting claimants dynamically admitted under that `delegation_id` are revoked.
+- **Exact code enforcement:**
+  - `crates/zeroweft-core/src/cert.rs`: `DelegationCert::verify`, `NodeCert::verify_delegated`, `MAX_DELEGATED_CERT_LIFETIME_SECS`.
+  - `crates/zeroweft-net/src/tunnel/gossip.rs`: `record_enroll_claim`, `gossip_enroll_claims`, `handle_gossip_payload`.
+  - `crates/zeroweft-net/src/cache.rs`: `EndpointCache::record_enroll_claim`.
+- **Explicit non-goals / residual risks:** A `zw://e/...` URI is a bearer credential during its issuance window; if intercepted before the legitimate user claims it, the interceptor can claim that single named slot until revoked by the admin. Compromise of the *offline admin private key* itself is out of scope and requires rotating `admin_pubkey` out-of-band on every node.

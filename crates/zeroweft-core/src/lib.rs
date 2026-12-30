@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure, zero-I/O cryptographic state machine for zeroweft.
 
 pub mod blocklist;

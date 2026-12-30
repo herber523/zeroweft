@@ -74,6 +74,16 @@ pub struct Identity {
     x25519_secret: X25519StaticSecret,
 }
 
+impl core::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Identity")
+            .field("node_id", &self.node_id())
+            .field("signing_key", &"<redacted>")
+            .field("x25519_secret", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Identity {
     /// Generates a fresh random Ed25519 identity and derives its static X25519 key
     /// consistently with [`Identity::from_ed25519_bytes`].
@@ -211,9 +221,19 @@ pub fn verify_mac2(cookie: &[u8; 16], body: &[u8], mac2: &[u8; MAC1_LEN]) -> boo
 const COOKIE_ROTATION_MS: u64 = 120_000;
 
 /// Rotating-secret stateless cookie generator/verifier for DoS protection under load.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct CookieGuard {
     secret: [u8; 32],
     last_rotated_ms: u64,
+}
+
+impl core::fmt::Debug for CookieGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CookieGuard")
+            .field("secret", &"<redacted>")
+            .field("last_rotated_ms", &self.last_rotated_ms)
+            .finish()
+    }
 }
 
 impl CookieGuard {
@@ -304,6 +324,16 @@ pub struct HybridSecrets {
     pub mlkem_shared: [u8; 32],
 }
 
+impl core::fmt::Debug for HybridSecrets {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HybridSecrets")
+            .field("x25519_ephemeral", &"<redacted>")
+            .field("x25519_static", &"<redacted>")
+            .field("mlkem_shared", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Symmetric session keys derived from hybrid X25519 + ML-KEM-768 handshake.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
@@ -312,6 +342,18 @@ pub struct SessionKeys {
     send_key: [u8; 32],
     recv_key: [u8; 32],
     pub send_counter: u64,
+}
+
+impl core::fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SessionKeys")
+            .field("local_index", &self.local_index)
+            .field("remote_index", &self.remote_index)
+            .field("send_key", &"<redacted>")
+            .field("recv_key", &"<redacted>")
+            .field("send_counter", &self.send_counter)
+            .finish()
+    }
 }
 
 impl SessionKeys {

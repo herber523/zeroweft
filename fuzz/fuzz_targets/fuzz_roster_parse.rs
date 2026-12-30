@@ -9,6 +9,13 @@ use zeroweft_core::{
 fuzz_target!(|data: &[u8]| {
     let _ = RosterMeta::decode(data);
     let _ = RosterPage::decode(data);
+    // Explicitly hit RosterPage v2 (type = 3, routes + ACLs) parsing path.
+    if !data.is_empty() {
+        let mut v2 = Vec::with_capacity(data.len());
+        v2.push(3u8);
+        v2.extend_from_slice(&data[1..]);
+        let _ = RosterPage::decode(&v2);
+    }
     // Exercise the gossip reassembler with attacker-controlled payloads,
     // including correctly-prefixed frames.
     let mut reassembler = RosterGossipReassembler::default();
