@@ -15,7 +15,7 @@ use crate::commands::{
 };
 use crate::config::{
     check_ipv4_collisions, decode_key32, load_config, parse_identity, parse_network_secret,
-    parse_peers, resolve_addresses, resolve_config_path, set_private_permissions,
+    parse_peers, resolve_addresses, resolve_config_path, set_private_permissions, toml_string,
 };
 
 pub fn cmd_init(
@@ -118,12 +118,25 @@ fn cmd_init_inner(
     }
 
     let admin_line = match &admin {
-        Some(admin) => format!("admin_pubkey = \"{}\"\n", hex::encode(admin.node_id())),
+        Some(admin) => format!(
+            "admin_pubkey = {}\n",
+            toml_string(&hex::encode(admin.node_id()))
+        ),
         None => String::new(),
     };
+    let relays = [
+        "wss://relay.damus.io",
+        "wss://nos.lol",
+        "wss://relay.primal.net",
+    ]
+    .iter()
+    .map(|r| toml_string(r))
+    .collect::<Vec<_>>()
+    .join(", ");
     let content = format!(
-        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnostr_relays = [\"wss://relay.damus.io\", \"wss://nos.lol\", \"wss://relay.primal.net\"]\nnetwork_secret = \"{secret_hex}\"\n{admin_line}",
-        hex::encode(identity.ed25519_secret_bytes())
+        "[interface]\nprivate_key = {}\n\n[discovery]\ndht = true\nnostr_relays = [{relays}]\nnetwork_secret = {}\n{admin_line}",
+        toml_string(&hex::encode(identity.ed25519_secret_bytes())),
+        toml_string(&secret_hex)
     );
     fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     set_private_permissions(&path)?;
@@ -561,17 +574,17 @@ pub fn cmd_keygen() {
     println!("# zeroweft minimal config (keep private_key secret!)");
     println!("[interface]");
     println!(
-        "private_key = \"{}\"",
-        hex::encode(identity.ed25519_secret_bytes())
+        "private_key = {}",
+        toml_string(&hex::encode(identity.ed25519_secret_bytes()))
     );
     println!("# Optional overrides:");
-    println!("# address = [\"{ipv4}/10\"]");
+    println!("# address = [{}]", toml_string(&format!("{ipv4}/10")));
     println!("# listen_port = 51877");
     println!("# mtu = 1280");
     println!();
     println!("# Share this NodeID with peers:");
-    println!("# public_key = \"{}\"", hex::encode(node_id));
-    println!("# derived_ipv4 = \"{ipv4}\"");
+    println!("# public_key = {}", toml_string(&hex::encode(node_id)));
+    println!("# derived_ipv4 = {}", toml_string(&ipv4.to_string()));
     println!();
     println!("[discovery]");
     println!("dht = true");
@@ -585,8 +598,8 @@ mod tests {
     fn sample_config() -> String {
         let id = Identity::generate(&mut OsRng);
         format!(
-            "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\n",
-            hex::encode(id.ed25519_secret_bytes())
+            "[interface]\nprivate_key = {}\n\n[discovery]\ndht = true\n",
+            toml_string(&hex::encode(id.ed25519_secret_bytes()))
         )
     }
 

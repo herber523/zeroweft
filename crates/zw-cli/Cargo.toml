@@ -22,3 +22,6 @@ toml_edit.workspace = true
 zeroweft-core.workspace = true
 zeroweft-net.workspace = true
 zeroweft-tun.workspace = true
+
+[dev-dependencies]
+toml_edit.workspace = true

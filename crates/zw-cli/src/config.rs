@@ -108,6 +108,18 @@ pub struct PeerFileConfig {
     pub acl_rules: Vec<AclRule>,
 }
 
+/// Render `s` as a TOML basic string (quoted and escaped), via `toml_edit`
+/// serialization.
+///
+/// This is the ONLY way string values (paths, names, keys) may be spliced
+/// into hand-built TOML text. Interpolating a raw value between quotes
+/// breaks on Windows paths (`C:\Users\...` — TOML parses `\U` as an
+/// invalid unicode escape) and lets quotes/newlines inject extra config.
+/// That bug class has bitten twice; do not hand-quote TOML strings.
+pub(crate) fn toml_string(s: &str) -> String {
+    toml_edit::Value::from(s).to_string()
+}
+
 fn default_mtu() -> u16 {
     DEFAULT_MTU
 }
@@ -460,8 +472,11 @@ mod tests {
     #[test]
     fn max_blocklist_age_defaults_to_seven_days_and_zero_disables() {
         let key = hex::encode([0x11u8; 32]);
-        let defaulted: FileConfig =
-            toml::from_str(&format!("[interface]\nprivate_key = \"{key}\"\n")).unwrap();
+        let defaulted: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n",
+            toml_string(&key)
+        ))
+        .unwrap();
         assert_eq!(
             defaulted.discovery.max_blocklist_age_secs,
             DEFAULT_MAX_BLOCKLIST_AGE_SECS
@@ -469,7 +484,8 @@ mod tests {
         assert_eq!(DEFAULT_MAX_BLOCKLIST_AGE_SECS, 604_800);
 
         let disabled: FileConfig = toml::from_str(&format!(
-            "[interface]\nprivate_key = \"{key}\"\n[discovery]\nmax_blocklist_age_secs = 0\n"
+            "[interface]\nprivate_key = {}\n[discovery]\nmax_blocklist_age_secs = 0\n",
+            toml_string(&key)
         ))
         .unwrap();
         assert_eq!(disabled.discovery.max_blocklist_age_secs, 0);
@@ -479,19 +495,55 @@ mod tests {
     fn deny_unknown_fields_rejects_typos_in_all_sections() {
         let key = hex::encode([0x11u8; 32]);
 
-        let top_level = format!("[interface]\nprivate_key = \"{key}\"\n[bogus]\nfoo = 1\n");
+        let top_level = format!(
+            "[interface]\nprivate_key = {}\n[bogus]\nfoo = 1\n",
+            toml_string(&key)
+        );
         assert!(toml::from_str::<FileConfig>(&top_level).is_err());
 
-        let iface = format!("[interface]\nprivate_key = \"{key}\"\nlistn_port = 51877\n");
+        let iface = format!(
+            "[interface]\nprivate_key = {}\nlistn_port = 51877\n",
+            toml_string(&key)
+        );
         assert!(toml::from_str::<FileConfig>(&iface).is_err());
 
-        let discovery =
-            format!("[interface]\nprivate_key = \"{key}\"\n[discovery]\nunknown_key = true\n");
+        let discovery = format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nunknown_key = true\n",
+            toml_string(&key)
+        );
         assert!(toml::from_str::<FileConfig>(&discovery).is_err());
 
         let peer = format!(
-            "[interface]\nprivate_key = \"{key}\"\n[[peer]]\npublic_key = \"{key}\"\nendpont = \"127.0.0.1:1234\"\n"
+            "[interface]\nprivate_key = {}\n[[peer]]\npublic_key = {}\nendpont = \"127.0.0.1:1234\"\n",
+            toml_string(&key),
+            toml_string(&key)
         );
         assert!(toml::from_str::<FileConfig>(&peer).is_err());
+    }
+
+    #[test]
+    fn toml_string_round_trips_windows_paths_and_special_chars() {
+        // Regression: a Windows path spliced raw into TOML between quotes
+        // fails to parse (`\U` is an invalid unicode escape). This bit the
+        // doctor tests on Windows CI; toml_string must round-trip it.
+        let key = hex::encode([0x11u8; 32]);
+        for raw_path in [
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\zw-doctor\blocklist.bin",
+            r#"C:\Users\a "quoted" dir\blocklist.bin"#,
+            "/tmp/my \"dir\" [1]\nnode-cert.bin",
+        ] {
+            let raw = format!(
+                "[interface]\nprivate_key = {}\n[discovery]\nblocklist_path = {}\n",
+                toml_string(&key),
+                toml_string(raw_path)
+            );
+            let parsed: FileConfig = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("TOML must parse for {raw_path:?}: {e}\n{raw}"));
+            assert_eq!(
+                parsed.discovery.blocklist_path.as_deref(),
+                Some(std::path::Path::new(raw_path)),
+                "path must round-trip exactly: {raw_path:?}"
+            );
+        }
     }
 }

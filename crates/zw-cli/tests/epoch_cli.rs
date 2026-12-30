@@ -56,7 +56,10 @@ fn epoch_rotate_and_apply_across_nodes() {
     assert!(out.status.success(), "member init: {:?}", out);
     // Point the member at the admin (discovery is the last section).
     let mut member_raw = std::fs::read_to_string(&member_cfg).unwrap();
-    member_raw.push_str(&format!("admin_pubkey = \"{admin_node_id}\"\n"));
+    member_raw.push_str(&format!(
+        "admin_pubkey = {}\n",
+        toml_edit::Value::from(admin_node_id.as_str())
+    ));
     std::fs::write(&member_cfg, member_raw).unwrap();
     #[cfg(unix)]
     {

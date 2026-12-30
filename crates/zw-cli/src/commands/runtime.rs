@@ -719,6 +719,7 @@ fn doctor_security_lines(cfg: &FileConfig, now: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::toml_string;
     use zeroweft_core::{Identity, SignedBlocklist};
 
     fn cfg_from_toml(raw: &str) -> FileConfig {
@@ -738,11 +739,11 @@ mod tests {
         std::fs::write(&bl_path, stale.encode()).unwrap();
 
         let cfg = cfg_from_toml(&format!(
-            "[interface]\nprivate_key = \"{}\"\n[discovery]\nadmin_pubkey = \"{}\"\nblocklist_path = \"{}\"\n[[peer]]\npublic_key = \"{}\"\nname = \"laptop\"\n",
-            hex::encode(admin.ed25519_secret_bytes()),
-            hex::encode(admin.node_id()),
-            bl_path.display(),
-            hex::encode(peer.node_id()),
+            "[interface]\nprivate_key = {}\n[discovery]\nadmin_pubkey = {}\nblocklist_path = {}\n[[peer]]\npublic_key = {}\nname = \"laptop\"\n",
+            toml_string(&hex::encode(admin.ed25519_secret_bytes())),
+            toml_string(&hex::encode(admin.node_id())),
+            toml_string(&bl_path.display().to_string()),
+            toml_string(&hex::encode(peer.node_id())),
         ));
         let lines = doctor_security_lines(&cfg, now);
         let joined = lines.join("\n");
@@ -769,11 +770,11 @@ mod tests {
         std::fs::write(&bl_path, fresh.encode()).unwrap();
 
         let cfg = cfg_from_toml(&format!(
-            "[interface]\nprivate_key = \"{}\"\n[discovery]\nadmin_pubkey = \"{}\"\nblocklist_path = \"{}\"\n[[peer]]\npublic_key = \"{}\"\nacl_rules = [{{ proto = \"tcp\", port = 22, allow = true }}]\n",
-            hex::encode(node.ed25519_secret_bytes()),
-            hex::encode(admin.node_id()),
-            bl_path.display(),
-            hex::encode(peer.node_id()),
+            "[interface]\nprivate_key = {}\n[discovery]\nadmin_pubkey = {}\nblocklist_path = {}\n[[peer]]\npublic_key = {}\nacl_rules = [{{ proto = \"tcp\", port = 22, allow = true }}]\n",
+            toml_string(&hex::encode(node.ed25519_secret_bytes())),
+            toml_string(&hex::encode(admin.node_id())),
+            toml_string(&bl_path.display().to_string()),
+            toml_string(&hex::encode(peer.node_id())),
         ));
         let lines = doctor_security_lines(&cfg, now);
         let joined = lines.join("\n");
