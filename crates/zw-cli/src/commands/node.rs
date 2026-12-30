@@ -89,8 +89,9 @@ fn cmd_init_inner(
     };
     let secret_hex = hex::encode(secret);
 
-    let generated = Identity::generate(&mut OsRng);
-    let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    // Identity::generate derives the X25519 key consistently with
+    // from_ed25519_bytes, so no round-trip reconstruction is needed.
+    let identity = Identity::generate(&mut OsRng);
     let node_id = identity.node_id();
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
@@ -98,10 +99,9 @@ fn cmd_init_inner(
     // Separate-admin mode: an independent admin identity whose private key
     // is written beside the config (mode 0600) for the operator to move
     // offline; only its public key lands in the config.
-    let admin = admin_key_path.as_ref().map(|_| {
-        let generated = Identity::generate(&mut OsRng);
-        Identity::from_ed25519_bytes(generated.ed25519_secret_bytes())
-    });
+    let admin = admin_key_path
+        .as_ref()
+        .map(|_| Identity::generate(&mut OsRng));
     if let (Some(dest), Some(admin)) = (&admin_key_path, &admin) {
         let mut hex_key = hex::encode(admin.ed25519_secret_bytes());
         hex_key.push('\n');
@@ -550,8 +550,9 @@ pub fn cmd_join(
 }
 
 pub fn cmd_keygen() {
-    let generated = Identity::generate(&mut OsRng);
-    let identity = Identity::from_ed25519_bytes(generated.ed25519_secret_bytes());
+    // Identity::generate derives the X25519 key consistently with
+    // from_ed25519_bytes, so no round-trip reconstruction is needed.
+    let identity = Identity::generate(&mut OsRng);
     let node_id = identity.node_id();
     let ipv4 = derive_node_ipv4(&node_id);
 

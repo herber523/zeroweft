@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -113,11 +115,7 @@ async fn blocklist_blocks_cached_endpoint_and_drops_active_session() {
     let addr_b = sock_b.local_addr().unwrap();
 
     // Seed a cached Tier 0 endpoint for B.
-    let cache_dir = std::env::temp_dir().join(format!(
-        "zeroweft-bl-{}-{}",
-        std::process::id(),
-        addr_a.port()
-    ));
+    let cache_dir = common::temp_dir(&format!("bl-{}", addr_a.port()));
     let cache_a = cache_dir.join("a.endpoints");
     let mut cache = EndpointCache::new();
     cache.set(node_b, addr_b);

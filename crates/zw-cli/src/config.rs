@@ -445,6 +445,16 @@ pub fn check_ipv4_collisions(local_addrs: &[IpNet], peers: &[PeerSpec]) -> Resul
     Ok(())
 }
 
+/// Fresh, empty temp directory for unit tests, unique to this process
+/// and `name`. Any previous contents are removed.
+#[cfg(test)]
+pub(crate) fn test_temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zeroweft-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

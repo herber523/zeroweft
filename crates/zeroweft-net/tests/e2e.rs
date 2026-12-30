@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -45,11 +47,7 @@ async fn e2e_udp_handshake_routing_roaming_and_shutdown() {
     let ip_a = Ipv4Addr::new(10, 77, 0, 1);
     let ip_b = Ipv4Addr::new(10, 77, 0, 2);
 
-    let cache_dir = std::env::temp_dir().join(format!(
-        "zeroweft-e2e-{}-{}",
-        std::process::id(),
-        addr_a.port()
-    ));
+    let cache_dir = common::temp_dir(&format!("e2e-{}", addr_a.port()));
     let cache_a = cache_dir.join("a.endpoints");
     let cache_b = cache_dir.join("b.endpoints");
 

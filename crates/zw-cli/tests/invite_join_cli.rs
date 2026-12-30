@@ -1,10 +1,11 @@
+mod common;
+
 use std::process::Command;
 
 #[test]
 fn invite_and_join_cli_roundtrip() {
     let bin = env!("CARGO_BIN_EXE_zw");
-    let dir = std::env::temp_dir().join(format!("zeroweft-invite-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::temp_dir("invite");
     let cfg_a = dir.join("a.toml");
     let cfg_b = dir.join("b.toml");
 
@@ -44,8 +45,7 @@ fn invite_and_join_cli_roundtrip() {
 #[test]
 fn compact_enroll_uri_roundtrip() {
     let bin = env!("CARGO_BIN_EXE_zw");
-    let dir = std::env::temp_dir().join(format!("zeroweft-enroll-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::temp_dir("enroll");
     let cfg_a = dir.join("a.toml");
     let cfg_b = dir.join("b.toml");
 

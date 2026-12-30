@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn ensure_parent_dir_creates_nested_and_tolerates_bare_filename() {
-        let dir = std::env::temp_dir().join(format!("zw-localfile-{}", std::process::id()));
+        let dir = crate::util::test_temp_path("localfile");
         let _ = std::fs::remove_dir_all(&dir);
         let nested = dir.join("a/b/file.bin");
         ensure_parent_dir(&nested).unwrap();

@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::Command;
 
 use zeroweft_core::Identity;
@@ -8,14 +10,6 @@ fn zw_paths(args: &[&Path]) -> std::process::Output {
         .args(args)
         .output()
         .unwrap()
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("zeroweft-epoch-cli-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 fn config_value(config: &Path, key: &str) -> Option<String> {
@@ -37,7 +31,7 @@ fn assert_mode_0600(path: &Path) {
 
 #[test]
 fn epoch_rotate_and_apply_across_nodes() {
-    let dir = temp_dir("rotate-apply");
+    let dir = common::temp_dir("epoch-rotate-apply");
     let admin_cfg = dir.join("admin.toml");
     let member_cfg = dir.join("member.toml");
 
@@ -124,7 +118,7 @@ fn epoch_rotate_and_apply_across_nodes() {
 
 #[test]
 fn init_separate_admin_key_and_rotate_with_it() {
-    let dir = temp_dir("separate-admin");
+    let dir = common::temp_dir("epoch-separate-admin");
     let cfg = dir.join("node.toml");
 
     let out = Command::new(env!("CARGO_BIN_EXE_zw"))

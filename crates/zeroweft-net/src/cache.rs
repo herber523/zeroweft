@@ -374,7 +374,7 @@ mod tests {
     use rand_core::OsRng;
 
     fn temp_cache_path(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("zw-cache-{tag}-{}.endpoints", std::process::id()))
+        crate::util::test_temp_path(&format!("cache-{tag}")).with_extension("endpoints")
     }
 
     #[test]

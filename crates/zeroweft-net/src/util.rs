@@ -72,6 +72,22 @@ pub fn decode_hex_array<const N: usize>(value: &str) -> Result<[u8; N], HexArray
         .map_err(|_| HexArrayError::WrongLength { expected: N, got })
 }
 
+/// Fresh, empty temp directory for unit tests, unique to this process
+/// and `name`. Any previous contents are removed.
+#[cfg(test)]
+pub(crate) fn test_temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = test_temp_path(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Temp path (not created) for unit tests that need a file/socket path.
+#[cfg(test)]
+pub(crate) fn test_temp_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("zeroweft-test-{name}-{}", std::process::id()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

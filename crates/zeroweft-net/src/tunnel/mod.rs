@@ -1398,9 +1398,7 @@ mod tests {
 
     #[tokio::test]
     async fn enroll_claims_persist_across_restart_and_block_second_claimant() {
-        let dir =
-            std::env::temp_dir().join(format!("zw-enroll-claims-persist-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::util::test_temp_dir("enroll-claims-persist");
         let cache_path = dir.join("admin.endpoints");
 
         let admin = Identity::generate(&mut OsRng);
@@ -1745,7 +1743,7 @@ mod tests {
         );
 
         // Verify accept_ipc sleeps until retry_at instead of spinning immediately.
-        let tmp = std::env::temp_dir().join(format!("zw-ipc-backoff-{}.sock", std::process::id()));
+        let tmp = crate::util::test_temp_path("ipc-backoff").with_extension("sock");
         let _ = std::fs::remove_file(&tmp);
         let listener = Some(tokio::net::UnixListener::bind(&tmp).unwrap());
         let retry_at = Instant::now() + Duration::from_millis(60);

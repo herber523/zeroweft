@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn log_rotate_and_summarize() {
-        let dir = std::env::temp_dir().join(format!("zw-eventlog-{}", std::process::id()));
+        let dir = crate::util::test_temp_dir("eventlog");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("events.jsonl");
         let mut log = EventLog::with_max_bytes(path.clone(), 200).unwrap();

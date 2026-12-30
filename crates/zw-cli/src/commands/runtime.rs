@@ -730,9 +730,7 @@ mod tests {
     fn doctor_warns_on_admin_on_node_open_acl_and_stale_blocklist() {
         let admin = Identity::generate(&mut rand_core::OsRng);
         let peer = Identity::generate(&mut rand_core::OsRng);
-        let dir = std::env::temp_dir().join(format!("zw-doctor-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::config::test_temp_dir("doctor");
         let bl_path = dir.join("blocklist.bin");
         let now = 2_000_000_000u64;
         let stale = SignedBlocklist::sign(&admin, 3, now - 8 * 86_400, Vec::new());
@@ -761,9 +759,7 @@ mod tests {
         let node = Identity::generate(&mut rand_core::OsRng);
         let admin = Identity::generate(&mut rand_core::OsRng);
         let peer = Identity::generate(&mut rand_core::OsRng);
-        let dir = std::env::temp_dir().join(format!("zw-doctor-ok-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::config::test_temp_dir("doctor-ok");
         let bl_path = dir.join("blocklist.bin");
         let now = 2_000_000_000u64;
         let fresh = SignedBlocklist::sign(&admin, 1, now - 60, Vec::new());
