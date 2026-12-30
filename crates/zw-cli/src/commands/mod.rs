@@ -56,6 +56,32 @@ pub enum HostsAction {
 }
 
 #[derive(Subcommand)]
+pub enum EpochAction {
+    /// Rotate the network secret itself (fresh random key, epoch + 1) and
+    /// write an admin-signed bundle to distribute to current members only
+    Rotate {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Output path for the signed epoch bundle (default: `epoch-<n>.bundle`
+        /// beside the config; contains the new network_secret, mode 0600)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Path to file containing the separate admin Ed25519 private key
+        /// (or `-` for stdin); required when `admin_pubkey` is not this node
+        #[arg(long)]
+        admin_key_file: Option<PathBuf>,
+    },
+    /// Apply an admin-signed epoch bundle: update network_secret/epoch in
+    /// config (restart `zw up` afterwards to switch discovery)
+    Apply {
+        /// Signed epoch bundle produced by `zw epoch rotate`
+        bundle: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum CertAction {
     /// Issue a signed NodeCert for a peer
     Issue {
@@ -353,6 +379,32 @@ pub async fn cmd_party(action: PartyAction) -> Result<(), String> {
             party::run_beacon_forwarder(peer_ips, udp_port).await
         }
     }
+}
+
+/// Writes secret material to a new file with mode `0600`, refusing to
+/// overwrite (or follow a symlink at) an existing path.
+pub(crate) fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{} already exists; refusing to overwrite secret material",
+                path.display()
+            )
+        } else {
+            format!("failed to create {}: {e}", path.display())
+        }
+    })?;
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    crate::config::set_private_permissions(path)
 }
 
 pub(crate) fn unix_now() -> u64 {

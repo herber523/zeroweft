@@ -23,7 +23,15 @@ pub const MAX_ANNOUNCEMENT_ADDRS: usize = 8;
 /// Maximum encoded size in bytes (BEP 44 mutable item payload cap).
 pub const MAX_ANNOUNCEMENT_BYTES: usize = 1000;
 
-/// Default epoch for `network_secret` rotation.
+/// Default epoch label for a freshly created network.
+///
+/// The `network_secret` itself is the epoch key material; `network_epoch`
+/// is only a monotonic version label scoping the derived discovery keys.
+/// Bumping the epoch number while keeping the same secret is NOT a
+/// rotation — anyone holding the old secret (including a revoked peer) can
+/// derive every epoch-scoped key from it. A true rotation replaces the
+/// secret with fresh random material and bumps the epoch (`zw epoch
+/// rotate`, see `zeroweft_core::SignedEpochKey`).
 pub const DEFAULT_NETWORK_EPOCH: u32 = 1;
 
 /// Optional trailing flags byte bit indicating this peer enables `0x06` PeerRelay forwarding.
@@ -39,6 +47,18 @@ const ENVELOPE_KEY_CONTEXT: &str = "zeroweft-announce-aead-v1";
 const EPOCH_KEY_CONTEXT: &str = "zeroweft-network-epoch-v1";
 
 /// Derives an epoch-scoped secret from `(network_secret, network_epoch)`.
+///
+/// This derivation is deterministic: the epoch number alone provides no
+/// secrecy against holders of `network_secret`. Revoking a peer's discovery
+/// access requires rotating the secret itself to fresh random material
+/// (`zw epoch rotate`) and distributing it only to current members.
+///
+/// Discovery backends capture `(network_secret, network_epoch)` at
+/// construction time, so a rotated secret only takes effect after the node
+/// updates its config and restarts (rebuilding discovery). Until every
+/// member has restarted on the new secret, discovery is partitioned between
+/// old- and new-epoch nodes; established sessions and known endpoints are
+/// unaffected because session keys do not depend on the network secret.
 pub fn derive_epoch_secret(network_secret: &[u8; 32], network_epoch: u32) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key(EPOCH_KEY_CONTEXT);
     h.update(network_secret);

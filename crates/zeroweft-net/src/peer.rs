@@ -256,6 +256,17 @@ impl PeerTable {
             let Some(x25519_public) = derive_x25519_public_from_ed25519(&entry.node_id) else {
                 continue;
             };
+            // Same derived-IPv4 collision guard as `add_dynamic`: a roster
+            // entry whose /32 collides with the local node or an existing
+            // peer is skipped rather than creating ambiguous routing.
+            if self.derived_ipv4_collides(&entry.node_id) {
+                tracing::warn!(
+                    peer = %hex::encode(&entry.node_id[..4]),
+                    ipv4 = %derive_node_ipv4(&entry.node_id),
+                    "skipping roster peer: derived IPv4 collision"
+                );
+                continue;
+            }
             let ipv4 = derive_node_ipv4(&entry.node_id);
             let ipv6 = derive_node_ipv6(&entry.node_id);
             let mut allowed_ips =
@@ -335,10 +346,39 @@ impl PeerTable {
         self.index_map.retain(|_, id| id != node_id);
     }
 
+    /// Returns `true` if `node_id`'s deterministic IPv4 address collides
+    /// with the local node's or an existing peer's derived IPv4.
+    ///
+    /// The derived address has only ~22 bits of entropy (100.64.0.0/10-style
+    /// CGNAT space), so collisions between distinct NodeIds are expected at
+    /// birthday scale (~2^11 nodes) and can be ground deliberately. Two
+    /// peers sharing one derived /32 would make L3 routing and source-IP
+    /// checks ambiguous, so dynamic admission must reject the newcomer
+    /// (first admitted wins; the existing peer keeps its address).
+    fn derived_ipv4_collides(&self, node_id: &NodeId) -> bool {
+        let ipv4 = derive_node_ipv4(node_id);
+        if ipv4 == derive_node_ipv4(&self.local_identity.node_id()) {
+            return true;
+        }
+        self.peers
+            .keys()
+            .any(|existing| existing != node_id && derive_node_ipv4(existing) == ipv4)
+    }
+
     /// Dynamically add a peer admitted via a verified NodeCert presentation.
-    /// Returns false if already present, peer cap is reached, or the NodeId is not a valid Ed25519 key.
+    /// Returns false if already present, peer cap is reached, the NodeId is
+    /// not a valid Ed25519 key, or its derived IPv4 collides with the local
+    /// node's or an existing peer's (see `derived_ipv4_collides`).
     pub fn add_dynamic(&mut self, node_id: NodeId, endpoint: Option<SocketAddr>) -> bool {
         if self.peers.contains_key(&node_id) || self.peers.len() >= MAX_DYNAMIC_PEERS {
+            return false;
+        }
+        if self.derived_ipv4_collides(&node_id) {
+            tracing::warn!(
+                peer = %hex::encode(&node_id[..4]),
+                ipv4 = %derive_node_ipv4(&node_id),
+                "rejecting dynamic peer: derived IPv4 collision"
+            );
             return false;
         }
         let Some(x25519_public) = derive_x25519_public_from_ed25519(&node_id) else {
@@ -485,5 +525,66 @@ mod tests {
             opt_in_table.route_by_dst_ip(target_ip),
             Some(peer.node_id())
         );
+    }
+
+    #[test]
+    fn add_dynamic_rejects_derived_ipv4_collision() {
+        use std::collections::HashMap;
+        // Birthday-search two distinct NodeIds sharing a derived IPv4
+        // (~22-bit space, so a collision appears within a few thousand
+        // candidates). The dynamically admitted one must be a valid
+        // Ed25519 point; the pre-existing static peer need not be.
+        let mut by_ipv4: HashMap<std::net::Ipv4Addr, NodeId> = HashMap::new();
+        let mut pair = None;
+        for i in 0u64..200_000 {
+            let mut candidate = [0u8; 32];
+            candidate[..8].copy_from_slice(&i.to_be_bytes());
+            candidate[8] = 0xA5;
+            let ipv4 = derive_node_ipv4(&candidate);
+            if let Some(existing) = by_ipv4.get(&ipv4) {
+                if derive_x25519_public_from_ed25519(&candidate).is_some() {
+                    pair = Some((*existing, candidate));
+                    break;
+                }
+                if derive_x25519_public_from_ed25519(existing).is_some() {
+                    pair = Some((candidate, *existing));
+                    break;
+                }
+            } else {
+                by_ipv4.insert(ipv4, candidate);
+            }
+        }
+        let (static_id, dynamic_id) = pair.expect("birthday collision within search bound");
+        assert_ne!(static_id, dynamic_id);
+        assert_eq!(derive_node_ipv4(&static_id), derive_node_ipv4(&dynamic_id));
+
+        let local = Identity::generate(&mut OsRng);
+        // Guard against the (astronomically unlikely for a fresh key, but
+        // deterministic once generated) local address colliding too; the
+        // assertion below is about peer-peer collision either way.
+        let mut table = PeerTable::new(
+            &local,
+            vec![PeerSpec {
+                node_id: static_id,
+                x25519_public: [7u8; 32],
+                allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(&static_id)))],
+                endpoint: None,
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
+            }],
+        );
+        assert!(
+            !table.add_dynamic(dynamic_id, None),
+            "dynamic peer with colliding derived IPv4 must be rejected"
+        );
+        assert!(table.get(&dynamic_id).is_none());
+
+        // A non-colliding dynamic peer is still admitted.
+        let fresh = Identity::generate(&mut OsRng);
+        if derive_node_ipv4(&fresh.node_id()) != derive_node_ipv4(&static_id)
+            && derive_node_ipv4(&fresh.node_id()) != derive_node_ipv4(&local.node_id())
+        {
+            assert!(table.add_dynamic(fresh.node_id(), None));
+        }
     }
 }

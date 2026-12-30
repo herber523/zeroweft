@@ -10,8 +10,8 @@ use zeroweft_core::{
 };
 
 use crate::commands::{
-    decode_enroll_uri, encode_enroll_uri, unix_now, DecodedEnroll, ENROLL_TTL_SECS,
-    ENROLL_URI_PREFIX,
+    decode_enroll_uri, encode_enroll_uri, unix_now, write_private_file_new, DecodedEnroll,
+    ENROLL_TTL_SECS, ENROLL_URI_PREFIX,
 };
 use crate::config::{
     check_ipv4_collisions, decode_key32, load_config, parse_identity, parse_network_secret,
@@ -22,7 +22,32 @@ pub fn cmd_init(
     config: Option<PathBuf>,
     network_secret: Option<String>,
     force: bool,
+    separate_admin_key: bool,
+    admin_key_out: Option<PathBuf>,
 ) -> Result<(), String> {
+    cmd_init_inner(
+        config,
+        network_secret,
+        force,
+        separate_admin_key,
+        admin_key_out,
+        true,
+    )
+}
+
+/// `announce_admin_mode` is false for internal auto-init during `zw join`,
+/// where the admin is the inviting peer rather than this node.
+fn cmd_init_inner(
+    config: Option<PathBuf>,
+    network_secret: Option<String>,
+    force: bool,
+    separate_admin_key: bool,
+    admin_key_out: Option<PathBuf>,
+    announce_admin_mode: bool,
+) -> Result<(), String> {
+    if admin_key_out.is_some() && !separate_admin_key {
+        return Err("--admin-key-out requires --separate-admin-key".to_string());
+    }
     let path = resolve_config_path(config)?;
     if path.exists() && !force {
         return Err(format!(
@@ -36,6 +61,32 @@ pub fn cmd_init(
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
     }
+
+    // Resolve (and pre-check) the separate admin key destination before
+    // writing anything, so a clash cannot leave a half-initialized node.
+    let admin_key_path = if separate_admin_key {
+        let dest = admin_key_out.unwrap_or_else(|| {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|d| d.join("admin-key.hex"))
+                .unwrap_or_else(|| PathBuf::from("admin-key.hex"))
+        });
+        if dest.exists() {
+            return Err(format!(
+                "admin key file {} already exists; refusing to overwrite it (move it away or pass --admin-key-out)",
+                dest.display()
+            ));
+        }
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        Some(dest)
+    } else {
+        None
+    };
 
     let secret = match network_secret {
         Some(hex_str) => decode_key32(&hex_str, "network_secret")?,
@@ -53,8 +104,25 @@ pub fn cmd_init(
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
 
+    // Separate-admin mode: an independent admin identity whose private key
+    // is written beside the config (mode 0600) for the operator to move
+    // offline; only its public key lands in the config.
+    let admin = admin_key_path.as_ref().map(|_| {
+        let generated = Identity::generate(&mut OsRng);
+        Identity::from_ed25519_bytes(generated.ed25519_secret_bytes())
+    });
+    if let (Some(dest), Some(admin)) = (&admin_key_path, &admin) {
+        let mut hex_key = hex::encode(admin.ed25519_secret_bytes());
+        hex_key.push('\n');
+        write_private_file_new(dest, hex_key.as_bytes())?;
+    }
+
+    let admin_line = match &admin {
+        Some(admin) => format!("admin_pubkey = \"{}\"\n", hex::encode(admin.node_id())),
+        None => String::new(),
+    };
     let content = format!(
-        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnostr_relays = [\"wss://relay.damus.io\", \"wss://nos.lol\", \"wss://relay.primal.net\"]\nnetwork_secret = \"{secret_hex}\"\n",
+        "[interface]\nprivate_key = \"{}\"\n\n[discovery]\ndht = true\nnostr_relays = [\"wss://relay.damus.io\", \"wss://nos.lol\", \"wss://relay.primal.net\"]\nnetwork_secret = \"{secret_hex}\"\n{admin_line}",
         hex::encode(identity.ed25519_secret_bytes())
     );
     fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
@@ -65,6 +133,21 @@ pub fn cmd_init(
     println!("ipv4:           {ipv4}/10");
     println!("ipv6:           {ipv6}/16");
     println!("network_secret: {secret_hex}");
+    match (&admin, &admin_key_path) {
+        (Some(admin), Some(dest)) => {
+            println!("admin_pubkey:   {}", hex::encode(admin.node_id()));
+            println!("admin key:      {} (mode 0600)", dest.display());
+            println!(
+                "warning: move the admin key file offline now (back it up separately and remove it from this node); it is only needed to sign blocklists, certs, rosters, and epoch rotations"
+            );
+        }
+        _ if announce_admin_mode => {
+            println!(
+                "note: admin identity = node identity (small-network mode); for a separate offline admin key, re-init with `zw init --separate-admin-key`"
+            );
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -279,7 +362,7 @@ pub fn cmd_invite(config: Option<PathBuf>, enroll: Option<String>, qr: bool) -> 
         .ok_or_else(|| "no network_secret configured in [discovery]".to_string())?;
     let epoch = cfg.discovery.network_epoch;
     eprintln!(
-        "warning: this invite URI contains network_secret; avoid shell history, logs, or screenshots (bump network_epoch to rotate)."
+        "warning: this invite URI contains network_secret; avoid shell history, logs, or screenshots. If it leaks or a member is revoked, run `zw epoch rotate` to replace the secret itself and distribute the new bundle only to current members (bumping network_epoch alone does not rotate the secret)."
     );
     let uri = format!(
         "zw://v1/{}/{}/{}",
@@ -310,7 +393,14 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
     let path = resolve_config_path(config)?;
     let existed = path.exists();
     if !existed {
-        cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+        cmd_init_inner(
+            Some(path.clone()),
+            Some(hex::encode(secret)),
+            false,
+            false,
+            None,
+            false,
+        )?;
     }
     let cfg = load_config(&path)?;
     if existed && !force {
@@ -429,7 +519,14 @@ pub fn cmd_join(
     let path = resolve_config_path(config)?;
     let existed = path.exists();
     if !existed {
-        cmd_init(Some(path.clone()), Some(hex::encode(secret)), false)?;
+        cmd_init_inner(
+            Some(path.clone()),
+            Some(hex::encode(secret)),
+            false,
+            false,
+            None,
+            false,
+        )?;
     } else if !force {
         let cfg = load_config(&path)?;
         let new_secret_hex = hex::encode(secret);

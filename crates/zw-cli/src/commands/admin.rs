@@ -2,10 +2,19 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use zeroweft_core::{Identity, NodeCert, NodeId, RosterBuilder, RosterEntry, SignedBlocklist};
+use rand_core::{OsRng, RngCore};
+use zeroweft_core::{
+    Identity, NodeCert, NodeId, RosterBuilder, RosterEntry, SignedBlocklist, SignedEpochKey,
+};
 
-use crate::commands::{unix_now, BlocklistAction, CertAction, RosterAction};
-use crate::config::decode_key32;
+use crate::commands::node::update_discovery_toml;
+use crate::commands::{
+    unix_now, write_private_file_new, BlocklistAction, CertAction, EpochAction, RosterAction,
+};
+use crate::config::{
+    decode_key32, load_config, parse_admin_pubkey, parse_identity, parse_network_secret,
+    resolve_config_path, set_private_permissions,
+};
 
 fn read_secret_key(
     inline: Option<String>,
@@ -86,6 +95,12 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
                 updated.version,
                 target.display()
             );
+            eprintln!(
+                "warning: revocation does not erase the revoked peer's knowledge of \
+                 network_secret. Run `zw epoch rotate` to replace the secret itself and \
+                 distribute the new bundle only to remaining members (never to the \
+                 revoked peer); members then run `zw epoch apply <bundle>` and restart."
+            );
             Ok(())
         }
         BlocklistAction::Verify { pubkey, input } => {
@@ -108,6 +123,156 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+pub fn cmd_epoch(action: EpochAction) -> Result<(), String> {
+    match action {
+        EpochAction::Rotate {
+            config,
+            out,
+            admin_key_file,
+        } => cmd_epoch_rotate(config, out, admin_key_file),
+        EpochAction::Apply { bundle, config } => cmd_epoch_apply(bundle, config),
+    }
+}
+
+fn cmd_epoch_rotate(
+    config: Option<PathBuf>,
+    out: Option<PathBuf>,
+    admin_key_file: Option<PathBuf>,
+) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    let current_epoch = cfg.discovery.network_epoch;
+    let new_epoch = current_epoch
+        .checked_add(1)
+        .ok_or_else(|| "network_epoch is already u32::MAX; cannot rotate".to_string())?;
+
+    // Signer: the separate admin key when provided, otherwise this node's
+    // interface identity (small-network mode, where admin == node).
+    let signer = match admin_key_file {
+        Some(key_file) => {
+            Identity::from_ed25519_bytes(read_secret_key(None, Some(key_file), "admin-key")?)
+        }
+        None => identity.clone(),
+    };
+    if let Some(admin_pubkey) = parse_admin_pubkey(&cfg.discovery)? {
+        if signer.node_id() != admin_pubkey {
+            return Err(
+                "configured admin_pubkey is not this node's identity (separate-admin mode): \
+                 pass --admin-key-file <path> with the offline admin key to sign the rotation"
+                    .to_string(),
+            );
+        }
+    }
+
+    // True rotation: fresh random secret, unrelated to the old one, so
+    // holders of the old secret (e.g. a revoked peer) cannot derive it.
+    let old_secret = parse_network_secret(&cfg.discovery)?;
+    let mut new_key = [0u8; 32];
+    loop {
+        OsRng.fill_bytes(&mut new_key);
+        if old_secret != Some(new_key) {
+            break;
+        }
+    }
+    let bundle = SignedEpochKey::sign(&signer, new_epoch, new_key, unix_now());
+
+    let bundle_path = out.unwrap_or_else(|| {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|d| d.join(format!("epoch-{new_epoch}.bundle")))
+            .unwrap_or_else(|| PathBuf::from(format!("epoch-{new_epoch}.bundle")))
+    });
+    // Write the bundle first: if this fails, config is untouched. If the
+    // config update then fails, `zw epoch apply` on this bundle completes it.
+    write_private_file_new(&bundle_path, &bundle.encode_gossip())?;
+
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let updated =
+        update_discovery_toml(&raw, &hex::encode(new_key), new_epoch, &[]).map_err(|e| {
+            format!(
+                "{e} (bundle already written to {}; run `zw epoch apply {}` to finish)",
+                bundle_path.display(),
+                bundle_path.display()
+            )
+        })?;
+    fs::write(&path, updated).map_err(|e| {
+        format!(
+            "failed to update {}: {e} (bundle already written to {}; run `zw epoch apply {}` to finish)",
+            path.display(),
+            bundle_path.display(),
+            bundle_path.display()
+        )
+    })?;
+    set_private_permissions(&path)?;
+
+    println!(
+        "rotated network_secret: epoch {current_epoch} -> {new_epoch} (config {} updated)",
+        path.display()
+    );
+    println!(
+        "bundle: {} (mode 0600; contains the new network_secret - treat it as a secret)",
+        bundle_path.display()
+    );
+    println!("next steps:");
+    println!(
+        "  1. distribute the bundle privately to current members only; do NOT give it to revoked/removed peers"
+    );
+    println!(
+        "  2. each member runs `zw epoch apply <bundle>`, then restarts `zw up` - discovery switches only after restart"
+    );
+    println!("  3. restart this node (`zw up`) to switch its discovery to the new secret");
+    println!(
+        "until every member has restarted, discovery is partitioned between old- and new-epoch nodes; established sessions and known endpoints keep working"
+    );
+    Ok(())
+}
+
+fn cmd_epoch_apply(bundle: PathBuf, config: Option<PathBuf>) -> Result<(), String> {
+    let path = resolve_config_path(config)?;
+    let cfg = load_config(&path)?;
+    let identity = parse_identity(&cfg.interface)?;
+    // Verify against the configured admin; in small-network mode (no
+    // admin_pubkey configured) the admin is this node itself.
+    let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?.unwrap_or_else(|| identity.node_id());
+
+    let raw = fs::read(&bundle)
+        .map_err(|e| format!("failed to read bundle {}: {e}", bundle.display()))?;
+    let epoch_key = SignedEpochKey::decode_gossip(&raw)
+        .or_else(|_| SignedEpochKey::decode(&raw))
+        .map_err(|e| format!("failed to decode epoch bundle {}: {e}", bundle.display()))?;
+    if !epoch_key.verify(&admin_pubkey) {
+        return Err(
+            "epoch bundle signature does not match the configured admin_pubkey".to_string(),
+        );
+    }
+    if epoch_key.epoch <= cfg.discovery.network_epoch {
+        return Err(format!(
+            "stale epoch bundle: epoch {} is not greater than current network_epoch {}",
+            epoch_key.epoch, cfg.discovery.network_epoch
+        ));
+    }
+
+    let raw_cfg =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let updated =
+        update_discovery_toml(&raw_cfg, &hex::encode(epoch_key.key), epoch_key.epoch, &[])?;
+    fs::write(&path, updated).map_err(|e| format!("failed to update {}: {e}", path.display()))?;
+    set_private_permissions(&path)?;
+
+    println!(
+        "applied epoch {} to {} (network_secret replaced)",
+        epoch_key.epoch,
+        path.display()
+    );
+    println!(
+        "restart `zw up` to switch discovery to the new secret; until then this node still discovers under the old epoch"
+    );
+    println!("do not share the bundle with revoked/removed peers");
+    Ok(())
 }
 
 pub fn cmd_cert(action: CertAction) -> Result<(), String> {

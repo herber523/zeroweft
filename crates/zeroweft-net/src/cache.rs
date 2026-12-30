@@ -6,10 +6,145 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use zeroweft_core::NodeId;
+use zeroweft_core::{verify_bytes, Identity, NodeId, MAX_DELEGATED_CERT_LIFETIME_SECS};
 
 /// Maximum persisted enrollment delegation claims (FIFO-evicted).
 pub const MAX_ENROLL_CLAIMS: usize = 256;
+
+/// Wire magic for signed enrollment claims (`ZWCLAIM2`). The legacy unsigned
+/// `ZWCLAIM1` format is rejected outright: anyone could forge a claim naming
+/// any claimant, burning a delegation or triggering revocation of a peer
+/// admitted under it.
+pub const ENROLL_CLAIM_MAGIC: &[u8; 8] = b"ZWCLAIM2";
+
+/// Domain separator for the claim signature payload:
+/// `"zeroweft-v1-enroll-claim" || delegation_id || claimant || timestamp_be`.
+const ENROLL_CLAIM_DOMAIN: &[u8] = b"zeroweft-v1-enroll-claim";
+
+/// How far in the future a claim timestamp may be (clock-skew allowance,
+/// matching the cert skew bound).
+pub const ENROLL_CLAIM_MAX_FUTURE_SKEW_SECS: u64 = 300;
+
+/// Maximum age of a gossiped claim. Deliberately asymmetric instead of a
+/// ±300s freshness window: the signature is unforgeable, and replaying a
+/// genuine claim *is* the intended first-claim propagation mechanism (a node
+/// that joins hours later, or restarts from its persisted cache, must still
+/// learn who claimed a delegation). The bound only retires claims once the
+/// delegated cert they protect (max [`MAX_DELEGATED_CERT_LIFETIME_SECS`])
+/// can no longer be valid anyway.
+pub const ENROLL_CLAIM_MAX_AGE_SECS: u64 =
+    MAX_DELEGATED_CERT_LIFETIME_SECS + ENROLL_CLAIM_MAX_FUTURE_SKEW_SECS;
+
+/// First-claim binding of an enrollment delegation ID to a claimant node.
+///
+/// A claim is either *signed* (`timestamp`/`signature` present, created by
+/// the claimant's own node and safe to gossip and persist) or *local-only*
+/// (recorded by a node that admitted the claimant via cert + handshake
+/// proof-of-possession; that node does not hold the claimant's private key
+/// and therefore cannot sign or gossip it). Local-only claims still block a
+/// second claimant on the recording node and are persisted under a distinct
+/// cache marker so they are never mistaken for gossipable claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollClaim {
+    pub delegation_id: [u8; 16],
+    pub claimant: NodeId,
+    pub timestamp: Option<u64>,
+    pub signature: Option<[u8; 64]>,
+}
+
+impl EnrollClaim {
+    /// Creates a signed claim; `identity` must be the claimant itself.
+    pub fn sign(identity: &Identity, delegation_id: [u8; 16], timestamp: u64) -> Self {
+        let claimant = identity.node_id();
+        let signature =
+            identity.sign_bytes(&claim_signing_payload(&delegation_id, &claimant, timestamp));
+        Self {
+            delegation_id,
+            claimant,
+            timestamp: Some(timestamp),
+            signature: Some(signature),
+        }
+    }
+
+    /// Creates an unsigned local-only claim (see type docs; never gossiped).
+    pub fn local(delegation_id: [u8; 16], claimant: NodeId) -> Self {
+        Self {
+            delegation_id,
+            claimant,
+            timestamp: None,
+            signature: None,
+        }
+    }
+
+    pub fn is_signed(&self) -> bool {
+        self.timestamp.is_some() && self.signature.is_some()
+    }
+
+    /// Verifies the Ed25519 signature against the claimant's public key.
+    /// Does not check the timestamp window (see [`Self::verify_at`]); used
+    /// when loading persisted claims, where an aged-but-genuine claim should
+    /// still block a second claimant locally.
+    pub fn verify_signature(&self) -> bool {
+        match (self.timestamp, &self.signature) {
+            (Some(ts), Some(sig)) => verify_bytes(
+                &self.claimant,
+                &claim_signing_payload(&self.delegation_id, &self.claimant, ts),
+                sig,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Full gossip-acceptance check: valid signature and timestamp within
+    /// `[now - ENROLL_CLAIM_MAX_AGE_SECS, now + ENROLL_CLAIM_MAX_FUTURE_SKEW_SECS]`.
+    pub fn verify_at(&self, now_secs: u64) -> bool {
+        let Some(ts) = self.timestamp else {
+            return false;
+        };
+        if ts > now_secs.saturating_add(ENROLL_CLAIM_MAX_FUTURE_SKEW_SECS)
+            || now_secs.saturating_sub(ts) > ENROLL_CLAIM_MAX_AGE_SECS
+        {
+            return false;
+        }
+        self.verify_signature()
+    }
+
+    /// Encodes as `ZWCLAIM2 || delegation_id(16) || claimant(32) ||
+    /// timestamp_be(8) || signature(64)`. `None` for local-only claims.
+    pub fn encode_gossip(&self) -> Option<Vec<u8>> {
+        let (ts, sig) = (self.timestamp?, self.signature?);
+        let mut out = Vec::with_capacity(8 + 16 + 32 + 8 + 64);
+        out.extend_from_slice(ENROLL_CLAIM_MAGIC);
+        out.extend_from_slice(&self.delegation_id);
+        out.extend_from_slice(&self.claimant);
+        out.extend_from_slice(&ts.to_be_bytes());
+        out.extend_from_slice(&sig);
+        Some(out)
+    }
+
+    /// Decodes a `ZWCLAIM2` gossip payload. Does not verify the signature;
+    /// callers must run [`Self::verify_at`] before recording.
+    pub fn decode_gossip(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 8 + 16 + 32 + 8 + 64 || !bytes.starts_with(ENROLL_CLAIM_MAGIC) {
+            return None;
+        }
+        Some(Self {
+            delegation_id: bytes[8..24].try_into().ok()?,
+            claimant: bytes[24..56].try_into().ok()?,
+            timestamp: Some(u64::from_be_bytes(bytes[56..64].try_into().ok()?)),
+            signature: Some(bytes[64..128].try_into().ok()?),
+        })
+    }
+}
+
+fn claim_signing_payload(delegation_id: &[u8; 16], claimant: &NodeId, timestamp: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENROLL_CLAIM_DOMAIN.len() + 16 + 32 + 8);
+    out.extend_from_slice(ENROLL_CLAIM_DOMAIN);
+    out.extend_from_slice(delegation_id);
+    out.extend_from_slice(claimant);
+    out.extend_from_slice(&timestamp.to_be_bytes());
+    out
+}
 
 /// Persists the last known working UDP endpoint and monotonic `HS_INIT` timestamp
 /// per peer `NodeId` across restarts (backwards-compatible with 2-column files).
@@ -18,7 +153,7 @@ pub struct EndpointCache {
     entries: BTreeMap<NodeId, SocketAddr>,
     last_hs_ts: BTreeMap<NodeId, u64>,
     last_roster_version: Option<u64>,
-    enroll_claims: Vec<([u8; 16], NodeId)>,
+    enroll_claims: Vec<EnrollClaim>,
 }
 
 impl EndpointCache {
@@ -43,7 +178,35 @@ impl EndpointCache {
                 }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("# claim ") {
+            if let Some(rest) = line.strip_prefix("# claim2 ") {
+                // Signed claim: `# claim2 <id_hex> <claimant_hex> <ts> <sig_hex>`.
+                // The signature is re-verified on load so a tampered or
+                // poisoned cache file cannot inject forged claims.
+                let mut parts = rest.split_whitespace();
+                if let (Some(id_hex), Some(node_hex), Some(ts_str), Some(sig_hex)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                {
+                    let parsed = (|| {
+                        let id: [u8; 16] = hex::decode(id_hex).ok()?.try_into().ok()?;
+                        let claimant: NodeId = hex::decode(node_hex).ok()?.try_into().ok()?;
+                        let timestamp: u64 = ts_str.parse().ok()?;
+                        let signature: [u8; 64] = hex::decode(sig_hex).ok()?.try_into().ok()?;
+                        Some(EnrollClaim {
+                            delegation_id: id,
+                            claimant,
+                            timestamp: Some(timestamp),
+                            signature: Some(signature),
+                        })
+                    })();
+                    if let Some(claim) = parsed.filter(|c| c.verify_signature()) {
+                        cache.record_enroll_claim(claim);
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# claim-local ") {
+                // Local-only claim recorded at admission time (unsigned,
+                // never gossiped): `# claim-local <id_hex> <claimant_hex>`.
                 let mut parts = rest.split_whitespace();
                 if let (Some(id_hex), Some(node_hex)) = (parts.next(), parts.next()) {
                     if let (Ok(raw_id), Ok(raw_node)) = (hex::decode(id_hex), hex::decode(node_hex))
@@ -51,10 +214,19 @@ impl EndpointCache {
                         if let (Ok(id), Ok(node_id)) =
                             (<[u8; 16]>::try_from(raw_id), NodeId::try_from(raw_node))
                         {
-                            cache.record_enroll_claim(id, node_id);
+                            cache.record_enroll_claim(EnrollClaim::local(id, node_id));
                         }
                     }
                 }
+                continue;
+            }
+            if line.starts_with("# claim ") {
+                // Legacy unsigned `ZWCLAIM1`-era lines are dropped, not
+                // migrated: they carry no signature, so they may be forged
+                // claims persisted before the format change. Trusting them
+                // (even as local-only) would preserve exactly the poisoning
+                // ZWCLAIM2 exists to remove. A genuine claimant re-gossips a
+                // signed claim on its next handshake.
                 continue;
             }
             if line.is_empty() || line.starts_with('#') {
@@ -95,12 +267,27 @@ impl EndpointCache {
         if let Some(ver) = self.last_roster_version {
             buf.push_str(&format!("# roster_version {ver}\n"));
         }
-        for (id, node_id) in &self.enroll_claims {
-            buf.push_str("# claim ");
-            buf.push_str(&hex::encode(id));
-            buf.push(' ');
-            buf.push_str(&hex::encode(node_id));
-            buf.push('\n');
+        for claim in &self.enroll_claims {
+            match (claim.timestamp, &claim.signature) {
+                (Some(ts), Some(sig)) => {
+                    buf.push_str("# claim2 ");
+                    buf.push_str(&hex::encode(claim.delegation_id));
+                    buf.push(' ');
+                    buf.push_str(&hex::encode(claim.claimant));
+                    buf.push(' ');
+                    buf.push_str(&ts.to_string());
+                    buf.push(' ');
+                    buf.push_str(&hex::encode(sig));
+                    buf.push('\n');
+                }
+                _ => {
+                    buf.push_str("# claim-local ");
+                    buf.push_str(&hex::encode(claim.delegation_id));
+                    buf.push(' ');
+                    buf.push_str(&hex::encode(claim.claimant));
+                    buf.push('\n');
+                }
+            }
         }
         for (node_id, addr) in &self.entries {
             buf.push_str(&hex::encode(node_id));
@@ -147,28 +334,135 @@ impl EndpointCache {
         }
     }
 
-    pub fn enroll_claims(&self) -> &[([u8; 16], NodeId)] {
+    pub fn enroll_claims(&self) -> &[EnrollClaim] {
         &self.enroll_claims
     }
 
     /// Records a first-claim delegation binding (FIFO-bounded to [`MAX_ENROLL_CLAIMS`]).
-    /// Returns `true` if newly inserted, `false` if the delegation ID was already claimed.
-    pub fn record_enroll_claim(&mut self, id: [u8; 16], claimant: NodeId) -> bool {
-        if self
+    ///
+    /// First claim wins: a claim for an already-claimed delegation ID is
+    /// rejected, except that a signed claim from the *same* claimant upgrades
+    /// a local-only record (making it gossipable) or refreshes an older
+    /// signed record. Returns `true` if the stored state changed.
+    pub fn record_enroll_claim(&mut self, claim: EnrollClaim) -> bool {
+        if let Some(existing) = self
             .enroll_claims
-            .iter()
-            .any(|(existing, _)| *existing == id)
+            .iter_mut()
+            .find(|c| c.delegation_id == claim.delegation_id)
         {
+            let upgrade = existing.claimant == claim.claimant
+                && claim.is_signed()
+                && (!existing.is_signed() || claim.timestamp > existing.timestamp);
+            if upgrade {
+                *existing = claim;
+                return true;
+            }
             return false;
         }
         if self.enroll_claims.len() >= MAX_ENROLL_CLAIMS {
             self.enroll_claims.remove(0);
         }
-        self.enroll_claims.push((id, claimant));
+        self.enroll_claims.push(claim);
         true
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &SocketAddr)> {
         self.entries.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::OsRng;
+
+    fn temp_cache_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("zw-cache-{tag}-{}.endpoints", std::process::id()))
+    }
+
+    #[test]
+    fn signed_and_local_claims_roundtrip_legacy_lines_dropped() {
+        let claimant = Identity::generate(&mut OsRng);
+        let local_claimant = Identity::generate(&mut OsRng);
+        let signed = EnrollClaim::sign(&claimant, [0x11; 16], 1_700_000_000);
+        let local = EnrollClaim::local([0x22; 16], local_claimant.node_id());
+
+        let mut cache = EndpointCache::new();
+        assert!(cache.record_enroll_claim(signed.clone()));
+        assert!(cache.record_enroll_claim(local.clone()));
+
+        let path = temp_cache_path("roundtrip");
+        cache.save(&path).unwrap();
+        // Append a legacy unsigned line and a forged signed line by hand:
+        // both must be dropped on load.
+        let mut content = std::fs::read_to_string(&path).unwrap();
+        content.push_str(&format!(
+            "# claim {} {}\n",
+            hex::encode([0x33; 16]),
+            hex::encode(claimant.node_id())
+        ));
+        let mut forged = EnrollClaim::sign(&claimant, [0x44; 16], 1_700_000_000);
+        forged.signature.as_mut().unwrap()[0] ^= 0xFF;
+        content.push_str(&format!(
+            "# claim2 {} {} {} {}\n",
+            hex::encode(forged.delegation_id),
+            hex::encode(forged.claimant),
+            forged.timestamp.unwrap(),
+            hex::encode(forged.signature.unwrap())
+        ));
+        std::fs::write(&path, content).unwrap();
+
+        let loaded = EndpointCache::load(&path).unwrap();
+        assert_eq!(loaded.enroll_claims(), &[signed, local]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn signed_claim_upgrades_local_record_same_claimant_only() {
+        let claimant = Identity::generate(&mut OsRng);
+        let other = Identity::generate(&mut OsRng);
+        let id = [0x55; 16];
+        let mut cache = EndpointCache::new();
+        assert!(cache.record_enroll_claim(EnrollClaim::local(id, claimant.node_id())));
+        // Different claimant cannot displace the first claim.
+        assert!(!cache.record_enroll_claim(EnrollClaim::sign(&other, id, 100)));
+        // Same claimant's signed claim upgrades the local record.
+        let signed = EnrollClaim::sign(&claimant, id, 100);
+        assert!(cache.record_enroll_claim(signed.clone()));
+        assert_eq!(cache.enroll_claims(), &[signed]);
+        // Older signed claim does not refresh; newer does.
+        assert!(!cache.record_enroll_claim(EnrollClaim::sign(&claimant, id, 99)));
+        assert!(cache.record_enroll_claim(EnrollClaim::sign(&claimant, id, 101)));
+    }
+
+    #[test]
+    fn claim_verify_at_enforces_signature_and_timestamp_window() {
+        let claimant = Identity::generate(&mut OsRng);
+        let attacker = Identity::generate(&mut OsRng);
+        let now = 1_700_000_000u64;
+
+        let genuine = EnrollClaim::sign(&claimant, [1; 16], now);
+        assert!(genuine.verify_at(now));
+        assert!(genuine.verify_at(now + ENROLL_CLAIM_MAX_AGE_SECS));
+        assert!(!genuine.verify_at(now + ENROLL_CLAIM_MAX_AGE_SECS + 1));
+
+        // Future beyond skew allowance.
+        let future = EnrollClaim::sign(
+            &claimant,
+            [1; 16],
+            now + ENROLL_CLAIM_MAX_FUTURE_SKEW_SECS + 1,
+        );
+        assert!(!future.verify_at(now));
+
+        // Attacker signs a claim naming the victim as claimant: the
+        // signature does not verify under the victim's key.
+        let mut forged = EnrollClaim::sign(&attacker, [1; 16], now);
+        forged.claimant = claimant.node_id();
+        assert!(!forged.verify_at(now));
+
+        // Local-only claims never verify for gossip and cannot be encoded.
+        let local = EnrollClaim::local([1; 16], claimant.node_id());
+        assert!(!local.verify_at(now));
+        assert!(local.encode_gossip().is_none());
     }
 }

@@ -22,7 +22,7 @@ pub struct FileConfig {
     pub discovery: DiscoveryConfig,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     #[serde(default)]
@@ -37,13 +37,45 @@ pub struct DiscoveryConfig {
     pub enable_peer_relay: bool,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
+    /// Refuse new handshakes when the latest blocklist is older than this
+    /// many seconds (default 7 days; `0` disables the staleness check).
+    #[serde(default = "default_max_blocklist_age_secs")]
+    pub max_blocklist_age_secs: u64,
     pub node_cert_path: Option<PathBuf>,
     pub delegation_path: Option<PathBuf>,
     pub roster_path: Option<PathBuf>,
 }
 
+/// Manual `Default` so a missing `[discovery]` section gets the same
+/// field defaults as an empty one (derived `Default` would zero them).
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            dht: false,
+            nostr_relays: Vec::new(),
+            network_secret: None,
+            network_epoch: default_network_epoch(),
+            relay_url: None,
+            enable_peer_relay: false,
+            admin_pubkey: None,
+            blocklist_path: None,
+            max_blocklist_age_secs: default_max_blocklist_age_secs(),
+            node_cert_path: None,
+            delegation_path: None,
+            roster_path: None,
+        }
+    }
+}
+
 fn default_network_epoch() -> u32 {
     DEFAULT_NETWORK_EPOCH
+}
+
+/// Default `discovery.max_blocklist_age_secs`: 7 days.
+pub const DEFAULT_MAX_BLOCKLIST_AGE_SECS: u64 = 604_800;
+
+fn default_max_blocklist_age_secs() -> u64 {
+    DEFAULT_MAX_BLOCKLIST_AGE_SECS
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,6 +455,24 @@ mod tests {
             },
         ];
         assert!(check_ipv4_collisions(&local, &peers).is_err());
+    }
+
+    #[test]
+    fn max_blocklist_age_defaults_to_seven_days_and_zero_disables() {
+        let key = hex::encode([0x11u8; 32]);
+        let defaulted: FileConfig =
+            toml::from_str(&format!("[interface]\nprivate_key = \"{key}\"\n")).unwrap();
+        assert_eq!(
+            defaulted.discovery.max_blocklist_age_secs,
+            DEFAULT_MAX_BLOCKLIST_AGE_SECS
+        );
+        assert_eq!(DEFAULT_MAX_BLOCKLIST_AGE_SECS, 604_800);
+
+        let disabled: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = \"{key}\"\n[discovery]\nmax_blocklist_age_secs = 0\n"
+        ))
+        .unwrap();
+        assert_eq!(disabled.discovery.max_blocklist_age_secs, 0);
     }
 
     #[test]

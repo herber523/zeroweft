@@ -1,4 +1,47 @@
 //! Minimal zero-dependency stateless L3/L4 packet filter (ACL) for `zeroweft-net`.
+//!
+//! # Rule grammar
+//!
+//! Rules are written as compact strings (e.g. in roster entries) and parsed
+//! by [`parse_acl_rule`]:
+//!
+//! ```text
+//! rule   := [action ":"] proto [":" port]
+//! action := "allow" | "deny"          (default: "allow"; case-sensitive)
+//! proto  := "tcp" | "udp" | "icmp" | "any"   (case-insensitive)
+//! port   := 1..=65535                 (destination port; 0 is invalid)
+//! ```
+//!
+//! Examples: `tcp:22`, `allow:udp:53`, `deny:tcp:23`, `icmp`, `any`,
+//! `deny:any`. Leading/trailing whitespace is trimmed; interior whitespace
+//! is not allowed. Anything else (unknown protocol, port 0 or >65535,
+//! missing port after `:`) parses to `None`.
+//!
+//! Semantics notes:
+//! - `port` matches the L4 *destination* port of TCP/UDP packets. A port on
+//!   an `icmp` rule never matches (ICMP has no ports), and a port on an
+//!   `any` rule only matches TCP/UDP packets to that port.
+//! - `icmp` covers both ICMPv4 (proto 1) and ICMPv6 (next-header 58).
+//! - Unparseable rules are dropped by callers that collect rules with
+//!   `filter_map(parse_acl_rule)` (e.g. roster sync). If *every* configured
+//!   rule is unparseable, the resulting list is empty — see the allow-all
+//!   default below. Operators should validate rule strings before signing
+//!   them into a roster.
+//!
+//! # Evaluation and the empty-rules default
+//!
+//! [`allow_packet`] evaluates rules in order; the first matching rule wins
+//! and unmatched packets are dropped (so a trailing `deny:any` is implicit,
+//! and an explicit final `allow:any` opts back into allow-all). Packets that
+//! cannot be inspected (truncated, IPv6 fragments, excessive extension
+//! headers) fail closed when any rule is present.
+//!
+//! **An empty rule list allows all traffic.** This is a deliberate
+//! backwards-compatible default: peers configured without ACLs (static
+//! config, dynamically admitted cert peers) are unrestricted at L4, relying
+//! on `allowed_ips` source checks and session authentication. It is *not* a
+//! deny-by-default posture — to restrict a peer, configure at least one
+//! rule (e.g. `allow:tcp:443` alone drops everything else).
 
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +65,11 @@ pub struct AclRule {
 
 /// Parses a compact roster ACL rule string into an [`AclRule`].
 ///
-/// Supported forms: `tcp:22`, `udp:53`, `icmp`, `any`, optionally prefixed with
-/// `allow:` or `deny:` (defaulting to `allow`).
+/// Grammar: `[allow:|deny:] (tcp|udp|icmp|any) [:port]`, defaulting to
+/// `allow` (see module docs for full grammar and semantics). Returns `None`
+/// for any malformed rule; callers collecting rules via `filter_map` drop
+/// such rules silently, which can turn a fully-invalid rule set into the
+/// empty allow-all default.
 pub fn parse_acl_rule(s: &str) -> Option<AclRule> {
     let s = s.trim();
     if s.is_empty() {
@@ -132,8 +178,9 @@ pub fn inspect_l3_packet(pkt: &[u8]) -> Option<(AclProto, Option<u16>)> {
 
 /// Evaluates ordered ACL rules against a raw L3 packet.
 ///
-/// When `rules` is empty, defaults to allow-all for backwards compatibility.
-/// When non-empty, first matching rule wins; unmatched packets are dropped.
+/// When `rules` is empty, defaults to allow-all for backwards compatibility
+/// (see module docs — this is not deny-by-default). When non-empty, first
+/// matching rule wins; unmatched and uninspectable packets are dropped.
 pub fn allow_packet(rules: &[AclRule], pkt: &[u8]) -> bool {
     if rules.is_empty() {
         return true;
