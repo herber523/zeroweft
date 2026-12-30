@@ -204,6 +204,31 @@ pub fn set_private_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Create `path`'s parent directory if it has a non-empty one.
+pub fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path` (truncating), with a uniform error message.
+/// Use [`write_private_file`] for secret material.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// Write secret material to `path` and restrict it to mode `0600`.
+/// This replaces the open-coded `fs::write` + `set_private_permissions`
+/// pair that was repeated at every config/secret write site.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file(path, bytes)?;
+    set_private_permissions(path)
+}
+
 pub fn parse_identity(iface: &InterfaceConfig) -> Result<Identity, String> {
     let ed = decode_key32(&iface.private_key, "interface.private_key")?;
     match iface.x25519_private_key {

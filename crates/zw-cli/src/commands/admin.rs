@@ -13,7 +13,7 @@ use crate::commands::{
 };
 use crate::config::{
     decode_key32, load_config, parse_admin_pubkey, parse_identity, parse_network_secret,
-    resolve_config_path, set_private_permissions,
+    resolve_config_path, write_file, write_private_file,
 };
 
 fn read_secret_key(
@@ -52,8 +52,7 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             let admin = Identity::from_ed25519_bytes(secret);
             let now = zeroweft_net::unix_now_secs();
             let list = SignedBlocklist::sign(&admin, 1, now, Vec::new());
-            fs::write(&out, list.encode())
-                .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            write_file(&out, &list.encode())?;
             println!(
                 "initialized signed blocklist v1 at {} (admin={})",
                 out.display(),
@@ -88,8 +87,7 @@ pub fn cmd_blocklist(action: BlocklistAction) -> Result<(), String> {
             let updated =
                 SignedBlocklist::sign(&admin, next_version, zeroweft_net::unix_now_secs(), revoked);
             let target = out.unwrap_or(input);
-            fs::write(&target, updated.encode())
-                .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+            write_file(&target, &updated.encode())?;
             println!(
                 "revoked {} -> blocklist v{} written to {}",
                 hex::encode(node_id),
@@ -200,15 +198,13 @@ fn cmd_epoch_rotate(
                 bundle_path.display()
             )
         })?;
-    fs::write(&path, updated).map_err(|e| {
+    write_private_file(&path, updated.as_bytes()).map_err(|e| {
         format!(
-            "failed to update {}: {e} (bundle already written to {}; run `zw epoch apply {}` to finish)",
-            path.display(),
+            "{e} (bundle already written to {}; run `zw epoch apply {}` to finish)",
             bundle_path.display(),
             bundle_path.display()
         )
     })?;
-    set_private_permissions(&path)?;
 
     println!(
         "rotated network_secret: epoch {current_epoch} -> {new_epoch} (config {} updated)",
@@ -261,8 +257,7 @@ fn cmd_epoch_apply(bundle: PathBuf, config: Option<PathBuf>) -> Result<(), Strin
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let updated =
         update_discovery_toml(&raw_cfg, &hex::encode(epoch_key.key), epoch_key.epoch, &[])?;
-    fs::write(&path, updated).map_err(|e| format!("failed to update {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
 
     println!(
         "applied epoch {} to {} (network_secret replaced)",
@@ -293,8 +288,7 @@ pub fn cmd_cert(action: CertAction) -> Result<(), String> {
             let expires_at = now.saturating_add(days.saturating_mul(86_400));
             let cert = NodeCert::sign(&admin, node_id, name, now, expires_at)
                 .map_err(|e| format!("failed to issue cert: {e}"))?;
-            fs::write(&out, cert.encode())
-                .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            write_file(&out, &cert.encode())?;
             println!(
                 "issued cert for {} ({}) valid until {} -> {}",
                 cert.name,
@@ -399,12 +393,10 @@ pub fn cmd_roster(action: RosterAction) -> Result<(), String> {
             fs::create_dir_all(&out)
                 .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
             let meta_path = out.join("meta.bin");
-            fs::write(&meta_path, meta.encode())
-                .map_err(|e| format!("failed to write {}: {e}", meta_path.display()))?;
+            write_file(&meta_path, &meta.encode())?;
             for page in &pages {
                 let p = out.join(format!("p{}.bin", page.page_index));
-                fs::write(&p, page.encode())
-                    .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+                write_file(&p, &page.encode())?;
             }
             println!(
                 "built signed roster v{} ({} page(s), {} peer(s)) -> {}",

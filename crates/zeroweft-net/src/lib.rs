@@ -7,6 +7,7 @@ pub mod cache;
 pub mod candidates;
 pub mod discovery;
 pub mod event_log;
+pub mod local_file;
 pub mod peer;
 pub mod relay;
 pub mod routes;

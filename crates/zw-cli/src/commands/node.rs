@@ -14,8 +14,9 @@ use crate::commands::{
     ENROLL_URI_PREFIX,
 };
 use crate::config::{
-    check_ipv4_collisions, decode_key32, load_config, parse_identity, parse_network_secret,
-    parse_peers, resolve_addresses, resolve_config_path, set_private_permissions, toml_string,
+    check_ipv4_collisions, decode_key32, ensure_parent_dir, load_config, parse_identity,
+    parse_network_secret, parse_peers, resolve_addresses, resolve_config_path, toml_string,
+    write_private_file,
 };
 
 pub fn cmd_init(
@@ -55,12 +56,7 @@ fn cmd_init_inner(
             path.display()
         ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-        }
-    }
+    ensure_parent_dir(&path)?;
 
     // Resolve (and pre-check) the separate admin key destination before
     // writing anything, so a clash cannot leave a half-initialized node.
@@ -77,12 +73,7 @@ fn cmd_init_inner(
                 dest.display()
             ));
         }
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-            }
-        }
+        ensure_parent_dir(&dest)?;
         Some(dest)
     } else {
         None
@@ -138,8 +129,7 @@ fn cmd_init_inner(
         toml_string(&hex::encode(identity.ed25519_secret_bytes())),
         toml_string(&secret_hex)
     );
-    fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, content.as_bytes())?;
 
     println!("initialized {}", path.display());
     println!("node_id:        {}", hex::encode(node_id));
@@ -279,8 +269,7 @@ pub fn cmd_add(
     let raw =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let updated = append_peer_toml(&raw, &normalized, name.as_deref(), endpoint)?;
-    fs::write(&path, updated).map_err(|e| format!("failed to update {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
 
     let ipv4 = derive_node_ipv4(&node_id);
     let ipv6 = derive_node_ipv6(&node_id);
@@ -453,11 +442,8 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
     let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let cert_path = dir.join("node-cert.bin");
     let delegation_path = dir.join("delegation.bin");
-    fs::write(&cert_path, cert.encode()).map_err(|e| format!("write cert: {e}"))?;
-    set_private_permissions(&cert_path)?;
-    fs::write(&delegation_path, delegation.encode())
-        .map_err(|e| format!("write delegation: {e}"))?;
-    set_private_permissions(&delegation_path)?;
+    write_private_file(&cert_path, &cert.encode())?;
+    write_private_file(&delegation_path, &delegation.encode())?;
 
     let raw_cfg = fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
     let updated = update_discovery_toml(
@@ -473,8 +459,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
             ),
         ],
     )?;
-    fs::write(&path, updated).map_err(|e| format!("write config: {e}"))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
     println!(
         "enrolled as '{}' (cert valid 7 days, first-claim); run `zw up`",
         delegation.name
@@ -559,8 +544,7 @@ pub fn cmd_join(
     let raw =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let updated = update_discovery_toml(&raw, &hex::encode(secret), epoch, &[])?;
-    fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    set_private_permissions(&path)?;
+    write_private_file(&path, updated.as_bytes())?;
 
     cmd_add(hex::encode(peer_node_id), name, None, Some(path))
 }

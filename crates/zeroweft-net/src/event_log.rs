@@ -23,11 +23,7 @@ impl EventLog {
     }
 
     pub fn with_max_bytes(path: PathBuf, max_bytes: u64) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
+        crate::local_file::ensure_parent_dir(&path)?;
         reject_symlink(&path)?;
         let written = std::fs::symlink_metadata(&path)
             .map(|m| m.len())
@@ -52,7 +48,7 @@ impl EventLog {
         }
         let file = opts.open(&self.path)?;
         #[cfg(unix)]
-        chown_to_sudo_owner(&self.path);
+        crate::local_file::restrict_to_owner(&self.path, "event log");
         Ok(file)
     }
 
@@ -92,25 +88,6 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-    }
-}
-
-#[cfg(unix)]
-fn chown_to_sudo_owner(path: &Path) {
-    use std::os::unix::fs::{chown, PermissionsExt};
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    if let (Ok(uid_s), Ok(gid_s)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
-        if let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
-            if let Err(e) = chown(path, Some(uid), Some(gid)) {
-                tracing::warn!(
-                    path = %path.display(),
-                    uid,
-                    gid,
-                    error = %e,
-                    "failed to chown event log to SUDO_UID:SUDO_GID"
-                );
-            }
-        }
     }
 }
 
