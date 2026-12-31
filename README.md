@@ -42,7 +42,7 @@ crates/
 
 ### Prebuilt Binaries
 
-Download release archives, `SHA256SUMS.txt`, and Sigstore keyless `.bundle` signatures (`cosign verify-blob`) for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases). Service templates (`systemd`, `launchd`), `Dockerfile`, and a Homebrew formula live under [`packaging/`](packaging/).
+Download release archives, `SHA256SUMS.txt`, and Sigstore keyless `.bundle` signatures (`cosign verify-blob`) for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases). Service templates (`systemd`, `launchd`) and `Dockerfile` live under [`packaging/`](packaging/).
 
 ### Build from Source
 
