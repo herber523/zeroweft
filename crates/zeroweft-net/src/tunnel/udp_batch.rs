@@ -103,7 +103,7 @@ impl UdpBatchIo {
                     tx_headers,
                     &iovs,
                     tx_addrs.as_slice(),
-                    &empty_cmsgs,
+                    empty_cmsgs,
                     MsgFlags::MSG_DONTWAIT,
                 )
                 .map_err(io::Error::from)?;
