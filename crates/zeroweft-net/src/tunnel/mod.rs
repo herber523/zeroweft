@@ -118,6 +118,9 @@ const MAX_CHUNKS_PER_IP_PER_SEC: u32 = 128;
 const MAX_RATE_LIMIT_IPS: usize = 512;
 pub(super) const UDP_BUF_SIZE: usize = 2048;
 const TUN_BUF_SIZE: usize = 2048;
+/// Maximum packets drained from TUN or UDP per `tokio::select!` wakeup to amortize
+/// polling overhead without starving maintenance, IPC, or shutdown.
+const IO_BATCH_SIZE: usize = 32;
 pub(super) const MAINT_CHANNEL_CAP: usize = 64;
 pub(super) const STUN_PROBE_TTL: Duration = Duration::from_secs(5);
 pub(super) const MAX_PENDING_STUN: usize = 16;
@@ -369,6 +372,10 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) route_manager: Option<crate::routes::RouteManager>,
     pub(super) cookie_guard: CookieGuard,
     pub(super) cookie_load_threshold: usize,
+    /// Reusable TX send queue scratch buffer to avoid per-packet `Vec` allocations.
+    tx_scratch: Vec<(SocketAddr, Vec<u8>)>,
+    /// Reusable relay send queue scratch buffer.
+    relay_scratch: Vec<Vec<u8>>,
     started_at: Instant,
     pub(super) keepalive_interval: Duration,
     pub(super) rekey_interval: Duration,
@@ -557,6 +564,8 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             route_manager: None,
             cookie_guard: CookieGuard::new(&mut OsRng, 0),
             cookie_load_threshold: config.cookie_load_threshold,
+            tx_scratch: Vec::with_capacity(IO_BATCH_SIZE),
+            relay_scratch: Vec::new(),
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -808,12 +817,32 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 res = self.tun.read_packet(&mut tun_buf) => {
                     let n = res?;
                     self.handle_tun_packet(&tun_buf[..n]).await;
+                    for _ in 1..IO_BATCH_SIZE {
+                        match self.tun.try_read_packet(&mut tun_buf) {
+                            Ok(n) => self.handle_tun_packet(&tun_buf[..n]).await,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
                 res = self.socket.recv_from(&mut udp_buf) => {
                     match res {
                         Ok((n, src)) => {
                             let src = normalize_addr(src);
                             self.handle_udp_packet(&udp_buf[..n], src).await;
+                            for _ in 1..IO_BATCH_SIZE {
+                                match self.socket.try_recv_from(&mut udp_buf) {
+                                    Ok((n, src)) => {
+                                        let src = normalize_addr(src);
+                                        self.handle_udp_packet(&udp_buf[..n], src).await;
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    // On Windows, ICMP Port Unreachable after probing a dead UDP port
+                                    // surfaces as WSAECONNRESET (10054). Ignore and continue draining.
+                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    Err(e) => return Err(e),
+                                }
+                            }
                         }
                         // On Windows, ICMP Port Unreachable after probing a dead UDP port surfaces
                         // as WSAECONNRESET (10054) on the next recv_from(). Ignore and continue.
@@ -875,8 +904,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
 
         let now = Instant::now();
         let mut indices_dirty = false;
-        let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
-        let mut to_relay: Vec<Vec<u8>> = Vec::new();
+        let mut to_send = std::mem::take(&mut self.tx_scratch);
+        to_send.clear();
+        let mut to_relay = std::mem::take(&mut self.relay_scratch);
+        to_relay.clear();
         let has_peer_relay = self.peer_relay_target(&node_id).is_some();
         let has_relay = self.relay.is_some() || has_peer_relay;
 
@@ -923,12 +954,14 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             self.peers.sync_peer_indices(node_id);
         }
 
-        for (addr, pkt) in to_send {
+        for (addr, pkt) in to_send.drain(..) {
             let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &pkt, addr).await;
         }
-        for pkt in to_relay {
+        self.tx_scratch = to_send;
+        for pkt in to_relay.drain(..) {
             self.send_relayed(node_id, &pkt).await;
         }
+        self.relay_scratch = to_relay;
     }
 
     async fn handle_udp_packet(&mut self, packet: &[u8], src: SocketAddr) {

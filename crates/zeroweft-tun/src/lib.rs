@@ -41,6 +41,14 @@ pub trait AsyncTun: Send + Sync {
 
     /// Writes a single L3 IP packet from `buf` to the interface.
     fn write_packet(&self, buf: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+
+    /// Attempts a non-blocking read of the next L3 IP packet into `buf`.
+    ///
+    /// Returns `Err(io::ErrorKind::WouldBlock)` when no packet is immediately ready.
+    /// Implementations without non-blocking draining may keep this default.
+    fn try_read_packet(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 /// Real OS TUN interface backed by `tun-rs`.
@@ -101,6 +109,10 @@ impl AsyncTun for RealTun {
 
     async fn write_packet(&self, buf: &[u8]) -> io::Result<usize> {
         self.device.send(buf).await
+    }
+
+    fn try_read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.device.try_recv(buf)
     }
 }
 
