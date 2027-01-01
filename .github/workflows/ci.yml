@@ -125,10 +125,10 @@ jobs:
       - name: Fuzz compact enroll URI parser
         run: cargo fuzz run fuzz_enroll_uri --fuzz-dir fuzz -- -max_total_time=10
 
-  # Stage 3: slowest arm64 queue — run on main pushes and manual dispatch (skip PRs)
+  # Stage 3: slowest arm64 queue — manual dispatch only (avoid colliding with release.yml)
   test-macos:
     name: Test & Lint (macos-latest)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     needs: [test-linux, nat-matrix]
     runs-on: macos-latest
     steps:
