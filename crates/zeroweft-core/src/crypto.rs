@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::CryptoRngCore;
@@ -341,6 +341,10 @@ pub struct SessionKeys {
     pub remote_index: u32,
     send_key: [u8; 32],
     recv_key: [u8; 32],
+    #[zeroize(skip)]
+    send_cipher: ChaCha20Poly1305,
+    #[zeroize(skip)]
+    recv_cipher: ChaCha20Poly1305,
     pub send_counter: u64,
 }
 
@@ -386,20 +390,23 @@ impl SessionKeys {
         okm.zeroize();
 
         let (send_key, recv_key) = if is_initiator { (i2r, r2i) } else { (r2i, i2r) };
+        let send_cipher = ChaCha20Poly1305::new((&send_key).into());
+        let recv_cipher = ChaCha20Poly1305::new((&recv_key).into());
 
         Self {
             local_index,
             remote_index,
             send_key,
             recv_key,
+            send_cipher,
+            recv_cipher,
             send_counter: 0,
         }
     }
 
     pub(crate) fn decrypt(&self, counter: u64, aad: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
         let nonce = counter_nonce(counter);
-        let cipher = ChaCha20Poly1305::new((&self.recv_key).into());
-        cipher
+        self.recv_cipher
             .decrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
@@ -424,19 +431,14 @@ impl SessionKeys {
         let counter = self.next_send_counter();
         let header = header_fn(self.remote_index, counter);
         let nonce = counter_nonce(counter);
-        let cipher = ChaCha20Poly1305::new((&self.send_key).into());
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &header,
-                },
-            )
-            .map_err(|_| CoreError::EncryptFailed)?;
-        let mut out = Vec::with_capacity(header.len() + ct.len());
+        let mut out = Vec::with_capacity(header.len() + plaintext.len() + 16);
         out.extend_from_slice(&header);
-        out.extend_from_slice(&ct);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .send_cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &header, &mut out[header.len()..])
+            .map_err(|_| CoreError::EncryptFailed)?;
+        out.extend_from_slice(&tag);
         Ok(out)
     }
 
