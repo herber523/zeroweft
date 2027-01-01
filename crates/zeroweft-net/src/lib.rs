@@ -44,11 +44,11 @@ pub use stun::{
 pub use telemetry::{query_ipc_snapshot, PathKind, PeerSnapshot, TunnelStatusSnapshot};
 pub use tunnel::{
     bind_dual_stack, is_announcement_fresh, lookup_backoff_for_failures, map_target_for_socket,
-    normalize_addr, send_udp, Tunnel, TunnelConfig, DEFAULT_DISCOVERY_INTERVAL,
-    DEFAULT_HANDSHAKE_RETRY_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MAX_ANNOUNCEMENT_AGE,
-    DEFAULT_PERIODIC_REPUBLISH_INTERVAL, DEFAULT_REKEY_INTERVAL, DEFAULT_REPUBLISH_COOLDOWN,
-    DEFAULT_STALE_PEER_TIMEOUT, DEFAULT_TICK_INTERVAL, LOOKUP_BACKOFF_MAX, LOOKUP_BACKOFF_MIN,
-    MAX_ANNOUNCEMENT_FUTURE_SKEW,
+    normalize_addr, send_udp, udp_socket_buffer_sizes, Tunnel, TunnelConfig,
+    DEFAULT_DISCOVERY_INTERVAL, DEFAULT_HANDSHAKE_RETRY_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL,
+    DEFAULT_MAX_ANNOUNCEMENT_AGE, DEFAULT_PERIODIC_REPUBLISH_INTERVAL, DEFAULT_REKEY_INTERVAL,
+    DEFAULT_REPUBLISH_COOLDOWN, DEFAULT_STALE_PEER_TIMEOUT, DEFAULT_TICK_INTERVAL,
+    LOOKUP_BACKOFF_MAX, LOOKUP_BACKOFF_MIN, MAX_ANNOUNCEMENT_FUTURE_SKEW,
 };
 pub use upnp::{
     delete_port_mapping, discover_upnp_gateway, is_upnp_mapping_ok, try_upnp_port_mapping,

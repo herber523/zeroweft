@@ -2196,6 +2196,7 @@ dependencies = [
  "ipnet",
  "k256",
  "mainline",
+ "nix 0.32.0",
  "rand_core 0.6.4",
  "rustls",
  "serde",

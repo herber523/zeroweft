@@ -223,8 +223,32 @@ const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 fn configure_udp_socket(socket: &Socket) {
     let _ = socket.set_reuse_address(true);
-    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
-    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::{setsockopt, sockopt};
+        // Under CAP_NET_ADMIN/root, *_FORCE bypasses net.core.{r,w}mem_max clamping (default 208 KB);
+        // fall back gracefully to standard SO_RCVBUF/SO_SNDBUF for unprivileged callers/tests.
+        if setsockopt(socket, sockopt::RcvBufForce, &UDP_SOCKET_BUF_BYTES).is_err() {
+            let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+        }
+        if setsockopt(socket, sockopt::SndBufForce, &UDP_SOCKET_BUF_BYTES).is_err() {
+            let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    }
+}
+
+/// Returns the kernel-granted `(SO_RCVBUF, SO_SNDBUF)` sizes in bytes for startup diagnostics.
+pub fn udp_socket_buffer_sizes(socket: &UdpSocket) -> (Option<usize>, Option<usize>) {
+    let sock_ref = socket2::SockRef::from(socket);
+    (
+        sock_ref.recv_buffer_size().ok(),
+        sock_ref.send_buffer_size().ok(),
+    )
 }
 
 /// Binds a dual-stack IPv6 UDP socket (`IPV6_V6ONLY = false`) with IPv4 fallback.
