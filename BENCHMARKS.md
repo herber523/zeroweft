@@ -27,14 +27,32 @@ cargo run --release -p zeroweft-core --example bench
 
 ## Linux `zeroweft` vs kernel `WireGuard`
 
-Because this benchmark run was captured on macOS, Linux netns numbers against kernel WireGuard are **not** included here. Reproduce on any Linux host with `iproute2`, `iputils-ping`, `iperf3`, and (optionally) `wireguard-tools`:
+Measured on `zeroweft-test-vm` (Debian 12, kernel `6.1.0-59-cloud-amd64`, 2 vCPU, MTU 1280, `zw 0.4.1`, `wireguard-tools 1.0.20210914`, `iperf 3.12`):
+
+| Implementation | Avg RTT | TCP Throughput | UDP Throughput | RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `veth baseline` | 0.08 ms | 31546.3 Mbps | 2319.0 Mbps* | n/a |
+| `zeroweft (userspace PQ)` | 0.50 ms | 148.2 Mbps | 1645.1 Mbps* | 4840 KB |
+| `WireGuard (kernel)` | 0.28 ms | 1642.7 Mbps | 586.7 Mbps* | kernel |
+
+\* Earlier script run reported UDP sender-side `end.sum.bits_per_second` without receiver `lost_percent`. The updated `scripts/bench_vs_wireguard.sh` prints receiver loss percentage alongside bitrate.
+
+> **Key takeaway:** TCP throughput currently shows an **~11× gap** (`148.2` vs `1642.7 Mbps` against kernel WireGuard), making userspace TUN/UDP batching and syscall overhead the primary upcoming performance investigation target.
+
+Reproduce on any Linux host with `iproute2`, `iputils-ping`, `iperf3`, and (optionally) `wireguard-tools`:
 
 ```sh
 cargo build --release -p zw-cli
 sudo ZW_BIN=./target/release/zw bash scripts/bench_vs_wireguard.sh
 ```
 
-The script measures `veth` baseline, userspace `zeroweft`, and (when `wg` is installed) kernel `WireGuard` for average `ping` RTT, `iperf3` TCP/UDP throughput, and RSS memory, printing a Markdown comparison table.
+## Live Mobile CGNAT Dogfooding
+
+Tested Mac (`zw 0.4.1`, Taiwan mobile hotspot CGNAT `42.79.123.145`) ↔ GCP VM (`zeroweft-test-vm`, `asia-east1-b`, `35.194.131.73:51820`) using pure Mainline DHT + Nostr discovery with **no hardcoded endpoint**:
+
+- **Path:** Established `direct ⇄` on first attempt (`42.79.123.145:24671` observed on VM, remapped from local port `57044`)
+- **Latency / loss (5/5 pings):** `0.0%` packet loss, RTT `25.4 / 30.0 / 34.8 ms` (min / avg / max, stddev `3.8 ms`)
+- **Nostr relays:** `relay.damus.io` returned HTTP `503`; `nos.lol` (`1198 ms`) and `primal.net` (`1012 ms`) succeeded
 
 ## 3-Environment Dogfooding Telemetry
 
