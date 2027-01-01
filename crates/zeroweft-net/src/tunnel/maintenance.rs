@@ -95,7 +95,7 @@ pub(super) fn is_allowed_candidate(addr: SocketAddr, allow_loopback: bool) -> bo
     }
 }
 
-impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
+impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
     pub(super) async fn send_stun_probe(&mut self) {
         let now = Instant::now();
         self.pending_stun
@@ -387,6 +387,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     );
                 }
                 self.peers.revoke_peer(node_id);
+                self.rebuild_tx_fast_table();
                 stale_detected = true;
                 continue;
             }
@@ -681,6 +682,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             self.peers.sync_peer_indices(node_id);
         }
 
+        self.rebuild_tx_fast_table();
         for (addr, pkt) in outbound {
             let _ = send_udp(&self.socket, &pkt, addr).await;
         }

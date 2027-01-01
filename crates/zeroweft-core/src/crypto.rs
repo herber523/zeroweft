@@ -1,6 +1,8 @@
 //! Pure-Rust cryptographic primitives and BLAKE3 key schedule.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
@@ -334,6 +336,45 @@ impl core::fmt::Debug for HybridSecrets {
     }
 }
 
+/// Cloneable, lock-free TX encryption handle sharing the session's atomic
+/// nonce counter so concurrent fast-path and slow-path sends never reuse a nonce.
+#[derive(Clone)]
+pub struct TxSessionHandle {
+    pub remote_index: u32,
+    send_cipher: ChaCha20Poly1305,
+    send_counter: Arc<AtomicU64>,
+}
+
+impl core::fmt::Debug for TxSessionHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TxSessionHandle")
+            .field("remote_index", &self.remote_index)
+            .field("send_cipher", &"<redacted>")
+            .field("send_counter", &self.send_counter.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl TxSessionHandle {
+    /// Encrypts an L3 plaintext payload into `out` as a wire `DataFrame`, reusing
+    /// `out`'s existing heap allocation.
+    pub fn encrypt_data_into(&self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), CoreError> {
+        let counter = self.send_counter.fetch_add(1, Ordering::Relaxed);
+        let header = crate::wire::DataFrameHeader::encode(self.remote_index, counter);
+        let nonce = counter_nonce(counter);
+        out.clear();
+        out.reserve(header.len() + plaintext.len() + 16);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .send_cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &header, &mut out[header.len()..])
+            .map_err(|_| CoreError::EncryptFailed)?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+}
+
 /// Symmetric session keys derived from hybrid X25519 + ML-KEM-768 handshake.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
@@ -345,7 +386,8 @@ pub struct SessionKeys {
     send_cipher: ChaCha20Poly1305,
     #[zeroize(skip)]
     recv_cipher: ChaCha20Poly1305,
-    pub send_counter: u64,
+    #[zeroize(skip)]
+    pub send_counter: Arc<AtomicU64>,
 }
 
 impl core::fmt::Debug for SessionKeys {
@@ -355,7 +397,7 @@ impl core::fmt::Debug for SessionKeys {
             .field("remote_index", &self.remote_index)
             .field("send_key", &"<redacted>")
             .field("recv_key", &"<redacted>")
-            .field("send_counter", &self.send_counter)
+            .field("send_counter", &self.send_counter.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -400,7 +442,17 @@ impl SessionKeys {
             recv_key,
             send_cipher,
             recv_cipher,
-            send_counter: 0,
+            send_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns a cloneable fast-path TX encryption handle sharing this session's
+    /// atomic nonce counter.
+    pub fn tx_handle(&self) -> TxSessionHandle {
+        TxSessionHandle {
+            remote_index: self.remote_index,
+            send_cipher: self.send_cipher.clone(),
+            send_counter: Arc::clone(&self.send_counter),
         }
     }
 
@@ -417,10 +469,8 @@ impl SessionKeys {
             .ok()
     }
 
-    pub(crate) fn next_send_counter(&mut self) -> u64 {
-        let c = self.send_counter;
-        self.send_counter = self.send_counter.wrapping_add(1);
-        c
+    pub(crate) fn next_send_counter(&self) -> u64 {
+        self.send_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn encrypt_with_header(

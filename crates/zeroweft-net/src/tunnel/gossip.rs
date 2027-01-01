@@ -41,7 +41,7 @@ const MAX_CLAIM_RATE_SENDERS: usize = 512;
 /// well inside the gossip acceptance age bound.
 const OWN_CLAIM_REFRESH_AGE_SECS: u64 = 86_400;
 
-impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
+impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
     /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
     pub async fn gossip_blocklist(&mut self) {
         let Some(ref list) = self.latest_blocklist.clone() else {
@@ -251,6 +251,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 // delegation someone else claimed first.
                 if self.admitted_delegations.get(&claim.claimant) == Some(&claim.delegation_id) {
                     self.peers.revoke_peer(claim.claimant);
+                    self.rebuild_tx_fast_table();
                 }
             }
         }
@@ -302,6 +303,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     None => false,
                 };
                 if accepted {
+                    self.rebuild_tx_fast_table();
                     if let Some(ref mut rm) = self.route_manager {
                         rm.sync(&self.peers.all_accepted_routes());
                     }
