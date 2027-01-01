@@ -16,7 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 use zeroweft_core::TxSessionHandle;
 use zeroweft_tun::{extract_dst_ip, AsyncTun, TUN_BATCH_SIZE, TUN_HEADROOM};
 
-use super::{send_udp_family, IO_BATCH_SIZE, TUN_BUF_SIZE};
+#[cfg(not(target_os = "linux"))]
+use super::send_udp_family;
+use super::{IO_BATCH_SIZE, TUN_BUF_SIZE};
 
 /// Capacity of the fast-path -> slow-path fallback channel (handshakes, relays, misses).
 pub(super) const SLOW_TX_CHANNEL_CAP: usize = 128;
