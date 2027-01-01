@@ -27,17 +27,16 @@ cargo run --release -p zeroweft-core --example bench
 
 ## Linux `zeroweft` vs kernel `WireGuard`
 
-Measured on `zeroweft-test-vm` (Debian 12, kernel `6.1.0-59-cloud-amd64`, 2 vCPU, MTU 1280, `zw 0.4.1`, `wireguard-tools 1.0.20210914`, `iperf 3.12`):
+Measured on `zeroweft-test-vm` (Debian 12, kernel `6.1.0-59-cloud-amd64`, 2 vCPU, MTU 1280, `wireguard-tools 1.0.20210914`, `iperf 3.12`):
 
-| Implementation | Avg RTT | TCP Throughput | UDP Throughput | RSS |
+| Implementation | Avg RTT | TCP Throughput | UDP Throughput (loss / ~goodput) | RSS |
 | --- | ---: | ---: | ---: | ---: |
-| `veth baseline` | 0.08 ms | 31546.3 Mbps | 2319.0 Mbps* | n/a |
-| `zeroweft (userspace PQ)` | 0.50 ms | 148.2 Mbps | 1645.1 Mbps* | 4840 KB |
-| `WireGuard (kernel)` | 0.28 ms | 1642.7 Mbps | 586.7 Mbps* | kernel |
+| `veth baseline` | 0.06 ms | 33814.9 Mbps | 2504.7 Mbps (0.2% loss) | n/a |
+| `zeroweft v0.4.1` | 0.46 ms | 182.0 Mbps | 1100.5 Mbps (87.3% loss, ~140 Mbps goodput) | 4760 KB |
+| `zeroweft v0.4.2` | 0.51 ms | 190.3 Mbps (+4.6%) | 1636.8 Mbps (91.6% loss, ~138 Mbps goodput) | 4848 KB |
+| `WireGuard (kernel)` | 0.27 ms | 1758.0 Mbps | 607.7 Mbps (7.9% loss, ~560 Mbps goodput) | kernel |
 
-\* Earlier script run reported UDP sender-side `end.sum.bits_per_second` without receiver `lost_percent`. The updated `scripts/bench_vs_wireguard.sh` prints receiver loss percentage alongside bitrate.
-
-> **Key takeaway:** TCP throughput currently shows an **~11× gap** (`148.2` vs `1642.7 Mbps` against kernel WireGuard), making userspace TUN/UDP batching and syscall overhead the primary upcoming performance investigation target.
+> **Analysis:** In `v0.4.2`, removing per-TX `local_addr()` syscalls, caching `ChaCha20Poly1305` ciphers with in-place detached encryption, raising UDP `SO_RCVBUF`/`SO_SNDBUF` to 4 MiB, and gating `sync_peer_indices` / `endpoint_cache.set()` / `unix_now_nanos()` yielded only **+4.6% TCP** (`182.0 -> 190.3 Mbps`) and did not reduce UDP burst loss (`87.3% -> 91.6%`). This confirms the real ceiling (~15k–20k pkt/s at MTU 1280) is **unbatched 1-packet-per-iteration `tokio::select!` TUN/UDP I/O** — not crypto or socket buffer size. The next meaningful performance step requires TUN/UDP batching (`recvmmsg`/`sendmmsg`, GSO/GRO, or dedicated TX/RX tasks).
 
 Reproduce on any Linux host with `iproute2`, `iputils-ping`, `iperf3`, and (optionally) `wireguard-tools`:
 
