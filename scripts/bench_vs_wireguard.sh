@@ -69,12 +69,12 @@ measure_path() {
     ip netns exec ns_bench_b iperf3 -s -1 -D >/dev/null 2>&1
     sleep 0.3
     tcp_mbps="$(ip netns exec ns_bench_a iperf3 -c "$target_ip" -t "$DURATION" -J \
-        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"{d[\"end\"][\"sum_received\"][\"bits_per_second\"]/1e6:.1f} Mbps")')"
+        | python3 -c "import json,sys; d=json.load(sys.stdin); bps=d['end']['sum_received']['bits_per_second']; print(f'{bps/1e6:.1f} Mbps')")"
 
     ip netns exec ns_bench_b iperf3 -s -1 -D >/dev/null 2>&1
     sleep 0.3
     udp_mbps="$(ip netns exec ns_bench_a iperf3 -c "$target_ip" -u -b 0 -t "$DURATION" -J \
-        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"{d[\"end\"][\"sum\"][\"bits_per_second\"]/1e6:.1f} Mbps")')"
+        | python3 -c "import json,sys; d=json.load(sys.stdin); s=d['end']['sum']; bps=s['bits_per_second']; loss=s.get('lost_percent', 0.0); print(f'{bps/1e6:.1f} Mbps ({loss:.1f}% loss)')")"
 
     printf "| %s | %s | %s | %s | %s |\n" "$label" "$rtt" "$tcp_mbps" "$udp_mbps" "$rss_kb"
 }
@@ -93,7 +93,7 @@ run_zeroweft() {
     for f in "$WORKDIR/a/node.toml" "$WORKDIR/b/node.toml"; do
         sed -i 's/dht = true/dht = false/' "$f"
         sed -i 's/nostr_relays = .*/nostr_relays = []/' "$f"
-        sed -i 's/listen_port = .*/listen_port = 51877/' "$f"
+        sed -i 's/^\[interface\]/[interface]\nlisten_port = 51877/' "$f"
     done
     "$ZW_BIN" add "$id_b" --name b --endpoint 10.200.0.2:51877 --config "$WORKDIR/a/node.toml" >/dev/null
     "$ZW_BIN" add "$id_a" --name a --endpoint 10.200.0.1:51877 --config "$WORKDIR/b/node.toml" >/dev/null

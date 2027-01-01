@@ -2,6 +2,7 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -476,27 +477,50 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
             } else {
                 None
             };
-            match (r1, r2) {
-                (Some(a1), Some(a2)) if a1.port() == a2.port() => {
+            let mut samples = Vec::new();
+            if let Some(a1) = r1 {
+                samples.push(a1);
+            }
+            if let Some(a2) = r2 {
+                samples.push(a2);
+            }
+            match classify_nat_heuristic(&samples) {
+                NatHeuristic::Cone => {
                     println!(
-                        "[ok] stun: {s1} -> {a1}, {s2} -> {a2} (Cone NAT / hole-punch friendly)"
+                        "[ok] stun: {s1} -> {}, {s2} -> {} (Cone NAT / hole-punch friendly)",
+                        r1.unwrap(),
+                        r2.unwrap()
                     );
                 }
-                (Some(a1), Some(a2)) => {
+                NatHeuristic::Symmetric => {
                     println!(
-                        "[warn] stun: {s1} -> {a1}, {s2} -> {a2} (Symmetric NAT / relay recommended)"
+                        "[warn] stun: {s1} -> {}, {s2} -> {} (Symmetric NAT / relay recommended)",
+                        r1.unwrap(),
+                        r2.unwrap()
                     );
                 }
-                (Some(a1), None) if stun_list.len() == 1 => {
-                    println!("[ok] stun: {s1} -> {a1}");
+                NatHeuristic::InconclusiveDualStack => {
+                    println!(
+                        "[ok] stun: {s1} -> {}, {s2} -> {} (dual-stack single sample per family; NAT type inconclusive)",
+                        r1.unwrap(),
+                        r2.unwrap()
+                    );
                 }
-                (Some(a1), None) => {
-                    println!("[warn] stun: {s1} -> {a1}, {s2} -> timeout (NAT type inconclusive)");
+                NatHeuristic::InconclusiveSingle if stun_list.len() == 1 => {
+                    println!("[ok] stun: {s1} -> {}", samples[0]);
                 }
-                (None, Some(a2)) => {
-                    println!("[warn] stun: {s1} -> timeout, {s2} -> {a2} (NAT type inconclusive)");
+                NatHeuristic::InconclusiveSingle => {
+                    if let Some(a1) = r1 {
+                        println!(
+                            "[warn] stun: {s1} -> {a1}, {s2} -> timeout (NAT type inconclusive)"
+                        );
+                    } else if let Some(a2) = r2 {
+                        println!(
+                            "[warn] stun: {s1} -> timeout, {s2} -> {a2} (NAT type inconclusive)"
+                        );
+                    }
                 }
-                (None, None) => {
+                NatHeuristic::NoResponse => {
                     println!("[warn] stun: both servers timed out (UDP blocked or offline)");
                 }
             }
@@ -714,6 +738,32 @@ fn doctor_security_lines(cfg: &FileConfig, now: u64) -> Vec<String> {
     lines
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NatHeuristic {
+    Cone,
+    Symmetric,
+    InconclusiveDualStack,
+    InconclusiveSingle,
+    NoResponse,
+}
+
+fn classify_nat_heuristic(addrs: &[SocketAddr]) -> NatHeuristic {
+    if addrs.is_empty() {
+        return NatHeuristic::NoResponse;
+    }
+    let v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+    let v6: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv6()).collect();
+    if v4.windows(2).any(|w| w[0] != w[1]) || v6.windows(2).any(|w| w[0] != w[1]) {
+        NatHeuristic::Symmetric
+    } else if v4.len() >= 2 || v6.len() >= 2 {
+        NatHeuristic::Cone
+    } else if !v4.is_empty() && !v6.is_empty() {
+        NatHeuristic::InconclusiveDualStack
+    } else {
+        NatHeuristic::InconclusiveSingle
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,5 +826,42 @@ mod tests {
         assert!(joined.contains("[ok] acl:"), "{joined}");
         assert!(joined.contains("[ok] blocklist:"), "{joined}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stun_nat_heuristic_groups_by_address_family() {
+        let v4_a: SocketAddr = "42.79.123.145:24671".parse().unwrap();
+        let v4_b: SocketAddr = "42.79.123.145:31200".parse().unwrap();
+        let v4_diff_ip: SocketAddr = "42.79.123.146:24671".parse().unwrap();
+        let v6_a: SocketAddr = "[2001:db8::1]:24671".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::1]:31200".parse().unwrap();
+
+        // Mixed family (IPv6 + IPv4) must NOT falsely flag Symmetric NAT.
+        assert_eq!(
+            classify_nat_heuristic(&[v6_a, v4_a]),
+            NatHeuristic::InconclusiveDualStack
+        );
+        // Same-family matching endpoints -> Cone NAT.
+        assert_eq!(classify_nat_heuristic(&[v4_a, v4_a]), NatHeuristic::Cone);
+        assert_eq!(classify_nat_heuristic(&[v6_a, v6_a]), NatHeuristic::Cone);
+        // Same-family mismatch (port or IP) -> Symmetric NAT.
+        assert_eq!(
+            classify_nat_heuristic(&[v4_a, v4_b]),
+            NatHeuristic::Symmetric
+        );
+        assert_eq!(
+            classify_nat_heuristic(&[v4_a, v4_diff_ip]),
+            NatHeuristic::Symmetric
+        );
+        assert_eq!(
+            classify_nat_heuristic(&[v6_a, v6_b]),
+            NatHeuristic::Symmetric
+        );
+        // Single sample / empty.
+        assert_eq!(
+            classify_nat_heuristic(&[v4_a]),
+            NatHeuristic::InconclusiveSingle
+        );
+        assert_eq!(classify_nat_heuristic(&[]), NatHeuristic::NoResponse);
     }
 }
