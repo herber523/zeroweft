@@ -16,19 +16,21 @@ use super::{map_target_for_family, normalize_addr, UDP_BUF_SIZE};
 pub(super) const UDP_BATCH_SIZE: usize = 64;
 
 /// Reusable pre-allocated state for Linux `recvmmsg` / `sendmmsg` batching.
+///
+/// `MultiHeaders` contains raw pointers and is `!Send`, so headers are
+/// allocated per synchronous `try_io` call rather than stored on `Tunnel`.
 pub(super) struct UdpBatchIo {
-    tx_headers: MultiHeaders<SockaddrStorage>,
-    rx_headers: MultiHeaders<SockaddrStorage>,
     tx_addrs: Vec<Option<SockaddrStorage>>,
     pub(super) rx_bufs: Vec<Vec<u8>>,
     pub(super) rx_meta: Vec<(usize, usize, SocketAddr)>,
 }
 
+fn _assert_send<T: Send>() {}
+const _: fn() = _assert_send::<UdpBatchIo>;
+
 impl UdpBatchIo {
     pub(super) fn new() -> Self {
         Self {
-            tx_headers: MultiHeaders::preallocate(UDP_BATCH_SIZE, None),
-            rx_headers: MultiHeaders::preallocate(UDP_BATCH_SIZE, None),
             tx_addrs: Vec::with_capacity(UDP_BATCH_SIZE),
             rx_bufs: (0..UDP_BATCH_SIZE)
                 .map(|_| vec![0u8; UDP_BUF_SIZE])
@@ -43,16 +45,16 @@ impl UdpBatchIo {
     pub(super) fn recv_batch(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         self.rx_meta.clear();
         let fd = socket.as_raw_fd();
-        let rx_headers = &mut self.rx_headers;
         let rx_bufs = &mut self.rx_bufs;
         let rx_meta = &mut self.rx_meta;
 
         socket.try_io(Interest::READABLE, || {
+            let mut rx_headers = MultiHeaders::<SockaddrStorage>::preallocate(rx_bufs.len(), None);
             let mut iovs: Vec<[IoSliceMut<'_>; 1]> = rx_bufs
                 .iter_mut()
                 .map(|b| [IoSliceMut::new(b.as_mut_slice())])
                 .collect();
-            let results = recvmmsg(fd, rx_headers, &mut iovs, MsgFlags::MSG_DONTWAIT, None)
+            let results = recvmmsg(fd, &mut rx_headers, &mut iovs, MsgFlags::MSG_DONTWAIT, None)
                 .map_err(io::Error::from)?;
             for (i, msg) in results.enumerate() {
                 if let Some(ref storage) = msg.address {
@@ -90,17 +92,18 @@ impl UdpBatchIo {
                 let mapped = map_target_for_family(is_ipv6, *target);
                 self.tx_addrs.push(Some(SockaddrStorage::from(mapped)));
             }
-            let tx_headers = &mut self.tx_headers;
             let tx_addrs = &self.tx_addrs;
 
             let sent = socket.try_io(Interest::WRITABLE, || {
+                let mut tx_headers =
+                    MultiHeaders::<SockaddrStorage>::preallocate(chunk.len(), None);
                 let iovs: Vec<[IoSlice<'_>; 1]> = chunk
                     .iter()
                     .map(|(_, buf)| [IoSlice::new(buf.as_slice())])
                     .collect();
                 let results = sendmmsg(
                     fd,
-                    tx_headers,
+                    &mut tx_headers,
                     &iovs,
                     tx_addrs.as_slice(),
                     empty_cmsgs,
