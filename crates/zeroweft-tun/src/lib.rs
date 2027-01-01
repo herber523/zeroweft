@@ -16,6 +16,16 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 /// Default tunnel MTU (matches IPv6 minimum MTU to avoid outer fragmentation).
 pub const DEFAULT_MTU: u16 = 1280;
 
+/// Leading headroom reserved before each L3 packet in batch buffers so Linux
+/// `IFF_VNET_HDR` (`virtio_net_hdr`, 10 bytes) can be prepended in-place.
+pub const TUN_HEADROOM: usize = 16;
+
+/// Buffer count for batched TUN reads/writes (`> 65535 / MTU` on Linux).
+pub const TUN_BATCH_SIZE: usize = 128;
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(TUN_HEADROOM >= tun_rs::VIRTIO_NET_HDR_LEN);
+
 /// Configuration for creating a real OS TUN interface.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
@@ -49,36 +59,144 @@ pub trait AsyncTun: Send + Sync {
     fn try_read_packet(&self, _buf: &mut [u8]) -> io::Result<usize> {
         Err(io::ErrorKind::WouldBlock.into())
     }
+
+    /// Returns `true` when the device supports batched GSO/GRO offload I/O.
+    fn supports_batch_io(&self) -> bool {
+        false
+    }
+
+    /// Reads one or more L3 packets into `bufs[..n]` (lengths in `sizes[..n]`),
+    /// placing each packet at `offset` bytes from the start of `bufs[i]`.
+    fn read_packets(
+        &self,
+        _raw_buf: &mut [u8],
+        bufs: &mut [Vec<u8>],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            let n = self.read_packet(&mut bufs[0][offset..]).await?;
+            sizes[0] = n;
+            Ok(1)
+        }
+    }
+
+    /// Non-blocking variant of [`read_packets`](Self::read_packets).
+    fn try_read_packets(
+        &self,
+        _raw_buf: &mut [u8],
+        bufs: &mut [Vec<u8>],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> io::Result<usize> {
+        let n = self.try_read_packet(&mut bufs[0][offset..])?;
+        sizes[0] = n;
+        Ok(1)
+    }
+
+    /// Writes a batch of L3 packets to the interface. Each packet starts at `offset`
+    /// bytes from the start of its buffer (headroom reserved for `virtio_net_hdr`
+    /// when Linux GRO offload is active).
+    fn write_packets(
+        &self,
+        bufs: &mut [Vec<u8>],
+        offset: usize,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            let mut written = 0;
+            for buf in bufs.iter() {
+                if buf.len() > offset {
+                    self.write_packet(&buf[offset..]).await?;
+                    written += 1;
+                }
+            }
+            Ok(written)
+        }
+    }
 }
 
 /// Real OS TUN interface backed by `tun-rs`.
 pub struct RealTun {
     device: AsyncDevice,
+    #[cfg(target_os = "linux")]
+    offload_enabled: bool,
+    #[cfg(target_os = "linux")]
+    gro_table: Mutex<tun_rs::GROTable>,
 }
 
 impl RealTun {
     /// Creates and configures a new async TUN interface using `tun-rs`.
     ///
-    /// When both IPv4 and IPv6 addresses are configured and the host OS rejects
-    /// IPv6 address assignment (e.g., IPv6 disabled), falls back cleanly to IPv4-only.
+    /// On Linux, enables `IFF_VNET_HDR` GSO/GRO offload with graceful fallback when
+    /// the kernel rejects offload. When both IPv4 and IPv6 addresses are configured
+    /// and the host OS rejects IPv6 address assignment, falls back cleanly to IPv4-only.
     pub fn create(config: &TunConfig) -> io::Result<Self> {
-        match Self::build_device(config, true) {
-            Ok(device) => Ok(Self { device }),
-            Err(err) if config.addresses.iter().any(|a| matches!(a, IpNet::V6(_))) => {
-                eprintln!(
-                    "warning: TUN dual-stack IPv6 setup failed ({err}); falling back to IPv4-only"
-                );
-                let device = Self::build_device(config, false)?;
-                Ok(Self { device })
+        #[cfg(target_os = "linux")]
+        {
+            match Self::build_device_linux(config, true) {
+                Ok((device, offload_enabled)) => Ok(Self {
+                    device,
+                    offload_enabled,
+                    gro_table: Mutex::new(tun_rs::GROTable::new()),
+                }),
+                Err(err) if config.addresses.iter().any(|a| matches!(a, IpNet::V6(_))) => {
+                    eprintln!(
+                        "warning: TUN dual-stack IPv6 setup failed ({err}); falling back to IPv4-only"
+                    );
+                    let (device, offload_enabled) = Self::build_device_linux(config, false)?;
+                    Ok(Self {
+                        device,
+                        offload_enabled,
+                        gro_table: Mutex::new(tun_rs::GROTable::new()),
+                    })
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match Self::build_device(config, true) {
+                Ok(device) => Ok(Self { device }),
+                Err(err) if config.addresses.iter().any(|a| matches!(a, IpNet::V6(_))) => {
+                    eprintln!(
+                        "warning: TUN dual-stack IPv6 setup failed ({err}); falling back to IPv4-only"
+                    );
+                    let device = Self::build_device(config, false)?;
+                    Ok(Self { device })
+                }
+                Err(err) => Err(err),
+            }
         }
     }
 
-    fn build_device(config: &TunConfig, include_ipv6: bool) -> io::Result<AsyncDevice> {
+    #[cfg(target_os = "linux")]
+    fn build_device_linux(
+        config: &TunConfig,
+        include_ipv6: bool,
+    ) -> io::Result<(AsyncDevice, bool)> {
+        match Self::build_device(config, include_ipv6, true) {
+            Ok(device) => Ok((device, true)),
+            Err(err) => {
+                eprintln!(
+                    "warning: TUN offload setup failed ({err}); falling back to single-packet I/O"
+                );
+                Ok((Self::build_device(config, include_ipv6, false)?, false))
+            }
+        }
+    }
+
+    fn build_device(
+        config: &TunConfig,
+        include_ipv6: bool,
+        #[cfg(target_os = "linux")] enable_offload: bool,
+    ) -> io::Result<AsyncDevice> {
         let mut builder = DeviceBuilder::new().mtu(config.mtu);
         if let Some(ref name) = config.name {
             builder = builder.name(name);
+        }
+        #[cfg(target_os = "linux")]
+        if enable_offload {
+            builder = builder.offload(true);
         }
 
         for addr in &config.addresses {
@@ -104,15 +222,78 @@ impl RealTun {
 
 impl AsyncTun for RealTun {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            let mut framed = vec![0u8; TUN_HEADROOM + buf.len()];
+            let n = self.device.recv(&mut framed).await?;
+            if n <= tun_rs::VIRTIO_NET_HDR_LEN {
+                return Err(io::Error::other("short virtio_net_hdr packet from TUN"));
+            }
+            let payload_len = n - tun_rs::VIRTIO_NET_HDR_LEN;
+            buf[..payload_len].copy_from_slice(&framed[tun_rs::VIRTIO_NET_HDR_LEN..n]);
+            return Ok(payload_len);
+        }
         self.device.recv(buf).await
     }
 
     async fn write_packet(&self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            let mut framed = vec![0u8; TUN_HEADROOM + buf.len()];
+            framed[TUN_HEADROOM..].copy_from_slice(buf);
+            let mut gro = self.gro_table.lock().await;
+            let mut batch = [framed];
+            return self
+                .device
+                .send_multiple(&mut gro, &mut batch, TUN_HEADROOM)
+                .await;
+        }
         self.device.send(buf).await
     }
 
     fn try_read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.device.try_recv(buf)
+    }
+
+    fn supports_batch_io(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.offload_enabled
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn read_packets(
+        &self,
+        raw_buf: &mut [u8],
+        bufs: &mut [Vec<u8>],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> io::Result<usize> {
+        self.device
+            .recv_multiple(raw_buf, bufs, sizes, offset)
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_read_packets(
+        &self,
+        raw_buf: &mut [u8],
+        bufs: &mut [Vec<u8>],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> io::Result<usize> {
+        self.device.try_recv_multiple(raw_buf, bufs, sizes, offset)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn write_packets(&self, bufs: &mut [Vec<u8>], offset: usize) -> io::Result<usize> {
+        let mut gro = self.gro_table.lock().await;
+        self.device.send_multiple(&mut gro, bufs, offset).await
     }
 }
 
