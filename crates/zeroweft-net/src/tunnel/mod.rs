@@ -215,12 +215,21 @@ impl TunnelConfig {
     }
 }
 
+/// Best-effort UDP socket receive/send buffer size to absorb TCP bursts.
+const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+fn configure_udp_socket(socket: &Socket) {
+    let _ = socket.set_reuse_address(true);
+    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+}
+
 /// Binds a dual-stack IPv6 UDP socket (`IPV6_V6ONLY = false`) with IPv4 fallback.
 pub fn bind_dual_stack(port: u16) -> io::Result<UdpSocket> {
     let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     if let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
         let _ = socket.set_only_v6(false);
-        let _ = socket.set_reuse_address(true);
+        configure_udp_socket(&socket);
         if socket.bind(&v6_addr.into()).is_ok() {
             socket.set_nonblocking(true)?;
             return UdpSocket::from_std(socket.into());
@@ -229,7 +238,7 @@ pub fn bind_dual_stack(port: u16) -> io::Result<UdpSocket> {
 
     let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    let _ = socket.set_reuse_address(true);
+    configure_udp_socket(&socket);
     socket.bind(&v4_addr.into())?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
@@ -246,24 +255,42 @@ pub fn normalize_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Converts `target` to match the address family of `socket` for dual-stack `send_to`.
-pub fn map_target_for_socket(socket: &UdpSocket, target: SocketAddr) -> SocketAddr {
-    match (socket.local_addr(), target) {
-        (Ok(SocketAddr::V6(_)), SocketAddr::V4(v4)) => {
+/// Converts `target` to match a pre-cached socket address family (`is_ipv6`) for dual-stack `send_to`.
+pub fn map_target_for_family(is_ipv6: bool, target: SocketAddr) -> SocketAddr {
+    match (is_ipv6, target) {
+        (true, SocketAddr::V4(v4)) => {
             SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
         }
         _ => target,
     }
 }
 
-/// Sends a UDP datagram with dual-stack IPv4-mapped IPv6 conversion and error logging.
-pub async fn send_udp(socket: &UdpSocket, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
-    let mapped = map_target_for_socket(socket, target);
+/// Converts `target` to match the address family of `socket` for dual-stack `send_to`.
+pub fn map_target_for_socket(socket: &UdpSocket, target: SocketAddr) -> SocketAddr {
+    let is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
+    map_target_for_family(is_ipv6, target)
+}
+
+/// Sends a UDP datagram using a pre-cached socket address family (`is_ipv6`), avoiding a
+/// per-packet `local_addr()` (`getsockname`) syscall on the data path.
+pub async fn send_udp_family(
+    socket: &UdpSocket,
+    is_ipv6: bool,
+    buf: &[u8],
+    target: SocketAddr,
+) -> io::Result<usize> {
+    let mapped = map_target_for_family(is_ipv6, target);
     let res = socket.send_to(buf, mapped).await;
     if let Err(ref e) = res {
         tracing::warn!(%target, %mapped, error = %e, "udp send_to failed");
     }
     res
+}
+
+/// Sends a UDP datagram with dual-stack IPv4-mapped IPv6 conversion and error logging.
+pub async fn send_udp(socket: &UdpSocket, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
+    let is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
+    send_udp_family(socket, is_ipv6, buf, target).await
 }
 
 /// Async VPN tunnel tying an [`AsyncTun`] device to a [`UdpSocket`], [`PeerTable`],
@@ -272,6 +299,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) identity: Identity,
     pub(super) tun: T,
     pub(super) socket: UdpSocket,
+    pub(super) socket_is_ipv6: bool,
     pub(super) peers: PeerTable,
     pub(super) discovery: Arc<D>,
     pub(super) maint_tx: mpsc::Sender<MaintEvent>,
@@ -458,12 +486,14 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             }
         }
 
+        let socket_is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
         let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
 
         Self {
             identity: config.identity,
             tun,
             socket,
+            socket_is_ipv6,
             peers,
             discovery: Arc::new(discovery),
             maint_tx,
@@ -844,7 +874,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         let now = Instant::now();
-        let now_ns = crate::util::unix_now_nanos();
+        let mut indices_dirty = false;
         let mut to_send: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         let mut to_relay: Vec<Vec<u8>> = Vec::new();
         let has_peer_relay = self.peer_relay_target(&node_id).is_some();
@@ -868,10 +898,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         .last_handshake_attempt
                         .is_none_or(|t| now.duration_since(t) >= self.handshake_retry_interval)
                 {
+                    let now_ns = crate::util::unix_now_nanos();
                     peer.last_handshake_attempt = Some(now);
                     peer.last_tx = Some(now);
                     peer.last_rtt_probe_tx = Some(now);
                     let chunks = peer.engine.initiate_handshake(now_ns, &mut OsRng);
+                    indices_dirty = true;
                     if !targets.is_empty() {
                         for addr in targets {
                             if let Some(frame) = self.cert_frame() {
@@ -887,10 +919,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 }
             }
         }
-        self.peers.sync_peer_indices(node_id);
+        if indices_dirty {
+            self.peers.sync_peer_indices(node_id);
+        }
 
         for (addr, pkt) in to_send {
-            let _ = send_udp(&self.socket, &pkt, addr).await;
+            let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &pkt, addr).await;
         }
         for pkt in to_relay {
             self.send_relayed(node_id, &pkt).await;
@@ -970,11 +1004,12 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 peer.last_rx = Some(now);
                 peer.last_authenticated_rx = Some(now);
                 peer.path_suspect_since = None;
-                // First authenticated packet locks in the active path and updates EndpointCache.
-                if peer.endpoint != Some(src) {
+                let is_handshake = matches!(outcome.event, ReceiveEvent::HandshakeComplete { .. });
+                // First authenticated packet or handshake locks in the active path and updates EndpointCache.
+                if peer.endpoint != Some(src) || is_handshake {
                     peer.endpoint = Some(src);
+                    self.endpoint_cache.set(node_id, src);
                 }
-                self.endpoint_cache.set(node_id, src);
                 // Reply with one authenticated Keepalive when promoting off the relay so the
                 // remote peer also observes our direct UDP path in one RTT instead of waiting
                 // up to keepalive_interval (25s).
@@ -1007,7 +1042,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     peer.last_tx = Some(now);
                 }
             }
-            self.peers.sync_peer_indices(node_id);
+            if handshake_completed {
+                self.peers.sync_peer_indices(node_id);
+            }
         }
 
         // Immediately flush last_hs_ts off the packet loop on HandshakeComplete.
@@ -1016,10 +1053,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         for pkt in outcome.outbound {
-            let _ = send_udp(&self.socket, &pkt, src).await;
+            let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &pkt, src).await;
         }
         if let Some(ack) = relay_upgrade_ack {
-            let _ = send_udp(&self.socket, &ack, src).await;
+            let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &ack, src).await;
         }
 
         match outcome.event {
