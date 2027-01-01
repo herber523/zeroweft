@@ -5,6 +5,8 @@ mod gossip;
 mod handshake;
 mod maintenance;
 mod relay_io;
+#[cfg(target_os = "linux")]
+mod udp_batch;
 
 use crate::util::short_node_id;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -223,8 +225,32 @@ const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 fn configure_udp_socket(socket: &Socket) {
     let _ = socket.set_reuse_address(true);
-    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
-    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::{setsockopt, sockopt};
+        // Under CAP_NET_ADMIN/root, *_FORCE bypasses net.core.{r,w}mem_max clamping (default 208 KB);
+        // fall back gracefully to standard SO_RCVBUF/SO_SNDBUF for unprivileged callers/tests.
+        if setsockopt(socket, sockopt::RcvBufForce, &UDP_SOCKET_BUF_BYTES).is_err() {
+            let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+        }
+        if setsockopt(socket, sockopt::SndBufForce, &UDP_SOCKET_BUF_BYTES).is_err() {
+            let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    }
+}
+
+/// Returns the kernel-granted `(SO_RCVBUF, SO_SNDBUF)` sizes in bytes for startup diagnostics.
+pub fn udp_socket_buffer_sizes(socket: &UdpSocket) -> (Option<usize>, Option<usize>) {
+    let sock_ref = socket2::SockRef::from(socket);
+    (
+        sock_ref.recv_buffer_size().ok(),
+        sock_ref.send_buffer_size().ok(),
+    )
 }
 
 /// Binds a dual-stack IPv6 UDP socket (`IPV6_V6ONLY = false`) with IPv4 fallback.
@@ -381,6 +407,13 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     defer_tun_writes: bool,
     /// Reusable inbound L3 packet batch buffer (each entry has `TUN_HEADROOM` leading bytes).
     tun_tx_scratch: Vec<Vec<u8>>,
+    /// When `true` on Linux, outbound UDP packets from a TUN burst are queued in
+    /// `tx_scratch` for a single `sendmmsg` flush.
+    #[cfg(target_os = "linux")]
+    defer_udp_writes: bool,
+    /// Pre-allocated Linux `recvmmsg` / `sendmmsg` batch I/O state.
+    #[cfg(target_os = "linux")]
+    udp_batch: udp_batch::UdpBatchIo,
     started_at: Instant,
     pub(super) keepalive_interval: Duration,
     pub(super) rekey_interval: Duration,
@@ -573,6 +606,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             relay_scratch: Vec::new(),
             defer_tun_writes: false,
             tun_tx_scratch: Vec::new(),
+            #[cfg(target_os = "linux")]
+            defer_udp_writes: false,
+            #[cfg(target_os = "linux")]
+            udp_batch: udp_batch::UdpBatchIo::new(),
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -855,6 +892,10 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     }
                 } => {
                     let count = res?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.defer_udp_writes = true;
+                    }
                     if use_batch_tun {
                         for i in 0..count {
                             let end = TUN_HEADROOM + tun_sizes[i];
@@ -878,7 +919,14 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                                     }
                                 }
                                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(e) => return Err(e),
+                                Err(e) => {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        self.defer_udp_writes = false;
+                                        self.flush_udp_tx();
+                                    }
+                                    return Err(e);
+                                }
                             }
                         }
                     } else {
@@ -887,9 +935,21 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                             match self.tun.try_read_packet(&mut tun_buf) {
                                 Ok(n) => self.handle_tun_packet(&tun_buf[..n]).await,
                                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(e) => return Err(e),
+                                Err(e) => {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        self.defer_udp_writes = false;
+                                        self.flush_udp_tx();
+                                    }
+                                    return Err(e);
+                                }
                             }
                         }
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.defer_udp_writes = false;
+                        self.flush_udp_tx();
                     }
                 }
                 res = self.socket.recv_from(&mut udp_buf) => {
@@ -900,6 +960,28 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                             }
                             let src = normalize_addr(src);
                             self.handle_udp_packet(&udp_buf[..n], src).await;
+                            #[cfg(target_os = "linux")]
+                            {
+                                match self.udp_batch.recv_batch(&self.socket) {
+                                    Ok(_) => {
+                                        let meta = std::mem::take(&mut self.udp_batch.rx_meta);
+                                        let bufs = std::mem::take(&mut self.udp_batch.rx_bufs);
+                                        for (idx, len, src) in meta.iter() {
+                                            self.handle_udp_packet(&bufs[*idx][..*len], *src).await;
+                                        }
+                                        self.udp_batch.rx_meta = meta;
+                                        self.udp_batch.rx_bufs = bufs;
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                                    Err(e) => {
+                                        self.defer_tun_writes = false;
+                                        self.flush_tun_tx().await;
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             for _ in 1..IO_BATCH_SIZE {
                                 match self.socket.try_recv_from(&mut udp_buf) {
                                     Ok((n, src)) => {
@@ -983,6 +1065,11 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         let now = Instant::now();
         let mut indices_dirty = false;
         let mut to_send = std::mem::take(&mut self.tx_scratch);
+        #[cfg(target_os = "linux")]
+        if !self.defer_udp_writes {
+            to_send.clear();
+        }
+        #[cfg(not(target_os = "linux"))]
         to_send.clear();
         let mut to_relay = std::mem::take(&mut self.relay_scratch);
         to_relay.clear();
@@ -1032,10 +1119,24 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             self.peers.sync_peer_indices(node_id);
         }
 
-        for (addr, pkt) in to_send.drain(..) {
-            let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &pkt, addr).await;
+        #[cfg(target_os = "linux")]
+        {
+            if self.defer_udp_writes {
+                self.tx_scratch = to_send;
+            } else {
+                for (addr, pkt) in to_send.drain(..) {
+                    let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &pkt, addr).await;
+                }
+                self.tx_scratch = to_send;
+            }
         }
-        self.tx_scratch = to_send;
+        #[cfg(not(target_os = "linux"))]
+        {
+            for (addr, pkt) in to_send.drain(..) {
+                let _ = send_udp_family(&self.socket, self.socket_is_ipv6, &pkt, addr).await;
+            }
+            self.tx_scratch = to_send;
+        }
         for pkt in to_relay.drain(..) {
             self.send_relayed(node_id, &pkt).await;
         }
@@ -1218,6 +1319,21 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             self.gossip_roster().await;
             self.gossip_enroll_claims().await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flush_udp_tx(&mut self) {
+        if self.tx_scratch.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.tx_scratch);
+        if let Err(e) = self
+            .udp_batch
+            .send_batch(&self.socket, self.socket_is_ipv6, &mut pending)
+        {
+            tracing::warn!(error = %e, "udp sendmmsg failed");
+        }
+        self.tx_scratch = pending;
     }
 
     async fn flush_tun_tx(&mut self) {

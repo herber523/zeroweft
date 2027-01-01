@@ -9,9 +9,10 @@ use std::time::Duration;
 use zeroweft_core::derive_node_ipv6;
 use zeroweft_net::{
     bind_dual_stack, collect_host_candidates, discover_reflexive_addr, discover_upnp_gateway,
-    probe_relay_latency, query_ipc_snapshot, stun_servers_from_env, DhtDiscovery, EndpointCache,
-    MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel, TunnelConfig,
-    TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT, MAX_HOST_CANDIDATES,
+    probe_relay_latency, query_ipc_snapshot, stun_servers_from_env, udp_socket_buffer_sizes,
+    DhtDiscovery, EndpointCache, MultiDiscovery, NostrDiscovery, PathKind, RelayServer, Tunnel,
+    TunnelConfig, TunnelStatusSnapshot, DEFAULT_STUN_TIMEOUT, DEFAULT_UPNP_TIMEOUT,
+    MAX_HOST_CANDIDATES,
 };
 use zeroweft_tun::{RealTun, TunConfig};
 
@@ -86,13 +87,17 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
         }
     }
 
+    let (rcvbuf, sndbuf) = udp_socket_buffer_sizes(&socket);
     println!(
-        "zeroweft up: node_id={} tun={} listen={} mtu={} peers={}",
+        "zeroweft up: node_id={} tun={} listen={} mtu={} peers={} offload={} rcvbuf={} sndbuf={}",
         hex::encode(identity.node_id()),
         tun_name,
         local_addr,
         cfg.interface.mtu,
-        peers.len()
+        peers.len(),
+        tun.offload_enabled(),
+        rcvbuf.map_or_else(|| "?".to_string(), |v| v.to_string()),
+        sndbuf.map_or_else(|| "?".to_string(), |v| v.to_string()),
     );
 
     let admin_pubkey = parse_admin_pubkey(&cfg.discovery)?;

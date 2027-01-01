@@ -218,6 +218,18 @@ impl RealTun {
     pub fn name(&self) -> io::Result<String> {
         self.device.name()
     }
+
+    /// Returns `true` if Linux `IFF_VNET_HDR` GSO/GRO offload is active on this device.
+    pub fn offload_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.offload_enabled
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 impl AsyncTun for RealTun {

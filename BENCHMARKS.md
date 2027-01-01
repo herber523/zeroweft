@@ -31,12 +31,13 @@ Measured on `zeroweft-test-vm` (Debian 12, kernel `6.1.0-59-cloud-amd64`, 2 vCPU
 
 | Implementation | Avg RTT | TCP Throughput | UDP Throughput (loss / ~goodput) | RSS |
 | --- | ---: | ---: | ---: | ---: |
-| `veth baseline` | 0.06 ms | 33814.9 Mbps | 2504.7 Mbps (0.2% loss) | n/a |
+| `veth baseline` | 0.05 ms | 31295.7 Mbps | 2348.6 Mbps (0.8% loss) | n/a |
 | `zeroweft v0.4.1` | 0.46 ms | 182.0 Mbps | 1100.5 Mbps (87.3% loss, ~140 Mbps goodput) | 4760 KB |
 | `zeroweft v0.4.2` | 0.51 ms | 190.3 Mbps (+4.6%) | 1636.8 Mbps (91.6% loss, ~138 Mbps goodput) | 4848 KB |
-| `WireGuard (kernel)` | 0.27 ms | 1758.0 Mbps | 607.7 Mbps (7.9% loss, ~560 Mbps goodput) | kernel |
+| `zeroweft v0.5.0` | 0.58 ms | **270.2 Mbps (+48.5%)** | 1345.8 Mbps (85.8% loss, ~191 Mbps goodput) | 8348 KB |
+| `WireGuard (kernel)` | 0.32 ms | 1654.2 Mbps | 601.0 Mbps (16.4% loss, ~502 Mbps goodput) | kernel |
 
-> **Analysis:** In `v0.4.2`, removing per-TX `local_addr()` syscalls, caching `ChaCha20Poly1305` ciphers with in-place detached encryption, raising UDP `SO_RCVBUF`/`SO_SNDBUF` to 4 MiB, and gating `sync_peer_indices` / `endpoint_cache.set()` / `unix_now_nanos()` yielded only **+4.6% TCP** (`182.0 -> 190.3 Mbps`) and did not reduce UDP burst loss (`87.3% -> 91.6%`). This confirms the real ceiling (~15k–20k pkt/s at MTU 1280) is **unbatched 1-packet-per-iteration `tokio::select!` TUN/UDP I/O** — not crypto or socket buffer size. The next meaningful performance step requires TUN/UDP batching (`recvmmsg`/`sendmmsg`, GSO/GRO, or dedicated TX/RX tasks).
+> **Analysis:** Combining 32-packet TUN/UDP batch draining, safe Linux `IFF_VNET_HDR` GSO/GRO (`tun-rs`), 4 MiB `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (eliminating `net.core.rmem_max` clamping drops), and 64-packet `sendmmsg`/`recvmmsg` lifted userspace PQ TCP throughput from `182.0 -> 270.2 Mbps` (**+48.5% vs `v0.4.1`**, +82% vs initial `148.2 Mbps`) and UDP goodput from `~140 -> ~191 Mbps` (**+36%**), all under `#![forbid(unsafe_code)]`. Further closing the gap to kernel WireGuard (`1654.2 Mbps`) would require multi-queue parallel TX/RX crypto or zero-copy in-place decrypt pipelines.
 
 Reproduce on any Linux host with `iproute2`, `iputils-ping`, `iperf3`, and (optionally) `wireguard-tools`:
 

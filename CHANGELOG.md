@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.5.0 — 2027-01-01
+
+Linux data-path batching and offload release (**+48.5% TCP** and **+36% UDP
+goodput** vs `v0.4.1`, keeping 100% `#![forbid(unsafe_code)]` and zero
+wire-format changes).
+
+### Performance (Linux)
+- **32-packet TUN/UDP batch draining**: drains up to 32 packets per
+  `tokio::select!` wakeup using `AsyncTun::try_read_packet` and reusable
+  `tx_scratch` / `relay_scratch` buffers.
+- **Safe Linux `IFF_VNET_HDR` GSO/GRO offload**: enables `tun-rs` `.offload(true)`
+  with automatic non-offload fallback, splitting GSO super-packets via
+  `recv_multiple`/`try_recv_multiple` and coalescing inbound bursts via
+  `send_multiple` + `GROTable`.
+- **Bypassed `net.core.{r,w}mem_max` clamping**: sets 4 MiB UDP buffers via
+  safe `nix` `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` under `CAP_NET_ADMIN`, falling
+  back gracefully to `SO_RCVBUF` / `SO_SNDBUF` on `EPERM`.
+- **64-packet `sendmmsg` / `recvmmsg` UDP batch I/O**: flushes entire TUN GSO
+  bursts in one `sendmmsg` syscall and drains UDP RX bursts via `recvmmsg`
+  (`crates/zeroweft-net/src/tunnel/udp_batch.rs`).
+
+### Diagnostics
+- `zw up` startup line now prints `offload`, `rcvbuf`, and `sndbuf` sizes.
+
+### Measured Linux netns impact (Debian 12, 2 vCPU, MTU 1280)
+- TCP throughput: `182.0 Mbps` (`v0.4.1`) / `190.3 Mbps` (`v0.4.2`) → **`270.2 Mbps`** (+48.5%)
+- UDP goodput: `~140 Mbps` (`v0.4.1`) → **`~191 Mbps`** (+36%)
+
 ## v0.4.2 — 2027-01-01
 
 Performance, diagnostics, and CI reliability patch release.
