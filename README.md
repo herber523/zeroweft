@@ -8,13 +8,14 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
-## Real-World Performance (v0.4.2)
+## Real-World Performance (v0.5.0)
 
 Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
 
-- **Memory:** `~4.7 MB RSS` (`4848 KB`)
-- **Latency:** `0.51 ms` avg RTT vs `0.27 ms` kernel WireGuard (`+0.24 ms` userspace overhead)
-- **Throughput (honest gap):** `~190 Mbps` TCP (`zeroweft v0.4.2`, unbatched 1-pkt-per-iteration `tokio::select!` TUN/UDP I/O) vs `~1,758 Mbps` kernel WireGuard (`~9.2×` gap; crypto itself benchmarks at `1,614–1,634 Mbps` single-core on Apple M1, so closing the gap requires `recvmmsg`/`sendmmsg` batching and GSO/GRO)
+- **Memory:** `~8.2 MB RSS` (`8348 KB`, including pre-allocated GSO/GRO & `recvmmsg`/`sendmmsg` batch buffers)
+- **Latency:** `0.58 ms` avg RTT vs `0.32 ms` kernel WireGuard (`+0.26 ms` userspace overhead)
+- **Throughput (honest gap):** `270.2 Mbps` TCP (`zeroweft v0.5.0`, **+48.5%** vs `v0.4.1`'s `182.0 Mbps` with safe Linux GSO/GRO + 4 MiB `SO_RCVBUFFORCE` + `sendmmsg`/`recvmmsg`) vs `1,654.2 Mbps` kernel WireGuard (`~6.1×` gap; all pure safe Rust under `#![forbid(unsafe_code)]`)
+- **UDP goodput:** `~191 Mbps` (`v0.5.0`, **+36%** vs `v0.4.1`'s `~140 Mbps`)
 - **Mobile CGNAT hole punch:** direct `⇄` on first attempt, `30.0 ms` avg RTT, `0.0%` packet loss
 
 ## Architecture
