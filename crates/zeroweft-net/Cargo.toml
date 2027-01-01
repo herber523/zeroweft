@@ -27,4 +27,4 @@ zeroweft-core.workspace = true
 zeroweft-tun.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.32", default-features = false, features = ["socket"] }
+nix = { version = "0.32", default-features = false, features = ["net", "socket"] }

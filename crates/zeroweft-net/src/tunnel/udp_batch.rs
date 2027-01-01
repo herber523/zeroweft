@@ -1,0 +1,141 @@
+//! Safe Linux `recvmmsg` / `sendmmsg` UDP batch I/O helpers built on `nix`.
+
+use std::io::{self, IoSlice, IoSliceMut};
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+
+use nix::sys::socket::{
+    recvmmsg, sendmmsg, ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage,
+};
+use tokio::io::Interest;
+use tokio::net::UdpSocket;
+
+use super::{map_target_for_family, normalize_addr, UDP_BUF_SIZE};
+
+/// Maximum UDP datagrams received or transmitted per `recvmmsg` / `sendmmsg` syscall.
+pub(super) const UDP_BATCH_SIZE: usize = 64;
+
+/// Reusable pre-allocated state for Linux `recvmmsg` / `sendmmsg` batching.
+pub(super) struct UdpBatchIo {
+    tx_headers: MultiHeaders<SockaddrStorage>,
+    rx_headers: MultiHeaders<SockaddrStorage>,
+    tx_addrs: Vec<Option<SockaddrStorage>>,
+    pub(super) rx_bufs: Vec<Vec<u8>>,
+    pub(super) rx_meta: Vec<(usize, usize, SocketAddr)>,
+}
+
+impl UdpBatchIo {
+    pub(super) fn new() -> Self {
+        Self {
+            tx_headers: MultiHeaders::preallocate(UDP_BATCH_SIZE, None),
+            rx_headers: MultiHeaders::preallocate(UDP_BATCH_SIZE, None),
+            tx_addrs: Vec::with_capacity(UDP_BATCH_SIZE),
+            rx_bufs: (0..UDP_BATCH_SIZE)
+                .map(|_| vec![0u8; UDP_BUF_SIZE])
+                .collect(),
+            rx_meta: Vec::with_capacity(UDP_BATCH_SIZE),
+        }
+    }
+
+    /// Receives up to `UDP_BATCH_SIZE` datagrams in a single non-blocking `recvmmsg` syscall.
+    ///
+    /// Populates `self.rx_meta` with `(len, normalized_src)` indexing `self.rx_bufs[i]`.
+    pub(super) fn recv_batch(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        self.rx_meta.clear();
+        let fd = socket.as_raw_fd();
+        let rx_headers = &mut self.rx_headers;
+        let rx_bufs = &mut self.rx_bufs;
+        let rx_meta = &mut self.rx_meta;
+
+        socket.try_io(Interest::READABLE, || {
+            let mut iovs: Vec<[IoSliceMut<'_>; 1]> = rx_bufs
+                .iter_mut()
+                .map(|b| [IoSliceMut::new(b.as_mut_slice())])
+                .collect();
+            let results = recvmmsg(fd, rx_headers, &mut iovs, MsgFlags::MSG_DONTWAIT, None)
+                .map_err(io::Error::from)?;
+            for (i, msg) in results.enumerate() {
+                if let Some(ref storage) = msg.address {
+                    if let Some(addr) = storage_to_socket_addr(storage) {
+                        rx_meta.push((i, msg.bytes, normalize_addr(addr)));
+                    }
+                }
+            }
+            Ok(rx_meta.len())
+        })
+    }
+
+    /// Sends all queued `(target, payload)` datagrams using chunked non-blocking `sendmmsg`.
+    ///
+    /// Preserves buffer capacity on `pending` by clearing after flushing.
+    pub(super) fn send_batch(
+        &mut self,
+        socket: &UdpSocket,
+        is_ipv6: bool,
+        pending: &mut Vec<(SocketAddr, Vec<u8>)>,
+    ) -> io::Result<usize> {
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let fd = socket.as_raw_fd();
+        let mut total_sent = 0usize;
+        let mut start = 0usize;
+        let empty_cmsgs: [ControlMessage<'_>; 0] = [];
+
+        while start < pending.len() {
+            let end = (start + UDP_BATCH_SIZE).min(pending.len());
+            let chunk = &pending[start..end];
+            self.tx_addrs.clear();
+            for (target, _) in chunk {
+                let mapped = map_target_for_family(is_ipv6, *target);
+                self.tx_addrs.push(Some(SockaddrStorage::from(mapped)));
+            }
+            let tx_headers = &mut self.tx_headers;
+            let tx_addrs = &self.tx_addrs;
+
+            let sent = socket.try_io(Interest::WRITABLE, || {
+                let iovs: Vec<[IoSlice<'_>; 1]> = chunk
+                    .iter()
+                    .map(|(_, buf)| [IoSlice::new(buf.as_slice())])
+                    .collect();
+                let results = sendmmsg(
+                    fd,
+                    tx_headers,
+                    &iovs,
+                    tx_addrs.as_slice(),
+                    &empty_cmsgs,
+                    MsgFlags::MSG_DONTWAIT,
+                )
+                .map_err(io::Error::from)?;
+                let mut count = 0usize;
+                for _ in results {
+                    count += 1;
+                }
+                Ok(count)
+            });
+
+            match sent {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_sent += n;
+                    start += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    pending.clear();
+                    return Err(e);
+                }
+            }
+        }
+        pending.clear();
+        Ok(total_sent)
+    }
+}
+
+fn storage_to_socket_addr(storage: &SockaddrStorage) -> Option<SocketAddr> {
+    if let Some(v4) = storage.as_sockaddr_in() {
+        Some(SocketAddr::from(*v4))
+    } else {
+        storage.as_sockaddr_in6().map(|v6| SocketAddr::from(*v6))
+    }
+}
