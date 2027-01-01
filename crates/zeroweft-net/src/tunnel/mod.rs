@@ -25,7 +25,7 @@ use zeroweft_core::{
     RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist,
     SignedEpochKey,
 };
-use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun};
+use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun, TUN_BATCH_SIZE, TUN_HEADROOM};
 
 use crate::acl::allow_packet;
 use crate::cache::{EndpointCache, EnrollClaim};
@@ -376,6 +376,11 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     tx_scratch: Vec<(SocketAddr, Vec<u8>)>,
     /// Reusable relay send queue scratch buffer.
     relay_scratch: Vec<Vec<u8>>,
+    /// When `true`, inbound decrypted packets are queued in `tun_tx_scratch` for
+    /// a single GRO-coalesced `write_packets` flush after draining a UDP burst.
+    defer_tun_writes: bool,
+    /// Reusable inbound L3 packet batch buffer (each entry has `TUN_HEADROOM` leading bytes).
+    tun_tx_scratch: Vec<Vec<u8>>,
     started_at: Instant,
     pub(super) keepalive_interval: Duration,
     pub(super) rekey_interval: Duration,
@@ -566,6 +571,8 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             cookie_load_threshold: config.cookie_load_threshold,
             tx_scratch: Vec::with_capacity(IO_BATCH_SIZE),
             relay_scratch: Vec::new(),
+            defer_tun_writes: false,
+            tun_tx_scratch: Vec::new(),
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -765,6 +772,24 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         tokio::pin!(shutdown);
         let mut tun_buf = vec![0u8; TUN_BUF_SIZE];
         let mut udp_buf = vec![0u8; UDP_BUF_SIZE];
+        let use_batch_tun = self.tun.supports_batch_io();
+        let mut raw_tun_buf = if use_batch_tun {
+            vec![0u8; 65536 + TUN_HEADROOM]
+        } else {
+            Vec::new()
+        };
+        let mut tun_batch_bufs: Vec<Vec<u8>> = if use_batch_tun {
+            (0..TUN_BATCH_SIZE)
+                .map(|_| vec![0u8; TUN_BUF_SIZE + TUN_HEADROOM])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut tun_sizes = if use_batch_tun {
+            vec![0usize; TUN_BATCH_SIZE]
+        } else {
+            Vec::new()
+        };
         let mut tick = tokio::time::interval(self.tick_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -814,20 +839,65 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     }
                     return Ok(());
                 }
-                res = self.tun.read_packet(&mut tun_buf) => {
-                    let n = res?;
-                    self.handle_tun_packet(&tun_buf[..n]).await;
-                    for _ in 1..IO_BATCH_SIZE {
-                        match self.tun.try_read_packet(&mut tun_buf) {
-                            Ok(n) => self.handle_tun_packet(&tun_buf[..n]).await,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
+                res = async {
+                    if use_batch_tun {
+                        self.tun
+                            .read_packets(
+                                &mut raw_tun_buf,
+                                &mut tun_batch_bufs,
+                                &mut tun_sizes,
+                                TUN_HEADROOM,
+                            )
+                            .await
+                    } else {
+                        let n = self.tun.read_packet(&mut tun_buf).await?;
+                        Ok(n)
+                    }
+                } => {
+                    let count = res?;
+                    if use_batch_tun {
+                        for i in 0..count {
+                            let end = TUN_HEADROOM + tun_sizes[i];
+                            self.handle_tun_packet(&tun_batch_bufs[i][TUN_HEADROOM..end])
+                                .await;
+                        }
+                        for _ in 1..IO_BATCH_SIZE {
+                            match self.tun.try_read_packets(
+                                &mut raw_tun_buf,
+                                &mut tun_batch_bufs,
+                                &mut tun_sizes,
+                                TUN_HEADROOM,
+                            ) {
+                                Ok(c) => {
+                                    for i in 0..c {
+                                        let end = TUN_HEADROOM + tun_sizes[i];
+                                        self.handle_tun_packet(
+                                            &tun_batch_bufs[i][TUN_HEADROOM..end],
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    } else {
+                        self.handle_tun_packet(&tun_buf[..count]).await;
+                        for _ in 1..IO_BATCH_SIZE {
+                            match self.tun.try_read_packet(&mut tun_buf) {
+                                Ok(n) => self.handle_tun_packet(&tun_buf[..n]).await,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
                 res = self.socket.recv_from(&mut udp_buf) => {
                     match res {
                         Ok((n, src)) => {
+                            if use_batch_tun {
+                                self.defer_tun_writes = true;
+                            }
                             let src = normalize_addr(src);
                             self.handle_udp_packet(&udp_buf[..n], src).await;
                             for _ in 1..IO_BATCH_SIZE {
@@ -840,8 +910,16 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                                     // On Windows, ICMP Port Unreachable after probing a dead UDP port
                                     // surfaces as WSAECONNRESET (10054). Ignore and continue draining.
                                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
-                                    Err(e) => return Err(e),
+                                    Err(e) => {
+                                        self.defer_tun_writes = false;
+                                        self.flush_tun_tx().await;
+                                        return Err(e);
+                                    }
                                 }
+                            }
+                            if use_batch_tun {
+                                self.defer_tun_writes = false;
+                                self.flush_tun_tx().await;
                             }
                         }
                         // On Windows, ICMP Port Unreachable after probing a dead UDP port surfaces
@@ -1099,7 +1177,14 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         && allow_packet(&p.acl_rules, &plaintext)
                 });
                 if allowed {
-                    let _ = self.tun.write_packet(&plaintext).await;
+                    if self.defer_tun_writes {
+                        let mut framed = Vec::with_capacity(TUN_HEADROOM + plaintext.len());
+                        framed.resize(TUN_HEADROOM, 0);
+                        framed.extend_from_slice(&plaintext);
+                        self.tun_tx_scratch.push(framed);
+                    } else {
+                        let _ = self.tun.write_packet(&plaintext).await;
+                    }
                 }
             }
             ReceiveEvent::BlocklistGossip(bytes) => {
@@ -1133,6 +1218,16 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             self.gossip_roster().await;
             self.gossip_enroll_claims().await;
         }
+    }
+
+    async fn flush_tun_tx(&mut self) {
+        if self.tun_tx_scratch.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(&mut self.tun_tx_scratch);
+        let _ = self.tun.write_packets(&mut batch, TUN_HEADROOM).await;
+        batch.clear();
+        self.tun_tx_scratch = batch;
     }
 
     pub(super) fn save_endpoint_cache_async(&self) -> Option<tokio::task::JoinHandle<()>> {
