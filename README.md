@@ -8,6 +8,15 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
+## Real-World Performance (v0.4.2)
+
+Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
+
+- **Memory:** `~4.7 MB RSS` (`4848 KB`)
+- **Latency:** `0.51 ms` avg RTT vs `0.27 ms` kernel WireGuard (`+0.24 ms` userspace overhead)
+- **Throughput (honest gap):** `~190 Mbps` TCP (`zeroweft v0.4.2`, unbatched 1-pkt-per-iteration `tokio::select!` TUN/UDP I/O) vs `~1,758 Mbps` kernel WireGuard (`~9.2×` gap; crypto itself benchmarks at `1,614–1,634 Mbps` single-core on Apple M1, so closing the gap requires `recvmmsg`/`sendmmsg` batching and GSO/GRO)
+- **Mobile CGNAT hole punch:** direct `⇄` on first attempt, `30.0 ms` avg RTT, `0.0%` packet loss
+
 ## Architecture
 
 ```text
