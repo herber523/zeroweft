@@ -85,7 +85,7 @@ impl UdpBatchIo {
         &mut self,
         socket: &UdpSocket,
         is_ipv6: bool,
-        pending: &mut Vec<(SocketAddr, Vec<u8>)>,
+        pending: &mut [(SocketAddr, Vec<u8>)],
     ) -> io::Result<usize> {
         if pending.is_empty() {
             return Ok(0);
