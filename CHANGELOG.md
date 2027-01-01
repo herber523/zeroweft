@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.4.2 — 2027-01-01
+
+Performance, diagnostics, and CI reliability patch release.
+
+### Performance
+- **Data-path hot-loop optimizations**: raised UDP `SO_RCVBUF` / `SO_SNDBUF`
+  to 4 MiB (best-effort), cached `socket_is_ipv6` to remove per-TX
+  `local_addr()` (`getsockname`) syscalls, cached `ChaCha20Poly1305` cipher
+  instances in `SessionKeys` with in-place detached encryption (keeping
+  `ZeroizeOnDrop` and redacted `Debug`), and gated `sync_peer_indices`,
+  `endpoint_cache.set()`, and `unix_now_nanos()` to actual state changes.
+
+### Diagnostics & Benchmarks
+- **`zw doctor` dual-stack STUN fix**: `classify_nat_heuristic` now groups
+  STUN samples by address family so IPv6 + IPv4 responses no longer trigger
+  false `[warn] Symmetric NAT` warnings.
+- **`scripts/bench_vs_wireguard.sh`**: fixed Python 3.11 f-string syntax,
+  `listen_port` injection under `[interface]`, and UDP receiver
+  `lost_percent` reporting.
+
+### CI & Packaging
+- Restricted `test-macos` in CI to `workflow_dispatch` to avoid `push: main`
+  queue collisions with `release.yml`.
+- Removed stale `packaging/Formula/zeroweft.rb`.
+
 ## v0.4.1 — 2026-12-30
 
 Security and audit-readiness release. Supersedes the unpublished v0.4.0 tag
