@@ -8,7 +8,7 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
-## Real-World Performance (v0.7.0 / v0.9.0)
+## Real-World Performance (v0.7.0 / v0.9.1)
 
 Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
 
@@ -52,7 +52,7 @@ crates/
 
 ### Prebuilt Binaries
 
-Download release archives, `SHA256SUMS.txt`, and Sigstore keyless `.bundle` signatures (`cosign verify-blob`) for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases). Service templates (`systemd`, `launchd`) and `Dockerfile` live under [`packaging/`](packaging/).
+Download release archives, `SHA256SUMS.txt`, and Sigstore keyless `.bundle` signatures (`cosign verify-blob`) for Linux (`x86_64`), macOS (`aarch64`), Windows (`x86_64`), and Android preview (`zw-v*-android-arm64.apk`) from [GitHub Releases](https://github.com/herber523/zeroweft/releases). Service templates (`systemd`, `launchd`) and `Dockerfile` live under [`packaging/`](packaging/).
 
 ### Build from Source
 
@@ -220,7 +220,7 @@ Preview Android client built on the embeddable Rust core (`zeroweft-core::enroll
 
 - **Storage & VPN service:** Android Keystore AES-GCM atomic state wrapping, `VpnService` with `addDisallowedApplication` self-bypass, and Android 14 `specialUse` Foreground Service.
 - **UI & onboarding:** Live mesh view with 60s sparkline and QR / deep-link enrollment with explicit user confirmation.
-- **Status:** Verified on tinydroid; real-device NAT/Doze testing and automated APK release builds are upcoming. See [android/README.md](android/README.md) and [docs/android-spec.md](docs/android-spec.md).
+- **Status:** Verified on tinydroid; prebuilt `zw-v*-android-arm64.apk` is attached to [GitHub Releases](https://github.com/herber523/zeroweft/releases) (real-device NAT/Doze testing is upcoming). See [android/README.md](android/README.md) and [docs/android-spec.md](docs/android-spec.md).
 
 ## Upgrading
 
