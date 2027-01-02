@@ -125,6 +125,7 @@ code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
 <div class="nav-right">
 <a href="#how" data-en="How it works" data-zh="怎麼連">How it works</a>
 <a href="#trust" data-en="Trust" data-zh="誰看得到什麼">Trust</a>
+<a href="#benchmarks" data-en="Benchmarks" data-zh="效能實測">Benchmarks</a>
 <a href="#quickstart" data-en="Quickstart" data-zh="馬上開始">Quickstart</a>
 <a href="https://github.com/herber523/zeroweft" rel="noopener">GitHub</a>
 <button class="lang-btn" id="langBtn" type="button">繁中</button>
@@ -386,6 +387,38 @@ code{font-family:var(--mono);font-size:.9em;color:var(--accent)}
 <td data-en="LAN-style virtual networks" data-zh="需要區網感覺的人">LAN-style virtual networks</td>
 <td data-en="Self-hosters with fixed infrastructure" data-zh="有固定基礎設施、習慣自架的人">Self-hosters with fixed infrastructure</td></tr>
 </tbody></table></div>
+</section>
+
+<!-- 5b BENCHMARKS -->
+<section id="benchmarks">
+<h2 class="center" data-en="Real-World Performance" data-zh="效能實測">Real-World Performance</h2>
+<p class="sec-sub center" data-en="Measured on v0.7.0 against kernel WireGuard on the same VM — pure safe Rust userspace with post-quantum encryption." data-zh="v0.7.0 與核心 WireGuard 於同一台 VM 的實測對比——純安全 Rust 使用者空間實作，內建後量子加密。">Measured on v0.7.0 against kernel WireGuard on the same VM — pure safe Rust userspace with post-quantum encryption.</p>
+<div class="table-wrap"><table>
+<thead><tr><th data-en="Metric" data-zh="指標">Metric</th><th data-en="zeroweft v0.7.0 (100% safe Rust userspace PQ)" data-zh="zeroweft v0.7.0（100% safe Rust 使用者空間後量子）">zeroweft v0.7.0 (100% safe Rust userspace PQ)</th><th data-en="WireGuard (kernel)" data-zh="WireGuard（核心模組）">WireGuard (kernel)</th></tr></thead>
+<tbody>
+<tr><td><strong data-en="TCP Throughput" data-zh="TCP 吞吐量">TCP Throughput</strong></td>
+<td class="hl" data-en="1,003.9 Mbps (54.4% of kernel WG)" data-zh="1,003.9 Mbps（達核心 WG 之 54.4%）">1,003.9 Mbps (54.4% of kernel WG)</td>
+<td>1,845.8 Mbps</td></tr>
+<tr><td><strong data-en="UDP Goodput (1280 B)" data-zh="UDP 實際吞吐 (1280 B)">UDP Goodput (1280 B)</strong></td>
+<td class="hl" data-en="~440 Mbps (79% of kernel WG)" data-zh="~440 Mbps（達核心 WG 之 79%）">~440 Mbps (79% of kernel WG)</td>
+<td>~555 Mbps</td></tr>
+<tr><td><strong data-en="Avg RTT" data-zh="平均延遲 (RTT)">Avg RTT</strong></td>
+<td class="hl">0.34 ms</td>
+<td>0.20 ms</td></tr>
+<tr><td><strong data-en="64 B Small-Packet UDP" data-zh="64 B 小封包 UDP">64 B Small-Packet UDP</strong></td>
+<td class="hl" data-en="50,799 rx pps (0.017 ms jitter)" data-zh="50,799 rx pps（0.017 ms 抖動）">50,799 rx pps (0.017 ms jitter)</td>
+<td>—</td></tr>
+<tr><td><strong data-en="Relay TCP (WebSocket blind relay)" data-zh="中繼 TCP（WebSocket 盲轉發）">Relay TCP (WebSocket blind relay)</strong></td>
+<td class="hl" data-en="109.4 Mbps (0 drops)" data-zh="109.4 Mbps（0 丟包）">109.4 Mbps (0 drops)</td>
+<td>n/a</td></tr>
+<tr><td><strong data-en="Memory (RSS)" data-zh="記憶體 (RSS)">Memory (RSS)</strong></td>
+<td class="hl" data-en="8.4 MB startup (~12.8 MB peak under load)" data-zh="啟動 8.4 MB（滿載峰值 ~12.8 MB）">8.4 MB startup (~12.8 MB peak under load)</td>
+<td data-en="kernel" data-zh="核心">kernel</td></tr>
+<tr><td><strong data-en="Safety / Crypto" data-zh="安全性 / 加密">Safety / Crypto</strong></td>
+<td class="hl" data-en="100% #![forbid(unsafe_code)] + ML-KEM-768 + X25519 PQ" data-zh="100% #![forbid(unsafe_code)] + ML-KEM-768 + X25519 後量子">100% #![forbid(unsafe_code)] + ML-KEM-768 + X25519 PQ</td>
+<td data-en="C kernel module (classical)" data-zh="C 核心模組（傳統加密）">C kernel module (classical)</td></tr>
+</tbody></table></div>
+<p class="note center"><span data-en="Measured on Debian 12, 2 vCPU (e2-medium), Linux netns, MTU 1280, GRO + UDP GSO + concurrent TX/RX; 8.4 MB is startup lazy-allocated RSS (~12.8 MB peak under full load). See " data-zh="實測環境：Debian 12、2 vCPU（e2-medium）、Linux netns、MTU 1280、GRO + UDP GSO + 併發 TX/RX；8.4 MB 為啟動時 lazy-allocated RSS（滿載峰值約 12.8 MB）。完整方法與版本歷程請見 ">Measured on Debian 12, 2 vCPU (e2-medium), Linux netns, MTU 1280, GRO + UDP GSO + concurrent TX/RX; 8.4 MB is startup lazy-allocated RSS (~12.8 MB peak under full load). See </span><a href="https://github.com/herber523/zeroweft/blob/main/BENCHMARKS.md" rel="noopener">BENCHMARKS.md</a><span data-en=" for full methodology and version history." data-zh="。"> for full methodology and version history.</span></p>
 </section>
 
 <!-- 6 QUICKSTART -->
