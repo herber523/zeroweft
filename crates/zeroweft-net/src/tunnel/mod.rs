@@ -330,7 +330,8 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) tun: Arc<T>,
     pub(super) socket: Arc<UdpSocket>,
     pub(super) socket_is_ipv6: bool,
-    tx_fast_table: Arc<std::sync::RwLock<tx_fast::TxFastTable>>,
+    tx_fast_tx: tokio::sync::watch::Sender<Arc<tx_fast::TxFastTable>>,
+    slow_tx_drops: Arc<std::sync::atomic::AtomicU64>,
     pub(super) peers: PeerTable,
     pub(super) discovery: Arc<D>,
     pub(super) maint_tx: mpsc::Sender<MaintEvent>,
@@ -532,7 +533,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let socket = Arc::new(socket);
         let tun = Arc::new(tun);
         let socket_is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
-        let tx_fast_table = Arc::new(std::sync::RwLock::new(tx_fast::TxFastTable::new()));
+        let (tx_fast_tx, _) =
+            tokio::sync::watch::channel(Arc::new(tx_fast::TxFastTable::default()));
+        let slow_tx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
 
         Self {
@@ -540,7 +543,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             tun,
             socket,
             socket_is_ipv6,
-            tx_fast_table,
+            tx_fast_tx,
+            slow_tx_drops,
             peers,
             discovery: Arc::new(discovery),
             maint_tx,
@@ -805,7 +809,14 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
     }
 
-    /// Rebuilds the concurrent fast-path TX table from established direct peers.
+    /// Returns the total number of outbound packets dropped because the slow-path
+    /// TX channel was full.
+    pub fn slow_tx_drops(&self) -> u64 {
+        self.slow_tx_drops
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Rebuilds and publishes an immutable fast-path TX table snapshot via `watch`.
     /// Called only on control-plane state changes (handshake, rekey, endpoint change, revoke, roster sync).
     pub(super) fn rebuild_tx_fast_table(&self) {
         let mut entries = Vec::new();
@@ -825,11 +836,12 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 tx,
                 tx_bytes: Arc::clone(&peer.fast_tx_bytes),
                 tx_packets: Arc::clone(&peer.fast_tx_packets),
+                last_tx_ms: Arc::clone(&peer.fast_last_tx_ms),
             });
         }
-        if let Ok(mut guard) = self.tx_fast_table.write() {
-            guard.replace(entries);
-        }
+        let _ = self
+            .tx_fast_tx
+            .send(Arc::new(tx_fast::TxFastTable::from_entries(entries)));
     }
 
     /// Runs the tunnel event loop until `shutdown` resolves.
@@ -844,14 +856,21 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         self.rebuild_tx_fast_table();
         let (slow_tx_tx, mut slow_tx_rx) = mpsc::channel::<Vec<u8>>(tx_fast::SLOW_TX_CHANNEL_CAP);
         let (tx_stop_tx, tx_stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let tx_task = tokio::spawn(tx_fast::run_tx_loop(
-            Arc::clone(&self.tun),
-            Arc::clone(&self.socket),
-            self.socket_is_ipv6,
-            Arc::clone(&self.tx_fast_table),
-            slow_tx_tx,
-            tx_stop_rx,
-        ));
+        let (tx_err_tx, mut tx_err_rx) = tokio::sync::oneshot::channel::<io::Error>();
+        let tx_task = tokio::spawn(tx_fast::run_tx_loop(tx_fast::TxLoopArgs {
+            tun: Arc::clone(&self.tun),
+            socket: Arc::clone(&self.socket),
+            socket_is_ipv6: self.socket_is_ipv6,
+            table_rx: self.tx_fast_tx.subscribe(),
+            slow_tx: slow_tx_tx,
+            slow_tx_drops: Arc::clone(&self.slow_tx_drops),
+            started_at: self.started_at,
+            stop: tx_stop_rx,
+            err_tx: tx_err_tx,
+        }));
+        let mut slow_tx_closed = false;
+        let mut tx_err_done = false;
+        let mut maint_rx_closed = false;
 
         // Auto-connect to blind relay if configured and not already attached.
         if self.relay.is_none() {
@@ -901,9 +920,31 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     }
                     return Ok(());
                 }
-                maybe_slow = slow_tx_rx.recv() => {
-                    if let Some(pkt) = maybe_slow {
-                        self.handle_tun_packet(&pkt).await;
+                res = &mut tx_err_rx, if !tx_err_done => {
+                    match res {
+                        Ok(err) => {
+                            let _ = tx_task.await;
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            tx_err_done = true;
+                        }
+                    }
+                }
+                maybe_slow = slow_tx_rx.recv(), if !slow_tx_closed => {
+                    match maybe_slow {
+                        Some(pkt) => {
+                            self.handle_tun_packet(&pkt).await;
+                            for _ in 1..IO_BATCH_SIZE {
+                                match slow_tx_rx.try_recv() {
+                                    Ok(p) => self.handle_tun_packet(&p).await,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        None => {
+                            slow_tx_closed = true;
+                        }
                     }
                 }
                 res = self.socket.recv_from(&mut udp_buf) => {
@@ -926,8 +967,13 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                                         self.udp_batch.rx_meta = meta;
                                         self.udp_batch.rx_bufs = bufs;
                                     }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::WouldBlock
+                                                | io::ErrorKind::ConnectionReset
+                                                | io::ErrorKind::Interrupted
+                                        ) => {}
                                     Err(e) => {
                                         self.defer_tun_writes = false;
                                         self.flush_tun_tx().await;
@@ -944,8 +990,16 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                                     // On Windows, ICMP Port Unreachable after probing a dead UDP port
-                                    // surfaces as WSAECONNRESET (10054). Ignore and continue draining.
-                                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                                    // surfaces as WSAECONNRESET (10054). Ignore EINTR and continue draining.
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::ConnectionReset
+                                                | io::ErrorKind::Interrupted
+                                        ) =>
+                                    {
+                                        continue
+                                    }
                                     Err(e) => {
                                         self.defer_tun_writes = false;
                                         self.flush_tun_tx().await;
@@ -959,8 +1013,15 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                             }
                         }
                         // On Windows, ICMP Port Unreachable after probing a dead UDP port surfaces
-                        // as WSAECONNRESET (10054) on the next recv_from(). Ignore and continue.
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                        // as WSAECONNRESET (10054) on the next recv_from(). Ignore EINTR and continue.
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -993,9 +1054,10 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     #[cfg(not(unix))]
                     let _ = maybe_ipc;
                 }
-                maybe_maint = self.maint_rx.recv() => {
-                    if let Some(ev) = maybe_maint {
-                        self.handle_maint_event(ev).await;
+                maybe_maint = self.maint_rx.recv(), if !maint_rx_closed => {
+                    match maybe_maint {
+                        Some(ev) => self.handle_maint_event(ev).await,
+                        None => maint_rx_closed = true,
                     }
                 }
                 _ = tick.tick() => {
@@ -1223,8 +1285,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         framed.resize(TUN_HEADROOM, 0);
                         framed.extend_from_slice(&plaintext);
                         self.tun_tx_scratch.push(framed);
-                    } else {
-                        let _ = self.tun.write_packet(&plaintext).await;
+                    } else if let Err(e) = self.tun.write_packet(&plaintext).await {
+                        tracing::warn!(error = %e, "tun write_packet failed");
                     }
                 }
             }
@@ -1266,7 +1328,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             return;
         }
         let mut batch = std::mem::take(&mut self.tun_tx_scratch);
-        let _ = self.tun.write_packets(&mut batch, TUN_HEADROOM).await;
+        if let Err(e) = self.tun.write_packets(&mut batch, TUN_HEADROOM).await {
+            tracing::warn!(error = %e, count = batch.len(), "tun write_packets failed");
+        }
         batch.clear();
         self.tun_tx_scratch = batch;
     }

@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
 use zeroweft_core::{
@@ -57,6 +57,8 @@ pub struct PeerEntry {
     pub rx_packets: u64,
     pub fast_tx_bytes: Arc<AtomicU64>,
     pub fast_tx_packets: Arc<AtomicU64>,
+    /// Monotonic milliseconds since tunnel start + 1 (`0` = no fast-path TX yet).
+    pub fast_last_tx_ms: Arc<AtomicU64>,
     pub prev_tx_bytes: u64,
     pub prev_rx_bytes: u64,
     pub tx_bps: u64,
@@ -85,6 +87,20 @@ impl PeerEntry {
     pub fn total_tx_packets(&self) -> u64 {
         self.tx_packets
             .saturating_add(self.fast_tx_packets.load(Ordering::Relaxed))
+    }
+
+    /// Returns the most recent TX instant across both slow-path and fast-path sends.
+    pub fn effective_last_tx(&self, started_at: Instant) -> Option<Instant> {
+        let raw = self.fast_last_tx_ms.load(Ordering::Relaxed);
+        let fast = if raw == 0 {
+            None
+        } else {
+            Some(started_at + Duration::from_millis(raw - 1))
+        };
+        match (self.last_tx, fast) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn record_tx(&mut self, bytes: usize) {
@@ -188,6 +204,7 @@ impl PeerTable {
                     rx_packets: 0,
                     fast_tx_bytes: Arc::new(AtomicU64::new(0)),
                     fast_tx_packets: Arc::new(AtomicU64::new(0)),
+                    fast_last_tx_ms: Arc::new(AtomicU64::new(0)),
                     prev_tx_bytes: 0,
                     prev_rx_bytes: 0,
                     tx_bps: 0,
@@ -330,6 +347,7 @@ impl PeerTable {
                     rx_packets: 0,
                     fast_tx_bytes: Arc::new(AtomicU64::new(0)),
                     fast_tx_packets: Arc::new(AtomicU64::new(0)),
+                    fast_last_tx_ms: Arc::new(AtomicU64::new(0)),
                     prev_tx_bytes: 0,
                     prev_rx_bytes: 0,
                     tx_bps: 0,

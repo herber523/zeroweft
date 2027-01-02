@@ -124,7 +124,13 @@ impl UdpBatchIo {
                         Err(e)
                             if matches!(
                                 e.raw_os_error().map(Errno::from_raw),
-                                Some(Errno::EINVAL | Errno::EIO | Errno::EOPNOTSUPP)
+                                Some(
+                                    Errno::EINVAL
+                                        | Errno::EIO
+                                        | Errno::EOPNOTSUPP
+                                        | Errno::EMSGSIZE
+                                        | Errno::ENOBUFS
+                                )
                             ) =>
                         {
                             self.gso_disabled = true;
@@ -167,12 +173,24 @@ impl UdpBatchIo {
             });
 
             match sent {
-                Ok(0) => break,
+                Ok(0) => {
+                    tracing::warn!(
+                        dropped = pending.len() - start,
+                        "udp sendmmsg returned 0; dropping unsent datagrams"
+                    );
+                    break;
+                }
                 Ok(n) => {
                     total_sent += n;
                     start += n;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    tracing::warn!(
+                        dropped = pending.len() - start,
+                        "udp sendmmsg hit WouldBlock; dropping unsent datagrams"
+                    );
+                    break;
+                }
                 Err(e) => {
                     return Err(e);
                 }

@@ -358,8 +358,10 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         let ids = self.peers.peer_ids();
+        let started_at = self.started_at;
         let mut stale_detected = false;
         let mut suspect_detected = false;
+        let mut tx_table_dirty = false;
         let suspect_after = path_suspect_after(self.stale_peer_timeout);
 
         // Detect stale peers (no authenticated RX beyond stale_peer_timeout) and reset them
@@ -404,7 +406,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     p.engine.is_established(),
                     p.endpoint.is_some(),
                     p.last_authenticated_rx,
-                    p.last_tx,
+                    p.effective_last_tx(self.started_at),
                     now,
                     suspect_after,
                 )
@@ -613,6 +615,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         );
                     }
                     peer.endpoint = None;
+                    tx_table_dirty = true;
                 }
                 if !peer.engine.has_pending_handshake()
                     && peer
@@ -629,7 +632,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     }
                 }
                 if peer
-                    .last_tx
+                    .effective_last_tx(started_at)
                     .is_none_or(|t| now.duration_since(t) >= self.keepalive_interval)
                 {
                     if let Ok(ka) = peer.engine.make_keepalive() {
@@ -669,7 +672,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         }
                     }
                     if peer
-                        .last_tx
+                        .effective_last_tx(started_at)
                         .is_none_or(|t| now.duration_since(t) >= self.keepalive_interval)
                     {
                         if let Ok(ka) = peer.engine.make_keepalive() {
@@ -682,7 +685,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             self.peers.sync_peer_indices(node_id);
         }
 
-        self.rebuild_tx_fast_table();
+        if tx_table_dirty {
+            self.rebuild_tx_fast_table();
+        }
         for (addr, pkt) in outbound {
             let _ = send_udp(&self.socket, &pkt, addr).await;
         }

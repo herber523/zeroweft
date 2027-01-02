@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use ipnet::IpNet;
 use tokio::sync::{mpsc, Mutex};
@@ -264,6 +265,23 @@ impl AsyncTun for RealTun {
     }
 
     fn try_read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            let mut framed = vec![0u8; TUN_HEADROOM + buf.len()];
+            let n = self.device.try_recv(&mut framed)?;
+            if n <= tun_rs::VIRTIO_NET_HDR_LEN {
+                return Err(io::Error::other("short virtio_net_hdr packet from TUN"));
+            }
+            let payload_len = n - tun_rs::VIRTIO_NET_HDR_LEN;
+            if payload_len > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TUN packet exceeds caller buffer",
+                ));
+            }
+            buf[..payload_len].copy_from_slice(&framed[tun_rs::VIRTIO_NET_HDR_LEN..n]);
+            return Ok(payload_len);
+        }
         self.device.try_recv(buf)
     }
 
@@ -313,12 +331,14 @@ impl AsyncTun for RealTun {
 pub struct MockTun {
     rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     tx: mpsc::Sender<Vec<u8>>,
+    injected_error: Arc<StdMutex<Option<io::ErrorKind>>>,
 }
 
 /// Test-side handle paired with a [`MockTun`].
 pub struct MockTunHandle {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
+    injected_error: Arc<StdMutex<Option<io::ErrorKind>>>,
 }
 
 impl MockTun {
@@ -326,14 +346,17 @@ impl MockTun {
     pub fn pair(capacity: usize) -> (Self, MockTunHandle) {
         let (in_tx, in_rx) = mpsc::channel(capacity);
         let (out_tx, out_rx) = mpsc::channel(capacity);
+        let injected_error = Arc::new(StdMutex::new(None));
         (
             Self {
                 rx: Mutex::new(in_rx),
                 tx: out_tx,
+                injected_error: Arc::clone(&injected_error),
             },
             MockTunHandle {
                 tx: in_tx,
                 rx: out_rx,
+                injected_error,
             },
         )
     }
@@ -348,6 +371,16 @@ impl MockTunHandle {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mock tun closed"))
     }
 
+    /// Injects an I/O error to be returned by the next [`MockTun::read_packet`] call.
+    pub async fn inject_error(&self, kind: io::ErrorKind) -> io::Result<()> {
+        if let Ok(mut guard) = self.injected_error.lock() {
+            *guard = Some(kind);
+        }
+        // Wake any pending read_packet() call.
+        let _ = self.tx.send(Vec::new()).await;
+        Ok(())
+    }
+
     /// Receives an inbound L3 packet written by the tunnel into the TUN device.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         self.rx.recv().await
@@ -356,11 +389,21 @@ impl MockTunHandle {
 
 impl AsyncTun for MockTun {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Ok(mut guard) = self.injected_error.lock() {
+            if let Some(kind) = guard.take() {
+                return Err(io::Error::from(kind));
+            }
+        }
         let mut rx = self.rx.lock().await;
         let pkt = rx
             .recv()
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "mock tun closed"))?;
+        if let Ok(mut guard) = self.injected_error.lock() {
+            if let Some(kind) = guard.take() {
+                return Err(io::Error::from(kind));
+            }
+        }
         if pkt.len() > buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
