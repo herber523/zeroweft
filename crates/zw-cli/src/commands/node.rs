@@ -335,6 +335,7 @@ fn cmd_invite_enroll(config: Option<PathBuf>, name: String, qr: bool) -> Result<
         cfg.discovery.network_epoch,
         &enroll_identity.ed25519_secret_bytes(),
         &delegation,
+        cfg.discovery.relay_url.as_deref(),
     )?;
     eprintln!("warning: enrollment blob for '{name}' is valid 15 minutes, first claim only; send privately.");
     println!("{uri}");
@@ -375,6 +376,7 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
         epoch,
         enroll_key,
         delegation,
+        relay_url,
     } = decode_enroll_uri(encoded)?;
     if !delegation.verify(&admin_id, zeroweft_net::unix_now_secs()) {
         return Err("enrollment delegation invalid or expired (15 min window)".to_string());
@@ -435,19 +437,21 @@ fn cmd_join_enroll(encoded: &str, config: Option<PathBuf>, force: bool) -> Resul
     write_private_file(&delegation_path, &delegation.encode())?;
 
     let raw_cfg = fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
-    let updated = update_discovery_toml(
-        &raw_cfg,
-        &hex::encode(secret),
-        epoch,
-        &[
-            ("admin_pubkey", hex::encode(admin_id)),
-            ("node_cert_path", cert_path.to_string_lossy().into_owned()),
-            (
-                "delegation_path",
-                delegation_path.to_string_lossy().into_owned(),
-            ),
-        ],
-    )?;
+    let mut extra = vec![
+        ("admin_pubkey", hex::encode(admin_id)),
+        ("node_cert_path", cert_path.to_string_lossy().into_owned()),
+        (
+            "delegation_path",
+            delegation_path.to_string_lossy().into_owned(),
+        ),
+    ];
+    // The invite carries the admin's blind-relay URL (same value as the
+    // admin's [discovery] relay_url) so this node gets a relay fallback
+    // without manual config. Absent in older invites: leave config as-is.
+    if let Some(url) = &relay_url {
+        extra.push(("relay_url", url.clone()));
+    }
+    let updated = update_discovery_toml(&raw_cfg, &hex::encode(secret), epoch, &extra)?;
     write_private_file(&path, updated.as_bytes())?;
     println!(
         "enrolled as '{}' (cert valid 7 days, first-claim); run `zw up`",

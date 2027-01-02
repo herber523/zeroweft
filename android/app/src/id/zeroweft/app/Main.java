@@ -6,7 +6,7 @@ import java.util.*; import java.util.concurrent.*; import java.util.concurrent.a
 import android.content.*; import org.json.*;
 
 public class Main extends Activity {
-  TextView status, detail, down, up, summary;
+  TextView status, detail, down, up, summary, relayInfo;
   Button toggle; MeshView mesh; EditText enrollInput; LinearLayout enrollBox;
   boolean on = false, enrolled = false;
   List<Peer> peers = new ArrayList<>();
@@ -87,6 +87,8 @@ public class Main extends Activity {
     summary = tv("", 13, Color.parseColor("#93A5C4"), false); cardV.addView(summary);
     detail = tv("", 13, Color.parseColor("#93A5C4"), false); detail.setPadding(0, 10, 0, 0);
     cardV.addView(detail);
+    relayInfo = tv("", 13, Color.parseColor("#93A5C4"), false); relayInfo.setPadding(0, 6, 0, 0);
+    cardV.addView(relayInfo);
     root.addView(cardV);
 
     toggle = new Button(this); toggle.setText("連線"); toggle.setTextSize(18);
@@ -157,9 +159,14 @@ public class Main extends Activity {
         mesh.peers = peers; mesh.invalidate();
         if (!pendingLink)
           detail.setText(o.getString("name") + " · " + o.getString("ipv4"));
+        String relay = o.optString("relay_url", "");
+        relayInfo.setText(relay.isEmpty() || relay.equals("null")
+            ? "relay：未設定（僅直連 / peer relay）"
+            : "relay：" + relay);
       } catch (Exception e) { detail.setText(info); }
     } else if (!pendingLink) {
       detail.setText("尚未加入網路");
+      relayInfo.setText("");
     }
   }
 
