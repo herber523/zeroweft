@@ -372,6 +372,10 @@ pub async fn send_udp(socket: &UdpSocket, buf: &[u8], target: SocketAddr) -> io:
     send_udp_family(socket, is_ipv6, buf, target).await
 }
 
+/// One-shot callback invoked once the configured exit peer completes its first
+/// authenticated session handshake.
+pub type ExitClientActivateHook = Box<dyn FnOnce() -> io::Result<()> + Send + Sync>;
+
 /// Async VPN tunnel tying an [`AsyncTun`] device to a [`UdpSocket`], [`PeerTable`],
 /// optional [`BlocklistState`], and pluggable [`Discovery`] backend.
 pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
@@ -469,6 +473,8 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) local_allowed_dst: Vec<ipnet::IpNet>,
     pub(super) advertise_exit_node: bool,
     pub(super) exit_node: Option<NodeId>,
+    exit_client_hook: Option<ExitClientActivateHook>,
+    exit_client_error: Option<io::Error>,
     pub(super) cookie_guard: CookieGuard,
     pub(super) cookie_load_threshold: usize,
     /// Reusable TX send queue scratch buffer to avoid per-packet `Vec` allocations.
@@ -725,6 +731,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             local_allowed_dst,
             advertise_exit_node: config.advertise_exit_node,
             exit_node: config.exit_node,
+            exit_client_hook: None,
+            exit_client_error: None,
             cookie_guard: CookieGuard::new(&mut OsRng, 0),
             cookie_load_threshold: config.cookie_load_threshold,
             tx_scratch: Vec::with_capacity(IO_BATCH_SIZE),
@@ -762,6 +770,30 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             manager.sync(&desired);
         }
         self.route_manager = Some(manager);
+    }
+
+    /// Attaches a one-shot hook that installs OS exit-node client routes once the
+    /// configured `exit_node` peer completes its first authenticated handshake.
+    /// If the hook returns `Err`, [`Tunnel::run`] fails closed and returns that error.
+    pub fn attach_exit_client_hook(&mut self, hook: ExitClientActivateHook) {
+        self.exit_client_hook = Some(hook);
+    }
+
+    pub(super) fn maybe_activate_exit_client(&mut self, node_id: NodeId) {
+        if self.exit_node != Some(node_id) {
+            return;
+        }
+        let Some(hook) = self.exit_client_hook.take() else {
+            return;
+        };
+        if let Err(e) = hook() {
+            tracing::error!(
+                peer = %short_node_id(&node_id),
+                error = %e,
+                "failed to activate exit-node client routes after handshake"
+            );
+            self.exit_client_error = Some(e);
+        }
     }
 
     /// Attaches the OS TUN interface name for best-effort Split-DNS registration.
@@ -1122,13 +1154,22 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             for offset in 0..self.relay_urls.len() {
                 let idx = (start_idx + offset) % self.relay_urls.len();
                 let url = self.relay_urls[idx].clone();
-                if let Ok(client) = maintenance::connect_relay_with_timeout(
+                let connect_fut = maintenance::connect_relay_with_timeout(
                     &url,
                     &self.identity,
                     maintenance::RELAY_CONNECT_TIMEOUT,
-                )
-                .await
-                {
+                );
+                let res = tokio::select! {
+                    _ = &mut shutdown => {
+                        let _ = tx_stop_tx.send(());
+                        let _ = rx_stop_tx.send(());
+                        let _ = tx_task.await;
+                        let _ = rx_task.await;
+                        return Ok(());
+                    }
+                    res = connect_fut => res,
+                };
+                if let Ok(client) = res {
                     self.relay = Some(client);
                     self.active_relay_url = Some(url);
                     self.relay_index = (idx + 1) % self.relay_urls.len();
@@ -1322,6 +1363,27 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     self.run_maintenance().await;
                     self.publish_status();
                 }
+            }
+
+            if let Some(err) = self.exit_client_error.take() {
+                let _ = tx_stop_tx.send(());
+                let _ = rx_stop_tx.send(());
+                let _ = tx_task.await;
+                let _ = rx_task.await;
+                if let Some(guard) = dns_guard.take() {
+                    guard.shutdown().await;
+                }
+                if let Some(ref lease) = self.upnp_lease {
+                    delete_port_mapping(lease, DEFAULT_UPNP_TIMEOUT).await;
+                }
+                if let Some(handle) = self.save_endpoint_cache_async() {
+                    let _ = handle.await;
+                }
+                #[cfg(unix)]
+                if let Some(ref path) = self.ipc_socket_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
             }
         }
     }
@@ -1560,6 +1622,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         if handshake_completed {
+            self.maybe_activate_exit_client(node_id);
             if let Some(log) = self.event_log.as_mut() {
                 let rtt_ms = self.peers.get(&node_id).and_then(|p| p.rtt_ms);
                 log.log(
@@ -2893,5 +2956,153 @@ mod tests {
         // Rebuilding again yields the exact same result.
         tunnel2.rebuild_dns_table();
         assert_eq!(table2.get("shared"), tunnel2.dns_tx.borrow().get("shared"));
+    }
+
+    #[tokio::test]
+    async fn exit_client_hook_runs_only_after_exit_peer_handshake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let local = Identity::generate(&mut OsRng);
+        let non_exit = Identity::generate(&mut OsRng);
+        let exit_peer = Identity::generate(&mut OsRng);
+        let non_exit_addr: SocketAddr = "127.0.0.1:42101".parse().unwrap();
+        let exit_addr: SocketAddr = "127.0.0.1:42102".parse().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut cfg = TunnelConfig::new(
+            local.clone(),
+            vec![
+                PeerSpec {
+                    node_id: non_exit.node_id(),
+                    x25519_public: non_exit.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(
+                        &non_exit.node_id(),
+                    )))],
+                    endpoint: Some(non_exit_addr),
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+                PeerSpec {
+                    node_id: exit_peer.node_id(),
+                    x25519_public: exit_peer.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(
+                        &exit_peer.node_id(),
+                    )))],
+                    endpoint: Some(exit_addr),
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+            ],
+        );
+        cfg.exit_node = Some(exit_peer.node_id());
+        let mut tunnel = Tunnel::new(tun, sock, cfg);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        tunnel.attach_exit_client_hook(Box::new(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // Before any handshake, hook must NOT have run.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Completing a handshake with a non-exit peer must NOT trigger the hook.
+        let mut non_exit_engine = zeroweft_core::SessionEngine::new(
+            non_exit.clone(),
+            zeroweft_core::PeerConfig {
+                node_id: local.node_id(),
+                x25519_public: local.x25519_public(),
+            },
+        );
+        let chunks = non_exit_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
+        for chunk in chunks {
+            tunnel
+                .handle_handshake_chunk(&chunk, non_exit_addr, Instant::now(), 1_000)
+                .await;
+        }
+        assert!(tunnel.is_peer_established(&non_exit.node_id()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Completing a handshake with the configured exit peer MUST trigger the hook once.
+        let mut exit_engine = zeroweft_core::SessionEngine::new(
+            exit_peer.clone(),
+            zeroweft_core::PeerConfig {
+                node_id: local.node_id(),
+                x25519_public: local.x25519_public(),
+            },
+        );
+        let chunks = exit_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
+        for chunk in chunks {
+            tunnel
+                .handle_handshake_chunk(&chunk, exit_addr, Instant::now(), 1_001)
+                .await;
+        }
+        assert!(tunnel.is_peer_established(&exit_peer.node_id()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A second handshake from the exit peer must NOT invoke the one-shot hook again.
+        let chunks =
+            exit_engine.initiate_handshake(crate::util::unix_now_nanos() + 1_000_000, &mut OsRng);
+        for chunk in chunks {
+            tunnel
+                .handle_handshake_chunk(&chunk, exit_addr, Instant::now(), 1_002)
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn exit_client_hook_error_fails_closed_in_tunnel_run() {
+        let local = Identity::generate(&mut OsRng);
+        let exit_peer = Identity::generate(&mut OsRng);
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let exit_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exit_addr = exit_sock.local_addr().unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+        let mut cfg = TunnelConfig::new(
+            local.clone(),
+            vec![PeerSpec {
+                node_id: exit_peer.node_id(),
+                x25519_public: exit_peer.x25519_public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(derive_node_ipv4(
+                    &exit_peer.node_id(),
+                )))],
+                endpoint: Some(exit_addr),
+                allowed_subnets: Vec::new(),
+                acl_rules: Vec::new(),
+            }],
+        );
+        cfg.exit_node = Some(exit_peer.node_id());
+        cfg.enable_stun = false;
+        cfg.dns_enabled = false;
+        let mut tunnel = Tunnel::new(tun, client_sock, cfg);
+        tunnel.attach_exit_client_hook(Box::new(|| Err(io::Error::other("route install failed"))));
+
+        let run_handle =
+            tokio::spawn(async move { tunnel.run(std::future::pending::<()>()).await });
+
+        // Send valid HS_INIT chunks from the exit peer over UDP.
+        let mut exit_engine = zeroweft_core::SessionEngine::new(
+            exit_peer,
+            zeroweft_core::PeerConfig {
+                node_id: local.node_id(),
+                x25519_public: local.x25519_public(),
+            },
+        );
+        let chunks = exit_engine.initiate_handshake(crate::util::unix_now_nanos(), &mut OsRng);
+        for chunk in chunks {
+            exit_sock.send_to(&chunk, client_addr).await.unwrap();
+        }
+
+        let err = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("Tunnel::run should fail closed promptly when exit-node hook returns Err")
+            .expect("tunnel task panicked")
+            .expect_err("expected Tunnel::run to return Err");
+        assert!(
+            err.to_string().contains("route install failed"),
+            "unexpected error: {err}"
+        );
     }
 }

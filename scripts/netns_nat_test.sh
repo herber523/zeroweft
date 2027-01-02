@@ -23,7 +23,7 @@ cleanup() {
     for pid in "${PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
-    for ns in ns_peer_a ns_peer_b ns_nat_a ns_nat_b ns_nat_a2 ns_wan; do
+    for ns in ns_peer_a ns_peer_b ns_nat_a ns_nat_b ns_nat_a2 ns_wan ns_client ns_exit ns_inet; do
         ip netns del "$ns" 2>/dev/null || true
     done
     rm -rf "$WORKDIR"
@@ -633,5 +633,265 @@ fi
 stop_peers
 kill "$PID_R" 2>/dev/null || true
 wait "$PID_R" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# Feature verification layer: Split-DNS, multi-relay failover, and Exit Node.
+# ---------------------------------------------------------------------------
+
+# Case 16: Built-in Split-DNS (*.zw.internal).
+# Verify peer-b.zw.internal resolves to IP_B (NOERROR) and example.com returns REFUSED (5).
+echo "=== Case 16: Built-in Split-DNS (*.zw.internal) ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+write_peer_configs ""
+sed -i 's/^\[interface\]/[interface]\ndns = true/' "$WORKDIR/peer_a/node.toml"
+sed -i 's/^\[interface\]/[interface]\ndns = true/' "$WORKDIR/peer_b/node.toml"
+start_peers
+wait_for_ping 20 || { echo "FAIL: Case 16 direct ping failed" >&2; dump_peer_logs; stop_peers; exit 1; }
+
+dns_ok=0
+for _ in $(seq 1 10); do
+    if ip netns exec ns_peer_a python3 - "$IP_A" "$IP_B" <<'PY'
+import socket, struct, sys
+
+dns_ip, expected_ip_b = sys.argv[1], sys.argv[2]
+
+def build_query(qid, name):
+    hdr = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+    return hdr + qname + struct.pack("!HH", 1, 1)  # QTYPE=A, QCLASS=IN
+
+def query(qid, name):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(2.0)
+    try:
+        sock.sendto(build_query(qid, name), (dns_ip, 53))
+        data, _ = sock.recvfrom(1500)
+        return data
+    finally:
+        sock.close()
+
+resp1 = query(0x1234, "peer-b.zw.internal")
+rid1, flags1, _qd1, an1, _ns1, _ar1 = struct.unpack("!HHHHHH", resp1[:12])
+rcode1 = flags1 & 0x000F
+assert rid1 == 0x1234, f"unexpected tx id: {rid1:#x}"
+assert rcode1 == 0, f"expected NOERROR (0) for peer-b.zw.internal, got {rcode1}"
+assert an1 == 1, f"expected 1 answer for peer-b.zw.internal, got {an1}"
+returned_ip = socket.inet_ntoa(resp1[-4:])
+assert returned_ip == expected_ip_b, f"expected {expected_ip_b}, got {returned_ip}"
+
+resp2 = query(0x5678, "example.com")
+rid2, flags2, _qd2, an2, _ns2, _ar2 = struct.unpack("!HHHHHH", resp2[:12])
+rcode2 = flags2 & 0x000F
+assert rid2 == 0x5678, f"unexpected tx id: {rid2:#x}"
+assert rcode2 == 5, f"expected REFUSED (5) for example.com, got {rcode2}"
+assert an2 == 0, f"expected 0 answers for example.com, got {an2}"
+print(f"Split-DNS verified: peer-b.zw.internal -> {returned_ip} (NOERROR), example.com -> REFUSED")
+PY
+    then
+        dns_ok=1
+        break
+    fi
+    sleep 1
+done
+stop_peers
+[[ "$dns_ok" -eq 1 ]] || { echo "FAIL: Case 16 Split-DNS check failed" >&2; dump_peer_logs; exit 1; }
+echo "PASS: Case 16: Built-in Split-DNS (*.zw.internal)"
+
+# Case 17: Multi-Relay Failover under 100% UDP Block.
+# Start a second relay on :51879, verify traffic uses :51878, kill -9 :51878,
+# and verify automatic failover recovers 0% loss ping through :51879.
+echo "=== Case 17: Multi-Relay Failover under 100% UDP Block ==="
+configure_nat ns_nat_a cone
+configure_nat ns_nat_b cone
+ip netns exec ns_nat_a iptables -A FORWARD -p udp -j DROP
+ip netns exec ns_wan "$ZW_BIN" relay --listen 203.0.113.1:51879 \
+    >"$WORKDIR/relay2.log" 2>&1 &
+RELAY2_PID=$!
+PIDS+=("$RELAY2_PID")
+sleep 0.5
+
+write_peer_configs ""
+for f in "$WORKDIR/peer_a/node.toml" "$WORKDIR/peer_b/node.toml"; do
+    sed -i 's|dht = false|dht = false\nrelay_urls = ["ws://203.0.113.1:51878", "ws://203.0.113.1:51879"]|' "$f"
+done
+start_peers
+
+wait_for_ping 20 || { echo "FAIL: Case 17 initial ping via Relay #1 failed" >&2; dump_peer_logs; stop_peers; exit 1; }
+status_r1="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>&1 || true)"
+echo "$status_r1"
+echo "$status_r1" | grep -q "relayed" \
+    || { echo "FAIL: Case 17 expected relayed path via Relay #1" >&2; dump_peer_logs; stop_peers; exit 1; }
+echo "$status_r1" | grep -q "51878" \
+    || { echo "FAIL: Case 17 expected Relay #1 (:51878) active before kill" >&2; dump_peer_logs; stop_peers; exit 1; }
+
+kill -9 "$RELAY_PID" 2>/dev/null || true
+wait "$RELAY_PID" 2>/dev/null || true
+failover_ok=0
+for _ in $(seq 1 30); do
+    if ip netns exec ns_peer_a ping -c 2 -W 1 "$IP_B" >/dev/null 2>&1 \
+        && "$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>/dev/null | grep -q "51879"; then
+        failover_ok=1
+        break
+    fi
+    sleep 1
+done
+status_r2="$("$ZW_BIN" status --config "$WORKDIR/peer_a/node.toml" 2>&1 || true)"
+echo "$status_r2"
+stop_peers
+kill "$RELAY2_PID" 2>/dev/null || true
+wait "$RELAY2_PID" 2>/dev/null || true
+# Restart Relay #1 for consistent cleanup state.
+ip netns exec ns_wan "$ZW_BIN" relay --listen 203.0.113.1:51878 \
+    >>"$WORKDIR/relay.log" 2>&1 &
+RELAY_PID=$!
+PIDS+=("$RELAY_PID")
+sleep 0.5
+[[ "$failover_ok" -eq 1 ]] \
+    || { echo "FAIL: Case 17 did not fail over to Relay #2 (:51879) within 30s" >&2; dump_peer_logs; exit 1; }
+echo "PASS: Case 17: Multi-Relay Failover under 100% UDP Block"
+
+# Case 18: Real Linux Exit Node (--advertise-exit-node / --exit-node) + Anti-Pivot + SIGINT Clean Teardown.
+# Topology: ns_client (10.77.0.2/24) <-> ns_exit (10.77.0.1/24 | 203.0.113.2/30 | dummy_lan 192.168.50.10/24)
+#                                        <-> ns_inet (203.0.113.1/30, lo 93.184.216.34/32)
+echo "=== Case 18: Real Linux Exit Node + Anti-Pivot + SIGINT Clean Teardown ==="
+for ns in ns_client ns_exit ns_inet; do
+    ip netns del "$ns" 2>/dev/null || true
+    ip netns add "$ns"
+    ip netns exec "$ns" ip link set lo up
+done
+
+# ns_client <-> ns_exit
+ip link add veth_cli type veth peer name veth_exit_cli
+ip link set veth_cli netns ns_client
+ip link set veth_exit_cli netns ns_exit
+ip netns exec ns_client ip addr add 10.77.0.2/24 dev veth_cli
+ip netns exec ns_client ip link set veth_cli up
+ip netns exec ns_client ip route add default via 10.77.0.1
+ip netns exec ns_exit ip addr add 10.77.0.1/24 dev veth_exit_cli
+ip netns exec ns_exit ip link set veth_exit_cli up
+
+# ns_exit <-> ns_inet (simulated public internet destination 93.184.216.34/32)
+ip link add veth_exit_inet type veth peer name veth_inet
+ip link set veth_exit_inet netns ns_exit
+ip link set veth_inet netns ns_inet
+ip netns exec ns_exit ip addr add 203.0.113.2/30 dev veth_exit_inet
+ip netns exec ns_exit ip link set veth_exit_inet up
+ip netns exec ns_exit ip route add default via 203.0.113.1
+ip netns exec ns_inet ip addr add 203.0.113.1/30 dev veth_inet
+ip netns exec ns_inet ip link set veth_inet up
+ip netns exec ns_inet ip addr add 93.184.216.34/32 dev lo
+
+# Private LAN IP on ns_exit (must be blocked by anti-pivot guard from ns_client)
+ip netns exec ns_exit ip link add dummy_lan type dummy
+ip netns exec ns_exit ip addr add 192.168.50.10/24 dev dummy_lan
+ip netns exec ns_exit ip link set dummy_lan up
+
+mkdir -p "$WORKDIR/exit_client" "$WORKDIR/exit_gw"
+rm -f "$WORKDIR/exit_client/node.toml" "$WORKDIR/exit_gw/node.toml"
+"$ZW_BIN" init --config "$WORKDIR/exit_gw/node.toml" --force >/dev/null
+EXIT_SECRET="$(grep '^network_secret' "$WORKDIR/exit_gw/node.toml" | cut -d'"' -f2)"
+"$ZW_BIN" init --config "$WORKDIR/exit_client/node.toml" --network-secret "$EXIT_SECRET" --force >/dev/null
+for f in "$WORKDIR/exit_gw/node.toml" "$WORKDIR/exit_client/node.toml"; do
+    sed -i 's/dht = true/dht = false/' "$f"
+    sed -i 's|nostr_relays = .*|nostr_relays = []|' "$f"
+done
+# Bind exit_gw to the static endpoint port configured on ns_client.
+if grep -q '^listen_port' "$WORKDIR/exit_gw/node.toml"; then
+    sed -i 's/^listen_port.*/listen_port = 51877/' "$WORKDIR/exit_gw/node.toml"
+else
+    sed -i 's/^\[interface\]/[interface]\nlisten_port = 51877/' "$WORKDIR/exit_gw/node.toml"
+fi
+
+EXIT_GW_ID="$("$ZW_BIN" id --config "$WORKDIR/exit_gw/node.toml" | awk '/^node_id:/ {print $2}')"
+EXIT_GW_IP="$("$ZW_BIN" id --config "$WORKDIR/exit_gw/node.toml" | awk '/^ipv4:/ {print $2}')"
+EXIT_CLI_ID="$("$ZW_BIN" id --config "$WORKDIR/exit_client/node.toml" | awk '/^node_id:/ {print $2}')"
+"$ZW_BIN" add "$EXIT_GW_ID" --name exit-gw --endpoint 10.77.0.1:51877 --config "$WORKDIR/exit_client/node.toml" >/dev/null
+"$ZW_BIN" add "$EXIT_CLI_ID" --name exit-cli --config "$WORKDIR/exit_gw/node.toml" >/dev/null
+
+ip netns exec ns_exit "$ZW_BIN" up --config "$WORKDIR/exit_gw/node.toml" --advertise-exit-node \
+    >"$WORKDIR/exit_gw.log" 2>&1 &
+EXIT_GW_PID=$!
+PIDS+=("$EXIT_GW_PID")
+sleep 0.5
+
+ip netns exec ns_client "$ZW_BIN" up --config "$WORKDIR/exit_client/node.toml" --exit-node exit-gw \
+    >"$WORKDIR/exit_client.log" 2>&1 &
+EXIT_CLI_PID=$!
+PIDS+=("$EXIT_CLI_PID")
+
+dump_exit_logs() {
+    for label in exit_gw exit_client; do
+        if [[ -f "$WORKDIR/${label}.log" ]]; then
+            echo "--- ${label}.log (tail -n 30) ---" >&2
+            tail -n 30 "$WORKDIR/${label}.log" >&2 || true
+        fi
+    done
+    echo "--- ns_client ip rule ---" >&2
+    ip netns exec ns_client ip rule list >&2 || true
+    echo "--- ns_exit nat POSTROUTING ---" >&2
+    ip netns exec ns_exit iptables -t nat -S POSTROUTING >&2 || true
+}
+
+# Wait for the deferred exit-node client policy rule (table 51877) installed after handshake.
+exit_rule_ok=0
+for _ in $(seq 1 20); do
+    if ip netns exec ns_client ip rule list | grep -q "51877"; then
+        exit_rule_ok=1
+        break
+    fi
+    sleep 1
+done
+[[ "$exit_rule_ok" -eq 1 ]] \
+    || { echo "FAIL: Case 18 deferred exit-node rule (table 51877) was not installed on ns_client" >&2; dump_exit_logs; exit 1; }
+
+# (a) Wait for public IPv4 ping through ns_exit (proves deferred enable_client, SO_MARK, suppress_prefixlength 0, MASQUERADE).
+exit_pub_ok=0
+for _ in $(seq 1 25); do
+    if ip netns exec ns_client ping -c 1 -W 1 93.184.216.34 >/dev/null 2>&1; then
+        exit_pub_ok=1
+        break
+    fi
+    sleep 1
+done
+[[ "$exit_pub_ok" -eq 1 ]] \
+    || { echo "FAIL: Case 18(a) ns_client could not ping public IP 93.184.216.34 via ns_exit" >&2; dump_exit_logs; exit 1; }
+echo "Case 18(a) OK: ns_client -> 93.184.216.34 via exit node"
+
+# (b) Mesh IP ping to ns_exit must still succeed.
+ip netns exec ns_client ping -c 1 -W 2 "$EXIT_GW_IP" >/dev/null 2>&1 \
+    || { echo "FAIL: Case 18(b) ns_client could not ping ns_exit mesh IP $EXIT_GW_IP" >&2; dump_exit_logs; exit 1; }
+echo "Case 18(b) OK: ns_client -> $EXIT_GW_IP (mesh)"
+
+# (c) Anti-pivot: private LAN IP 192.168.50.10 on ns_exit must be blocked.
+if ip netns exec ns_client ping -c 2 -W 1 192.168.50.10 >/dev/null 2>&1; then
+    echo "FAIL: Case 18(c) anti-pivot violated: ns_client reached private LAN 192.168.50.10" >&2
+    dump_exit_logs
+    exit 1
+fi
+echo "Case 18(c) OK: anti-pivot blocked 192.168.50.10"
+
+# (d) SIGINT clean teardown: no leftover policy rules or MASQUERADE rules.
+kill -INT "$EXIT_CLI_PID" 2>/dev/null || true
+kill -INT "$EXIT_GW_PID" 2>/dev/null || true
+wait "$EXIT_CLI_PID" 2>/dev/null || true
+wait "$EXIT_GW_PID" 2>/dev/null || true
+
+if ip netns exec ns_client ip rule list | grep -qE "51877|suppress_prefixlength"; then
+    echo "FAIL: Case 18(d) leftover exit-node ip rule on ns_client after SIGINT" >&2
+    ip netns exec ns_client ip rule list >&2 || true
+    exit 1
+fi
+if ip netns exec ns_exit iptables -t nat -S POSTROUTING | grep -q "100.64.0.0/10"; then
+    echo "FAIL: Case 18(d) leftover MASQUERADE rule on ns_exit after SIGINT" >&2
+    ip netns exec ns_exit iptables -t nat -S POSTROUTING >&2 || true
+    exit 1
+fi
+echo "Case 18(d) OK: SIGINT clean teardown removed policy rules and MASQUERADE"
+
+for ns in ns_client ns_exit ns_inet; do
+    ip netns del "$ns" 2>/dev/null || true
+done
+echo "PASS: Case 18: Real Linux Exit Node + Anti-Pivot + SIGINT Clean Teardown"
 
 echo "All NAT matrix cases completed."

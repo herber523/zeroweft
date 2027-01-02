@@ -319,6 +319,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
 
         if handshake_completed {
+            self.maybe_activate_exit_client(peer_id);
             self.gossip_blocklist().await;
             self.gossip_roster().await;
             self.gossip_enroll_claims().await;
