@@ -34,8 +34,8 @@ pub use discovery::{
 };
 pub use dns::{
     format_macos_resolver, handle_query, remove_managed_file_if_owned, sanitize_dns_label,
-    spawn_split_dns, DnsTable, SplitDnsGuard, SplitDnsOsHook, DEFAULT_DNS_PORT, DNS_TTL_SECS,
-    INTERNAL_DOMAIN, MACOS_RESOLVER_PATH, MANAGED_HEADER,
+    spawn_split_dns, write_managed_resolver_file, DnsTable, SplitDnsGuard, SplitDnsOsHook,
+    DEFAULT_DNS_PORT, DNS_TTL_SECS, INTERNAL_DOMAIN, MACOS_RESOLVER_PATH, MANAGED_HEADER,
 };
 pub use event_log::{summarize as summarize_event_log, EventLog, EventStats};
 pub use peer::{PeerEntry, PeerSpec, PeerTable};

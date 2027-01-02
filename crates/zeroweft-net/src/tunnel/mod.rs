@@ -908,17 +908,22 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
     }
 
     /// Rebuilds and publishes the immutable `.zw.internal` DNS snapshot via `watch`.
+    /// Local node claims its alias first, and peers are processed in sorted `NodeId`
+    /// order using `insert_if_absent` so a peer can never hijack self or flip-flop
+    /// on name collisions across rebuilds.
     pub(super) fn rebuild_dns_table(&self) {
         let mut table = crate::dns::DnsTable::new();
         let self_id = self.identity.node_id();
         if let Some(name) = self.dns_names.get(&self_id) {
-            table.insert(
+            table.insert_if_absent(
                 name,
                 zeroweft_core::derive_node_ipv4(&self_id),
                 zeroweft_core::derive_node_ipv6(&self_id),
             );
         }
-        for node_id in self.peers.peer_ids() {
+        let mut peer_ids = self.peers.peer_ids();
+        peer_ids.sort_unstable();
+        for node_id in peer_ids {
             if self.is_revoked(&node_id) {
                 continue;
             }
@@ -948,9 +953,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     _ => None,
                 })
                 .unwrap_or_else(|| zeroweft_core::derive_node_ipv6(&node_id));
-            table.insert(name, ipv4, ipv6);
+            table.insert_if_absent(name, ipv4, ipv6);
         }
-        let _ = self.dns_tx.send(Arc::new(table));
+        self.dns_tx.send_replace(Arc::new(table));
     }
 
     /// Runs the tunnel event loop until `shutdown` resolves.
@@ -2305,5 +2310,109 @@ mod tests {
         tunnel.flush_tun_tx().await;
         assert_eq!(tunnel.tun_tx_pool.len(), TUN_TX_POOL_CAP);
         assert!(tunnel.tun_tx_scratch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebuild_dns_table_protects_self_and_is_deterministic_on_collision() {
+        let local = Identity::generate(&mut OsRng);
+        let peer_a = Identity::generate(&mut OsRng);
+        let peer_b = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+
+        let mut cfg = TunnelConfig::new(
+            local.clone(),
+            vec![
+                PeerSpec {
+                    node_id: peer_a.node_id(),
+                    x25519_public: peer_a.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(zeroweft_core::derive_node_ipv4(
+                        &peer_a.node_id(),
+                    )))],
+                    endpoint: None,
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+                PeerSpec {
+                    node_id: peer_b.node_id(),
+                    x25519_public: peer_b.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(zeroweft_core::derive_node_ipv4(
+                        &peer_b.node_id(),
+                    )))],
+                    endpoint: None,
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+            ],
+        );
+        // Peer A attempts to claim local node's sanitized name ("my-host").
+        cfg.dns_names.insert(local.node_id(), "My-Host".to_string());
+        cfg.dns_names
+            .insert(peer_a.node_id(), "---my-host---".to_string());
+        cfg.dns_names.insert(peer_b.node_id(), "shared".to_string());
+        // Add a second alias collision between peer_a and peer_b via peer.name:
+        let tunnel = Tunnel::new(tun, sock, cfg);
+        tunnel.rebuild_dns_table();
+        let table = tunnel.dns_tx.borrow().clone();
+        assert_eq!(
+            table.get("my-host"),
+            Some((
+                zeroweft_core::derive_node_ipv4(&local.node_id()),
+                zeroweft_core::derive_node_ipv6(&local.node_id()),
+            )),
+            "remote peer must never hijack local node's .zw.internal name"
+        );
+
+        // Two peers sharing the same sanitized name must deterministically pick the smallest NodeId.
+        let mut expected_winner = peer_a.node_id();
+        if peer_b.node_id() < expected_winner {
+            expected_winner = peer_b.node_id();
+        }
+        let tunnel2 = {
+            let sock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun2, _h2) = MockTun::pair(4);
+            let mut cfg2 = TunnelConfig::new(
+                local.clone(),
+                vec![
+                    PeerSpec {
+                        node_id: peer_b.node_id(),
+                        x25519_public: peer_b.x25519_public(),
+                        allowed_ips: vec![IpNet::from(IpAddr::V4(
+                            zeroweft_core::derive_node_ipv4(&peer_b.node_id()),
+                        ))],
+                        endpoint: None,
+                        allowed_subnets: Vec::new(),
+                        acl_rules: Vec::new(),
+                    },
+                    PeerSpec {
+                        node_id: peer_a.node_id(),
+                        x25519_public: peer_a.x25519_public(),
+                        allowed_ips: vec![IpNet::from(IpAddr::V4(
+                            zeroweft_core::derive_node_ipv4(&peer_a.node_id()),
+                        ))],
+                        endpoint: None,
+                        allowed_subnets: Vec::new(),
+                        acl_rules: Vec::new(),
+                    },
+                ],
+            );
+            cfg2.dns_names
+                .insert(peer_a.node_id(), "Shared".to_string());
+            cfg2.dns_names
+                .insert(peer_b.node_id(), "shared".to_string());
+            Tunnel::new(tun2, sock2, cfg2)
+        };
+        tunnel2.rebuild_dns_table();
+        let table2 = tunnel2.dns_tx.borrow().clone();
+        assert_eq!(
+            table2.get("shared"),
+            Some((
+                zeroweft_core::derive_node_ipv4(&expected_winner),
+                zeroweft_core::derive_node_ipv6(&expected_winner),
+            ))
+        );
+        // Rebuilding again yields the exact same result.
+        tunnel2.rebuild_dns_table();
+        assert_eq!(table2.get("shared"), tunnel2.dns_tx.borrow().get("shared"));
     }
 }

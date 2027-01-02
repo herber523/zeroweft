@@ -88,6 +88,19 @@ impl DnsTable {
         true
     }
 
+    /// Inserts a host only if the sanitized label is not already present.
+    /// Returns `false` if the label is invalid or already occupied.
+    pub fn insert_if_absent(&mut self, name: &str, ipv4: Ipv4Addr, ipv6: Ipv6Addr) -> bool {
+        let Some(label) = sanitize_dns_label(name) else {
+            return false;
+        };
+        if self.entries.contains_key(&label) {
+            return false;
+        }
+        self.entries.insert(label, (ipv4, ipv6));
+        true
+    }
+
     pub fn from_entries(entries: impl IntoIterator<Item = (String, Ipv4Addr, Ipv6Addr)>) -> Self {
         let mut table = Self::new();
         for (name, v4, v6) in entries {
@@ -131,7 +144,7 @@ fn parse_query(pkt: &[u8]) -> Option<ParsedQuery<'_>> {
         return None;
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    if qdcount == 0 {
+    if qdcount != 1 {
         return None;
     }
 
@@ -194,29 +207,30 @@ pub fn handle_query(pkt: &[u8], table: &DnsTable) -> Option<Vec<u8>> {
     let q = parse_query(pkt)?;
     let normalized = q.qname.trim_end_matches('.');
 
-    let (rcode, authoritative, rdata): (u16, bool, Option<(u16, [u8; 16])>) = if normalized
-        == INTERNAL_DOMAIN
-    {
-        (RCODE_NXDOMAIN, true, None)
-    } else if let Some(host) = normalized.strip_suffix(".zw.internal") {
-        if host.is_empty() || host.contains('.') {
+    let (rcode, authoritative, rdata): (u16, bool, Option<(u16, [u8; 16])>) =
+        if q.qclass != QCLASS_IN {
+            (RCODE_REFUSED, false, None)
+        } else if normalized == INTERNAL_DOMAIN {
             (RCODE_NXDOMAIN, true, None)
-        } else if let Some((v4, v6)) = table.get(host) {
-            match (q.qclass, q.qtype) {
-                (QCLASS_IN, QTYPE_A) => {
-                    let mut buf = [0u8; 16];
-                    buf[..4].copy_from_slice(&v4.octets());
-                    (RCODE_NOERROR, true, Some((QTYPE_A, buf)))
+        } else if let Some(host) = normalized.strip_suffix(".zw.internal") {
+            if host.is_empty() || host.contains('.') {
+                (RCODE_NXDOMAIN, true, None)
+            } else if let Some((v4, v6)) = table.get(host) {
+                match q.qtype {
+                    QTYPE_A => {
+                        let mut buf = [0u8; 16];
+                        buf[..4].copy_from_slice(&v4.octets());
+                        (RCODE_NOERROR, true, Some((QTYPE_A, buf)))
+                    }
+                    QTYPE_AAAA => (RCODE_NOERROR, true, Some((QTYPE_AAAA, v6.octets()))),
+                    _ => (RCODE_NOERROR, true, None),
                 }
-                (QCLASS_IN, QTYPE_AAAA) => (RCODE_NOERROR, true, Some((QTYPE_AAAA, v6.octets()))),
-                _ => (RCODE_NOERROR, true, None),
+            } else {
+                (RCODE_NXDOMAIN, true, None)
             }
         } else {
-            (RCODE_NXDOMAIN, true, None)
-        }
-    } else {
-        (RCODE_REFUSED, false, None)
-    };
+            (RCODE_REFUSED, false, None)
+        };
 
     let ancount: u16 = u16::from(rdata.is_some());
     let mut flags = FLAG_QR | rcode;
@@ -257,6 +271,28 @@ pub fn format_macos_resolver(listen_addr: SocketAddr) -> String {
     )
 }
 
+/// Writes a Zeroweft-managed resolver file only if `path` does not exist or is
+/// already a regular UTF-8 file starting with [`MANAGED_HEADER`].
+/// Refuses symlinks (including dangling symlinks), non-regular files,
+/// unreadable/non-UTF-8 files, and non-managed files.
+pub fn write_managed_resolver_file(path: &Path, content: &str) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(false);
+            }
+            match std::fs::read_to_string(path) {
+                Ok(existing) if existing.starts_with(MANAGED_HEADER) => {}
+                Ok(_) | Err(_) => return Ok(false),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
+    }
+    std::fs::write(path, content)?;
+    Ok(true)
+}
+
 /// Removes `path` only if it is a regular file beginning with [`MANAGED_HEADER`].
 /// Refuses symlinks and user-managed files without the Zeroweft header.
 pub fn remove_managed_file_if_owned(path: &Path) -> io::Result<bool> {
@@ -278,8 +314,10 @@ pub fn remove_managed_file_if_owned(path: &Path) -> io::Result<bool> {
 
 /// Best-effort OS Split-DNS registration guard. Never fails tunnel startup.
 /// On macOS, removes `/etc/resolver/zw.internal` on drop ONLY if we wrote it.
+/// On Linux, runs `resolvectl revert <iface>` on drop if we registered it.
 pub struct SplitDnsOsHook {
     macos_resolver_path: Option<PathBuf>,
+    linux_iface_name: Option<String>,
 }
 
 impl SplitDnsOsHook {
@@ -299,22 +337,12 @@ impl SplitDnsOsHook {
                     );
                     return Self {
                         macos_resolver_path: None,
+                        linux_iface_name: None,
                     };
                 }
             }
-            if let Ok(existing) = std::fs::read_to_string(&path) {
-                if !existing.starts_with(MANAGED_HEADER) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "split-dns: existing resolver file is not managed by zeroweft; leaving untouched"
-                    );
-                    return Self {
-                        macos_resolver_path: None,
-                    };
-                }
-            }
-            match std::fs::write(&path, format_macos_resolver(listen_addr)) {
-                Ok(()) => {
+            match write_managed_resolver_file(&path, &format_macos_resolver(listen_addr)) {
+                Ok(true) => {
                     tracing::info!(
                         path = %path.display(),
                         listen = %listen_addr,
@@ -322,6 +350,17 @@ impl SplitDnsOsHook {
                     );
                     Self {
                         macos_resolver_path: Some(path),
+                        linux_iface_name: None,
+                    }
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "split-dns: refusing to overwrite existing symlink, unreadable, or unmanaged resolver file"
+                    );
+                    Self {
+                        macos_resolver_path: None,
+                        linux_iface_name: None,
                     }
                 }
                 Err(e) => {
@@ -332,6 +371,7 @@ impl SplitDnsOsHook {
                     );
                     Self {
                         macos_resolver_path: None,
+                        linux_iface_name: None,
                     }
                 }
             }
@@ -363,6 +403,7 @@ impl SplitDnsOsHook {
             }
             Self {
                 macos_resolver_path: None,
+                linux_iface_name: dom_ok.then(|| iface_name.to_string()),
             }
         }
 
@@ -372,6 +413,7 @@ impl SplitDnsOsHook {
             tracing::info!(listen = %listen_addr, "split-dns: listening for *.zw.internal");
             Self {
                 macos_resolver_path: None,
+                linux_iface_name: None,
             }
         }
     }
@@ -384,6 +426,14 @@ impl Drop for SplitDnsOsHook {
                 tracing::warn!(path = %path.display(), error = %e, "split-dns: failed to clean resolver file");
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(ref iface) = self.linux_iface_name {
+            let _ = std::process::Command::new("resolvectl")
+                .args(["revert", iface])
+                .status();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = &self.linux_iface_name;
     }
 }
 
@@ -678,5 +728,82 @@ mod tests {
         assert!(!managed.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_managed_resolver_refuses_symlinks_dangling_and_non_utf8_files() {
+        let dir =
+            std::env::temp_dir().join(format!("zeroweft-dns-write-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_content = format_macos_resolver("100.64.0.1:53".parse().unwrap());
+
+        // Non-UTF-8 file must not be overwritten.
+        let binary = dir.join("binary");
+        std::fs::write(&binary, [0xFFu8, 0xFE, 0xFD]).unwrap();
+        assert!(!write_managed_resolver_file(&binary, &new_content).unwrap());
+        assert_eq!(std::fs::read(&binary).unwrap(), vec![0xFFu8, 0xFE, 0xFD]);
+
+        // Non-managed UTF-8 file must not be overwritten.
+        let unmanaged = dir.join("unmanaged");
+        std::fs::write(&unmanaged, "nameserver 1.1.1.1\n").unwrap();
+        assert!(!write_managed_resolver_file(&unmanaged, &new_content).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&unmanaged).unwrap(),
+            "nameserver 1.1.1.1\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Live symlink must not be followed or overwritten.
+            let target = dir.join("target");
+            std::fs::write(
+                &target,
+                format!("{MANAGED_HEADER}\nnameserver 100.64.0.9\n"),
+            )
+            .unwrap();
+            let link = dir.join("link");
+            symlink(&target, &link).unwrap();
+            assert!(!write_managed_resolver_file(&link, &new_content).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                format!("{MANAGED_HEADER}\nnameserver 100.64.0.9\n")
+            );
+
+            // Dangling symlink must not be followed or create the target.
+            let missing_target = dir.join("missing");
+            let dangling = dir.join("dangling");
+            symlink(&missing_target, &dangling).unwrap();
+            assert!(!write_managed_resolver_file(&dangling, &new_content).unwrap());
+            assert!(!missing_target.exists());
+        }
+
+        // Fresh path succeeds, and updating a managed file succeeds.
+        let fresh = dir.join("fresh");
+        assert!(write_managed_resolver_file(&fresh, &new_content).unwrap());
+        let updated = format_macos_resolver("100.64.0.2:5353".parse().unwrap());
+        assert!(write_managed_resolver_file(&fresh, &updated).unwrap());
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_qdcount_not_equal_to_one_and_refuses_non_in_qclass() {
+        let table = sample_table();
+
+        // QDCOUNT = 2 must be rejected cleanly.
+        let mut q2 = build_query(0x0042, "laptop-01.zw.internal", QTYPE_A, QCLASS_IN);
+        q2[4..6].copy_from_slice(&2u16.to_be_bytes());
+        assert!(handle_query(&q2, &table).is_none());
+
+        // Non-IN QCLASS (CH = 3) must return REFUSED even for a known host.
+        let q_ch = build_query(0x0043, "laptop-01.zw.internal", QTYPE_A, 3);
+        let resp = handle_query(&q_ch, &table).expect("REFUSED for non-IN class");
+        let (_, flags, _, an) = parse_header(&resp);
+        assert_eq!(flags & 0x000F, RCODE_REFUSED);
+        assert_eq!(flags & FLAG_AA, 0);
+        assert_eq!(an, 0);
     }
 }
