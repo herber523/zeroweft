@@ -20,7 +20,7 @@ use zeroweft_tun::{extract_dst_ip, AsyncTun, TUN_BATCH_SIZE, TUN_HEADROOM};
 #[cfg(not(target_os = "linux"))]
 use super::send_udp_family;
 use super::{IO_BATCH_SIZE, TUN_BUF_SIZE};
-use crate::routes::is_public_ip;
+use crate::routes::is_public_ipv4;
 
 /// Capacity of the fast-path -> slow-path fallback channel (handshakes, relays, misses).
 pub(super) const SLOW_TX_CHANNEL_CAP: usize = 1024;
@@ -75,7 +75,7 @@ impl TxFastTable {
         if let Some((_, e)) = best {
             return Some(e);
         }
-        if is_public_ip(dst) {
+        if is_public_ipv4(dst) {
             return self.exit_index.and_then(|i| self.entries.get(i));
         }
         None
@@ -507,5 +507,8 @@ mod tests {
         );
         assert!(table.lookup("127.0.0.1".parse().unwrap()).is_none());
         assert!(table.lookup("100.64.0.99".parse().unwrap()).is_none());
+        assert!(table
+            .lookup("2606:4700:4700::1111".parse().unwrap())
+            .is_none());
     }
 }

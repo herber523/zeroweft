@@ -11,10 +11,11 @@ use ipnet::IpNet;
 
 /// Returns `true` only if `net` is safe to install into the host routing table.
 ///
-/// Rejects default routes (`0.0.0.0/0`, `::/0`), loopback, link-local,
-/// multicast, unspecified, and IPv4 broadcast ranges.
+/// Rejects default and split-default routes (`prefix_len < 2`, including
+/// `0.0.0.0/0`, `0.0.0.0/1`, `128.0.0.0/1`, `::/0`, `::/1`, `8000::/1`),
+/// loopback, link-local, multicast, unspecified, and IPv4 broadcast ranges.
 pub fn is_safe_routable_cidr(net: IpNet) -> bool {
-    if net.prefix_len() == 0 {
+    if net.prefix_len() < 2 {
         return false;
     }
     match net {
@@ -35,7 +36,8 @@ pub fn is_safe_routable_cidr(net: IpNet) -> bool {
                 || network.is_link_local()
                 || b[0] == 127
                 || (b[0] == 169 && b[1] == 254)
-                || broadcast.is_multicast())
+                || broadcast.is_multicast()
+                || broadcast.is_broadcast())
         }
         IpNet::V6(v6) => {
             let network = v6.network();
@@ -189,16 +191,28 @@ pub const EXIT_NODE_FWMARK: u32 = 0x51820;
 /// Policy routing table ID used on Linux exit-node clients.
 pub const EXIT_NODE_ROUTE_TABLE: u32 = 51820;
 
+/// Linux `ip rule` priority keeping `main` table non-default routes above the exit-node rule.
+pub const EXIT_NODE_MAIN_RULE_PRIORITY: u32 = 32764;
+
+/// Linux `ip rule` priority routing unmarked traffic through `EXIT_NODE_ROUTE_TABLE`.
+pub const EXIT_NODE_FWMARK_RULE_PRIORITY: u32 = 32765;
+
 /// Mesh virtual IPv4 CIDR masqueraded by Linux exit-node gateways.
 pub const MESH_IPV4_CIDR: &str = "100.64.0.0/10";
 
 /// Returns `true` if `ip` is a globally routable public IP (not private, CGNAT/mesh,
-/// ULA, loopback, link-local, unspecified, multicast, or broadcast).
+/// ULA, loopback, link-local, unspecified, multicast, broadcast, documentation,
+/// benchmark, NAT64, discard-only, or reserved).
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10
+            let is_benchmark = o[0] == 198 && (o[1] & 0xfe) == 18; // 198.18.0.0/15
+            let is_test_net_1 = o[0] == 192 && o[1] == 0 && o[2] == 2; // 192.0.2.0/24
+            let is_test_net_2 = o[0] == 198 && o[1] == 51 && o[2] == 100; // 198.51.100.0/24
+            let is_test_net_3 = o[0] == 203 && o[1] == 0 && o[2] == 113; // 203.0.113.0/24
+            let is_reserved = o[0] >= 240; // 240.0.0.0/4 (incl. broadcast)
             !(v4.is_unspecified()
                 || v4.is_loopback()
                 || v4.is_private()
@@ -206,39 +220,78 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || o[0] == 0
-                || is_cgnat)
+                || is_cgnat
+                || is_benchmark
+                || is_test_net_1
+                || is_test_net_2
+                || is_test_net_3
+                || is_reserved)
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7 (covers fd7a:115c:a1e0::/48)
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            let s = v6.segments();
+            let is_ula = (s[0] & 0xfe00) == 0xfc00; // fc00::/7 (covers fd7a:115c:a1e0::/48)
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80; // fe80::/10
+            let is_doc = s[0] == 0x2001 && s[1] == 0x0db8; // 2001:db8::/32
+            let is_nat64 = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0]; // 64:ff9b::/96
+            let is_discard = s[0] == 0x0100 && s[1..4] == [0, 0, 0]; // 100::/64
             !(v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || is_ula
-                || is_link_local)
+                || is_link_local
+                || is_doc
+                || is_nat64
+                || is_discard)
         }
     }
 }
 
+/// Returns `true` if `ip` is a globally routable public IPv4 address.
+///
+/// Used by the IPv4-only exit-node data plane so public IPv6 traffic is not
+/// silently routed without IPv6 NAT/policy routes.
+pub fn is_public_ipv4(ip: IpAddr) -> bool {
+    ip.is_ipv4() && is_public_ip(ip)
+}
+
 /// Builds the ordered `(program, args)` commands for Linux exit-node client policy routing.
 ///
-/// Setup (`add = true`) adds `ip rule not fwmark 0x51820 table 51820` and installs
-/// `default dev <tun> table 51820`. Teardown (`add = false`) removes route then rule.
+/// Follows WireGuard/wg-quick policy routing (IPv4-only):
+/// - `ip rule add table main suppress_prefixlength 0 priority 32764` so local LAN /
+///   connected subnet / local DNS routes in `main` always win.
+/// - `ip rule add not fwmark 0x51820 table 51820 priority 32765`
+/// - `ip route replace default dev <tun> table 51820`
+///
+/// Teardown (`add = false`) removes the route and both rules in reverse order.
 pub fn linux_exit_client_commands(tun_name: &str, add: bool) -> Vec<(&'static str, Vec<String>)> {
+    let action = if add { "add" } else { "del" };
     let fwmark = format!("{EXIT_NODE_FWMARK:#x}");
     let table = EXIT_NODE_ROUTE_TABLE.to_string();
-    let rule = vec![
+    let main_prio = EXIT_NODE_MAIN_RULE_PRIORITY.to_string();
+    let fwmark_prio = EXIT_NODE_FWMARK_RULE_PRIORITY.to_string();
+    let main_rule = vec![
         "rule".to_string(),
-        if add { "add" } else { "del" }.to_string(),
+        action.to_string(),
+        "table".to_string(),
+        "main".to_string(),
+        "suppress_prefixlength".to_string(),
+        "0".to_string(),
+        "priority".to_string(),
+        main_prio,
+    ];
+    let fwmark_rule = vec![
+        "rule".to_string(),
+        action.to_string(),
         "not".to_string(),
         "fwmark".to_string(),
         fwmark,
         "table".to_string(),
         table.clone(),
+        "priority".to_string(),
+        fwmark_prio,
     ];
     let route = vec![
         "route".to_string(),
@@ -250,9 +303,9 @@ pub fn linux_exit_client_commands(tun_name: &str, add: bool) -> Vec<(&'static st
         table,
     ];
     if add {
-        vec![("ip", rule), ("ip", route)]
+        vec![("ip", main_rule), ("ip", fwmark_rule), ("ip", route)]
     } else {
-        vec![("ip", route), ("ip", rule)]
+        vec![("ip", route), ("ip", fwmark_rule), ("ip", main_rule)]
     }
 }
 
@@ -452,16 +505,20 @@ pub fn apply_exit_node_socket_mark(socket: &tokio::net::UdpSocket) -> bool {
     }
 }
 
-/// Manages OS-level exit-node client routes and Linux exit-node NAT masquerade rules.
+/// Manages OS-level IPv4 exit-node client routes and Linux exit-node NAT masquerade rules.
 /// Never instantiated in `MockTun` unit tests; cleans up automatically on drop.
 pub struct ExitNodeManager {
     tun_name: String,
     client_active: bool,
     server_active: bool,
+    #[cfg(target_os = "macos")]
     pinned_endpoint: Option<IpAddr>,
+    #[cfg(target_os = "macos")]
     original_gateway: Option<IpAddr>,
     #[cfg(target_os = "linux")]
     nat_rule_added: bool,
+    #[cfg(target_os = "linux")]
+    ip_forward_was_disabled: bool,
 }
 
 impl ExitNodeManager {
@@ -470,75 +527,140 @@ impl ExitNodeManager {
             tun_name,
             client_active: false,
             server_active: false,
+            #[cfg(target_os = "macos")]
             pinned_endpoint: None,
+            #[cfg(target_os = "macos")]
             original_gateway: None,
             #[cfg(target_os = "linux")]
             nat_rule_added: false,
+            #[cfg(target_os = "linux")]
+            ip_forward_was_disabled: false,
         }
     }
 
-    /// Installs loop-free OS routes directing default internet traffic through `tun_name`.
-    pub fn enable_client(&mut self, exit_endpoint: Option<IpAddr>) {
+    /// Installs loop-free OS routes directing default IPv4 internet traffic through `tun_name`.
+    /// Fails closed: rolls back any partial rules/routes and returns `Err` on failure.
+    pub fn enable_client(&mut self, exit_endpoint: Option<IpAddr>) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             let _ = exit_endpoint;
             let cmds = linux_exit_client_commands(&self.tun_name, true);
-            let mut ok = true;
+            self.client_active = true;
             for (prog, args) in &cmds {
                 if !run_command(prog, args) {
-                    ok = false;
+                    self.cleanup();
+                    return Err(std::io::Error::other(format!(
+                        "Linux exit-node command failed: {prog} {}",
+                        args.join(" ")
+                    )));
                 }
             }
-            self.client_active = true;
-            if !ok {
-                tracing::warn!(
-                    tun = %self.tun_name,
-                    "Linux exit-node client policy routing partially failed (requires root/CAP_NET_ADMIN)"
-                );
-            }
+            tracing::info!(
+                tun = %self.tun_name,
+                fwmark = %format!("{EXIT_NODE_FWMARK:#x}"),
+                table = EXIT_NODE_ROUTE_TABLE,
+                "exit-node client enabled (IPv4-only; tunnel UDP uses fwmark)"
+            );
+            Ok(())
         }
         #[cfg(target_os = "macos")]
         {
+            let Some(ep) = exit_endpoint else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to install macOS exit-node split routes without a known exit endpoint IP",
+                ));
+            };
             let original_gateway = std::process::Command::new("route")
                 .args(["-n", "get", "default"])
                 .output()
                 .ok()
                 .and_then(|o| String::from_utf8(o.stdout).ok())
                 .and_then(|s| parse_macos_default_gateway(&s));
-            self.pinned_endpoint = exit_endpoint;
-            self.original_gateway = original_gateway;
-            let cmds =
-                macos_exit_client_commands(&self.tun_name, exit_endpoint, original_gateway, true);
-            let mut ok = true;
+            let Some(gw) = original_gateway else {
+                return Err(std::io::Error::other(
+                    "could not determine macOS default gateway for exit-node endpoint pin",
+                ));
+            };
+            self.pinned_endpoint = Some(ep);
+            self.original_gateway = Some(gw);
+            self.client_active = true;
+            let cmds = macos_exit_client_commands(&self.tun_name, Some(ep), Some(gw), true);
             for (prog, args) in &cmds {
                 if !run_command(prog, args) {
-                    ok = false;
+                    self.cleanup();
+                    return Err(std::io::Error::other(format!(
+                        "macOS exit-node command failed: {prog} {}",
+                        args.join(" ")
+                    )));
                 }
             }
-            self.client_active = true;
-            if !ok {
-                tracing::warn!(
-                    tun = %self.tun_name,
-                    "macOS exit-node client split routes partially failed (requires root/sudo)"
-                );
-            }
+            tracing::info!(
+                tun = %self.tun_name,
+                endpoint = %ep,
+                "macOS exit-node client enabled (IPv4-only split default routes)"
+            );
+            Ok(())
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = exit_endpoint;
-            tracing::warn!("automatic exit-node client routing is unsupported on this platform");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "automatic exit-node client routing is unsupported on this platform",
+            ))
         }
     }
 
-    /// Best-effort enables IPv4 forwarding and installs an `iptables` MASQUERADE rule on Linux.
-    pub fn enable_server(&mut self) {
+    /// Updates the macOS endpoint `/32` pin when an exit peer roams to a new IP.
+    /// No-op on Linux (which uses `SO_MARK`) and other platforms.
+    pub fn update_endpoint_pin(&mut self, new_endpoint: IpAddr) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.client_active || self.pinned_endpoint == Some(new_endpoint) {
+                return;
+            }
+            let Some(gw) = self.original_gateway else {
+                return;
+            };
+            if let Some(old_ep) = self.pinned_endpoint {
+                if let Some((prog, args)) = macos_host_pin_cmd(old_ep, gw, false) {
+                    let _ = run_command(prog, &args);
+                }
+            }
+            if let Some((prog, args)) = macos_host_pin_cmd(new_endpoint, gw, true) {
+                if run_command(prog, &args) {
+                    self.pinned_endpoint = Some(new_endpoint);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = new_endpoint;
+        }
+    }
+
+    /// Enables IPv4 forwarding and installs an `iptables` MASQUERADE rule on Linux.
+    /// Tracks whether `net.ipv4.ip_forward` was previously `0` so cleanup restores it.
+    /// Fails closed: rolls back any partial changes and returns `Err` on failure.
+    pub fn enable_server(&mut self) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             self.server_active = true;
-            let _ = run_command(
+            let was_zero = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+                .is_ok_and(|s| s.trim() == "0");
+            if !run_command(
                 "sysctl",
                 &["-w".to_string(), "net.ipv4.ip_forward=1".to_string()],
-            );
+            ) {
+                self.cleanup();
+                return Err(std::io::Error::other(
+                    "failed to enable net.ipv4.ip_forward=1 (requires root/CAP_NET_ADMIN)",
+                ));
+            }
+            if was_zero {
+                self.ip_forward_was_disabled = true;
+            }
             let (check_prog, check_args) = linux_nat_check_args(&self.tun_name);
             let already_present = std::process::Command::new(check_prog)
                 .args(&check_args)
@@ -546,28 +668,29 @@ impl ExitNodeManager {
                 .is_ok_and(|s| s.success());
             if already_present {
                 tracing::info!(tun = %self.tun_name, "iptables MASQUERADE rule already present");
-                return;
+                return Ok(());
             }
             let (add_prog, add_args) = linux_nat_rule_args(&self.tun_name, true);
             if run_command(add_prog, &add_args) {
                 self.nat_rule_added = true;
+                Ok(())
             } else {
-                tracing::warn!(
-                    tun = %self.tun_name,
-                    "failed to install iptables MASQUERADE rule (requires iptables and root/CAP_NET_ADMIN)"
-                );
+                self.cleanup();
+                Err(std::io::Error::other(
+                    "failed to install iptables MASQUERADE rule (requires iptables and root/CAP_NET_ADMIN)",
+                ))
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            tracing::warn!(
-                tun = %self.tun_name,
-                "automatic exit-node NAT masquerading is only supported on Linux"
-            );
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "automatic exit-node NAT masquerading is only supported on Linux",
+            ))
         }
     }
 
-    /// Cleans up any OS routes and NAT rules installed by this manager.
+    /// Cleans up any OS routes, NAT rules, and `ip_forward` changes made by this manager.
     pub fn cleanup(&mut self) {
         if self.client_active {
             #[cfg(target_os = "linux")]
@@ -587,13 +710,55 @@ impl ExitNodeManager {
         }
         if self.server_active {
             #[cfg(target_os = "linux")]
-            if self.nat_rule_added {
-                let (prog, args) = linux_nat_rule_args(&self.tun_name, false);
-                let _ = run_command(prog, &args);
-                self.nat_rule_added = false;
+            {
+                if self.nat_rule_added {
+                    let (prog, args) = linux_nat_rule_args(&self.tun_name, false);
+                    let _ = run_command(prog, args);
+                    self.nat_rule_added = false;
+                }
+                if self.ip_forward_was_disabled {
+                    let _ = run_command(
+                        "sysctl",
+                        &["-w".to_string(), "net.ipv4.ip_forward=0".to_string()],
+                    );
+                    self.ip_forward_was_disabled = false;
+                }
             }
             self.server_active = false;
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_host_pin_cmd(
+    exit_endpoint: IpAddr,
+    original_gateway: IpAddr,
+    add: bool,
+) -> Option<(&'static str, Vec<String>)> {
+    let action = if add { "add" } else { "delete" };
+    match (exit_endpoint, original_gateway) {
+        (IpAddr::V4(ep), IpAddr::V4(gw)) => Some((
+            "route",
+            vec![
+                "-n".to_string(),
+                action.to_string(),
+                "-host".to_string(),
+                ep.to_string(),
+                gw.to_string(),
+            ],
+        )),
+        (IpAddr::V6(ep), IpAddr::V6(gw)) => Some((
+            "route",
+            vec![
+                "-n".to_string(),
+                action.to_string(),
+                "-inet6".to_string(),
+                "-host".to_string(),
+                ep.to_string(),
+                gw.to_string(),
+            ],
+        )),
+        _ => None,
     }
 }
 
@@ -613,7 +778,11 @@ mod tests {
     fn safe_routable_cidr_rejects_dangerous_prefixes() {
         for bad in [
             "0.0.0.0/0",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
             "::/0",
+            "::/1",
+            "8000::/1",
             "127.0.0.0/8",
             "127.0.0.1/32",
             "::1/128",
@@ -688,7 +857,6 @@ mod tests {
             "8.8.8.8",
             "93.184.216.34",
             "2606:4700:4700::1111",
-            "2001:db8::1",
         ] {
             let ip: IpAddr = public.parse().unwrap();
             assert!(is_public_ip(ip), "expected public: {public}");
@@ -697,7 +865,13 @@ mod tests {
             "0.0.0.0",
             "10.0.0.1",
             "172.16.0.5",
+            "192.0.2.1",
             "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.10",
+            "240.0.0.1",
             "100.64.0.1",
             "100.127.255.254",
             "127.0.0.1",
@@ -710,10 +884,15 @@ mod tests {
             "fd7a:115c:a1e0::1",
             "fc00::1",
             "ff02::1",
+            "2001:db8::1",
+            "64:ff9b::1.1.1.1",
+            "100::1",
         ] {
             let ip: IpAddr = non_public.parse().unwrap();
             assert!(!is_public_ip(ip), "expected non-public: {non_public}");
         }
+        assert!(is_public_ipv4("1.1.1.1".parse().unwrap()));
+        assert!(!is_public_ipv4("2606:4700:4700::1111".parse().unwrap()));
     }
 
     #[test]
@@ -724,10 +903,29 @@ mod tests {
             vec![
                 (
                     "ip",
-                    vec!["rule", "add", "not", "fwmark", "0x51820", "table", "51820"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect()
+                    vec![
+                        "rule",
+                        "add",
+                        "table",
+                        "main",
+                        "suppress_prefixlength",
+                        "0",
+                        "priority",
+                        "32764"
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+                ),
+                (
+                    "ip",
+                    vec![
+                        "rule", "add", "not", "fwmark", "0x51820", "table", "51820", "priority",
+                        "32765"
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
                 ),
                 (
                     "ip",
@@ -752,10 +950,29 @@ mod tests {
                 ),
                 (
                     "ip",
-                    vec!["rule", "del", "not", "fwmark", "0x51820", "table", "51820"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect()
+                    vec![
+                        "rule", "del", "not", "fwmark", "0x51820", "table", "51820", "priority",
+                        "32765"
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+                ),
+                (
+                    "ip",
+                    vec![
+                        "rule",
+                        "del",
+                        "table",
+                        "main",
+                        "suppress_prefixlength",
+                        "0",
+                        "priority",
+                        "32764"
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
                 ),
             ]
         );
@@ -847,5 +1064,31 @@ destination: default
 ";
         assert_eq!(parse_macos_default_gateway(sample), Some(gw));
         assert_eq!(parse_macos_default_gateway("interface: utun9\n"), None);
+    }
+
+    #[test]
+    fn exit_node_manager_fails_closed_without_endpoint_or_unsupported_os() {
+        let mut mgr = ExitNodeManager::new("utun99".to_string());
+        #[cfg(target_os = "macos")]
+        {
+            let err = mgr.enable_client(None).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!mgr.client_active);
+
+            let srv_err = mgr.enable_server().unwrap_err();
+            assert_eq!(srv_err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(!mgr.server_active);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let err = mgr.enable_client(None).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(!mgr.client_active);
+
+            let srv_err = mgr.enable_server().unwrap_err();
+            assert_eq!(srv_err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(!mgr.server_active);
+        }
+        let _ = &mut mgr;
     }
 }

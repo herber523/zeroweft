@@ -85,7 +85,16 @@ pub async fn cmd_up(
     let socket = bind_dual_stack(listen_port)
         .map_err(|e| format!("failed to bind UDP port {listen_port}: {e}"))?;
     if exit_node.is_some() {
-        let _ = zeroweft_net::apply_exit_node_socket_mark(&socket);
+        let socket_marked = zeroweft_net::apply_exit_node_socket_mark(&socket);
+        #[cfg(target_os = "linux")]
+        if !socket_marked {
+            return Err(format!(
+                "refusing to enable Linux exit-node policy routing: failed to set SO_MARK {:#x} on UDP socket (requires root/CAP_NET_ADMIN); aborting to prevent a routing loop",
+                zeroweft_net::EXIT_NODE_FWMARK
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = socket_marked;
     }
 
     let tun_name = tun.name().unwrap_or_else(|_| "unknown".to_string());
@@ -187,15 +196,30 @@ pub async fn cmd_up(
     tunnel_cfg.advertise_exit_node = advertise_exit_node;
     tunnel_cfg.exit_node = exit_node;
 
-    // Best-effort OS-level exit-node route/NAT setup; cleaned up automatically on Drop.
+    // Best-effort OS-level IPv4 exit-node route/NAT setup; cleaned up automatically on Drop.
+    #[cfg(target_os = "macos")]
+    if exit_node.is_some() && exit_endpoint_ip.is_none() {
+        return Err(
+            "macOS exit-node mode requires a static `endpoint` on the selected exit [[peer]] so the endpoint /32 pin can be installed before split default routes"
+                .to_string(),
+        );
+    }
     let mut exit_mgr = (exit_node.is_some() || advertise_exit_node)
         .then(|| zeroweft_net::ExitNodeManager::new(tun_name.clone()));
     if let Some(ref mut mgr) = exit_mgr {
         if exit_node.is_some() {
-            mgr.enable_client(exit_endpoint_ip);
+            println!(
+                "exit-node: client mode active (IPv4-only; Linux fwmark={:#x} table={})",
+                zeroweft_net::EXIT_NODE_FWMARK,
+                zeroweft_net::EXIT_NODE_ROUTE_TABLE
+            );
+            mgr.enable_client(exit_endpoint_ip)
+                .map_err(|e| format!("failed to enable exit-node client routing: {e}"))?;
         }
         if advertise_exit_node {
-            mgr.enable_server();
+            println!("exit-node: server mode active (IPv4-only forwarding + NAT masquerade)");
+            mgr.enable_server()
+                .map_err(|e| format!("failed to enable exit-node gateway forwarding/NAT: {e}"))?;
         }
     }
 

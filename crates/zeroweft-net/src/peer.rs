@@ -14,16 +14,21 @@ use zeroweft_core::{
 };
 
 use crate::acl::{allow_packet, parse_acl_rule, AclRule};
-use crate::routes::{is_public_ip, is_safe_routable_cidr};
+use crate::routes::{is_public_ip, is_public_ipv4, is_safe_routable_cidr};
 use zeroweft_tun::{extract_dst_ip, extract_src_ip};
 
-/// Validates an inbound decrypted L3 packet against anti-spoofing, exit-node policy, and ACLs.
+/// Validates an inbound decrypted L3 packet against anti-spoofing, IPv4-only exit-node policy,
+/// and ACLs.
 ///
 /// - When `is_exit_peer` is `true` (client receiving return traffic from its configured
-///   `exit_node`), public source IPs are accepted in addition to `allowed_ips`.
+///   `exit_node`), public IPv4 source IPs are accepted in addition to `allowed_ips`.
 /// - Otherwise, `src_ip` must strictly match `allowed_ips` (anti-spoofing).
 /// - When `is_exit_peer` is `false` and `advertise_exit_node` is `false`, packets destined
-///   for a public IP are dropped so a non-exit node cannot be used as an internet gateway.
+///   for any public IP (IPv4 or IPv6) are dropped.
+/// - When `is_exit_peer` is `false` and `advertise_exit_node` is `true`, packets may ONLY
+///   forward to strictly public IPv4 destinations (`is_public_ipv4(dst_ip)`), blocking RFC1918
+///   LAN, loopback, link-local / cloud metadata (`169.254.169.254`), CGNAT, and IPv6 ULA/LL
+///   anti-pivot targets (and public IPv6 until IPv6 NAT/policy routing is implemented).
 /// - Peer ACL rules are always enforced.
 pub fn allow_inbound_packet(
     allowed_ips: &[IpNet],
@@ -36,15 +41,20 @@ pub fn allow_inbound_packet(
         return false;
     };
     let src_ok = allowed_ips.iter().any(|net| net.contains(&src_ip))
-        || (is_exit_peer && is_public_ip(src_ip));
+        || (is_exit_peer && is_public_ipv4(src_ip));
     if !src_ok {
         return false;
     }
-    if !is_exit_peer && !advertise_exit_node {
-        if let Some(dst_ip) = extract_dst_ip(plaintext) {
-            if is_public_ip(dst_ip) {
+    if !is_exit_peer {
+        let Some(dst_ip) = extract_dst_ip(plaintext) else {
+            return false;
+        };
+        if advertise_exit_node {
+            if !is_public_ipv4(dst_ip) {
                 return false;
             }
+        } else if is_public_ip(dst_ip) {
+            return false;
         }
     }
     allow_packet(acl_rules, plaintext)
@@ -570,8 +580,9 @@ impl PeerTable {
     /// Longest-prefix match lookup for an L3 destination IP address.
     ///
     /// Mesh virtual IPs and explicit subnet routes always win via LPM; if nothing
-    /// matches and a local `exit_node` is configured, public destination IPs fall
-    /// back to that peer.
+    /// matches and a local `exit_node` is configured, public IPv4 destination IPs
+    /// fall back to that peer (IPv6 exit routing is intentionally excluded until
+    /// IPv6 NAT/policy routing is implemented).
     pub fn route_by_dst_ip(&self, dst: IpAddr) -> Option<NodeId> {
         let mut best: Option<(u8, NodeId)> = None;
         for entry in self.peers.values() {
@@ -587,7 +598,7 @@ impl PeerTable {
         if let Some((_, id)) = best {
             return Some(id);
         }
-        if is_public_ip(dst) {
+        if is_public_ipv4(dst) {
             if let Some(exit_id) = self.exit_node {
                 if self.peers.contains_key(&exit_id) {
                     return Some(exit_id);
@@ -826,7 +837,8 @@ mod tests {
         );
         table.set_exit_node(Some(exit_peer.node_id()));
 
-        // Mesh peers still route directly to each peer; public IPs fall back to exit_node.
+        // Mesh peers still route directly to each peer; public IPv4 falls back to exit_node.
+        // Public IPv6 is NOT routed to exit_node until IPv6 NAT/policy routing is implemented.
         assert_eq!(
             table.route_by_dst_ip(IpAddr::V4(a_ip)),
             Some(peer_a.node_id())
@@ -837,7 +849,7 @@ mod tests {
         );
         assert_eq!(
             table.route_by_dst_ip("2606:4700:4700::1111".parse().unwrap()),
-            Some(exit_peer.node_id())
+            None
         );
         assert_eq!(table.route_by_dst_ip("127.0.0.1".parse().unwrap()), None);
 
@@ -932,6 +944,42 @@ mod tests {
             false,
             true,
             &spoofed_src
+        ));
+
+        // Anti-pivot guard: exit server (advertise_exit_node = true) MUST reject LAN,
+        // loopback, cloud-metadata, and CGNAT destinations while allowing 1.1.1.1.
+        for blocked_dst in [
+            [192, 168, 1, 1],
+            [10, 0, 0, 1],
+            [169, 254, 169, 254],
+            [127, 0, 0, 1],
+            [100, 64, 1, 3],
+        ] {
+            let pivot_pkt = make_ipv4_pkt(client_ip, blocked_dst, 6, 443);
+            assert!(
+                !allow_inbound_packet(&allowed_ips, &acl, false, true, &pivot_pkt),
+                "exit server must reject pivot destination {blocked_dst:?}"
+            );
+        }
+
+        // Even with advertise_exit_node = true, public IPv6 destinations are rejected
+        // (IPv4-only exit routing/NAT in this PR).
+        let mut v6_public_dst = vec![0u8; 60];
+        v6_public_dst[0] = 0x60; // IPv6
+        v6_public_dst[4..6].copy_from_slice(&20u16.to_be_bytes());
+        v6_public_dst[6] = 6; // TCP
+        let v6_src: std::net::Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
+        let v6_dst: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        v6_public_dst[8..24].copy_from_slice(&v6_src.octets());
+        v6_public_dst[24..40].copy_from_slice(&v6_dst.octets());
+        v6_public_dst[42..44].copy_from_slice(&443u16.to_be_bytes());
+        let v6_allowed = vec!["fd7a:115c:a1e0::2/128".parse::<IpNet>().unwrap()];
+        assert!(!allow_inbound_packet(
+            &v6_allowed,
+            &acl,
+            false,
+            true,
+            &v6_public_dst
         ));
     }
 }
