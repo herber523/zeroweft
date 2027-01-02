@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.8.0 — 2027-01-02
+
+Built-in Split-DNS (`*.zw.internal`) and opt-in IPv4 Exit Node (client + Linux
+NAT gateway), maintaining **`#![forbid(unsafe_code)]`** across all four crates,
+**zero new external crates**, and **zero wire-format changes**.
+
+### Features
+- **Built-in Split-DNS (`*.zw.internal`)** ([#52](https://github.com/herber523/zeroweft/pull/52)):
+  - Zero-dependency pure safe Rust RFC 1035 `A`/`AAAA` responder serving
+    `<peer>.zw.internal` from a wait-free `tokio::sync::watch<Arc<DnsTable>>`
+    snapshot kept live with `PeerTable` (roster updates, dynamic admission, and
+    revocation) with deterministic collision handling.
+  - Safe OS integration hooks with teardown: macOS `/etc/resolver/zw.internal`
+    (refusing symlinks and unmanaged files via managed-header checks) and Linux
+    `resolvectl` split-DNS routing (Windows falls back to `zw hosts`).
+  - `[interface]` `dns` (default `true`) and `dns_listen` overrides, plus
+    `zw doctor` warning when `dns_listen` binds a LAN-exposed IP.
+- **Opt-in Exit Node (`zw up --advertise-exit-node` / `--exit-node <peer>`)** ([#53](https://github.com/herber523/zeroweft/pull/53)):
+  - Client routing & Linux NAT gateway strictly gated by explicit local opt-in;
+    Remote Roster v2 gossip continues to reject default and split-default
+    prefixes (`prefix_len < 2`, including `0.0.0.0/0`, `0.0.0.0/1`,
+    `128.0.0.0/1`, `::/0`, `::/1`, `8000::/1`).
+  - Linux client: `SO_MARK` (`0x5A570`) + WireGuard-style
+    `table main suppress_prefixlength 0` (priority `32764`) +
+    `not fwmark 0x5a570 table 51877` (priority `32765`), startup-resolved `/32`
+    host pins for exit endpoint and relay/Nostr hosts, and fail-closed startup
+    if `SO_MARK`, gateway lookup, or route setup fails.
+  - macOS client: requires a static exit endpoint IP before installing
+    `0.0.0.0/1` + `128.0.0.0/1` split default routes and `/32` endpoint/relay
+    pins via the original gateway.
+  - Linux exit server: `iptables -t nat` `MASQUERADE` rule and
+    `net.ipv4.ip_forward=1` (restored on cleanup/drop only when previously `0`),
+    with fail-closed rollback on failure.
+  - Bidirectional anti-pivot protection in `allow_inbound_packet`: exit servers
+    accept only their own mesh IP(s) or strictly public IPv4 (blocking RFC1918
+    LAN, loopback, cloud metadata `169.254.169.254`, other peers' CGNAT IPs, and
+    public IPv6); exit clients accept exit-peer return traffic only when
+    destined for their own mesh IP(s). IPv4-only scope documented in `README.md`,
+    `SPEC.md` §11, and `THREAT_MODEL.md`.
+
+### Security & Compatibility
+- 100% `#![forbid(unsafe_code)]` across all four workspace crates.
+- Zero new external crates and zero wire-format changes.
+- End-to-end `MockTun` exit-node test (`tests/exit_node.rs`) and full Split-DNS
+  unit test coverage.
+
 ## v0.7.0 — 2027-01-02
 
 1 Gbps milestone in 100% safe Rust: Linux TUN GRO reusable buffer pool, pure

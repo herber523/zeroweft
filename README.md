@@ -8,7 +8,7 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
-## Real-World Performance (v0.7.0)
+## Real-World Performance (v0.7.0 / v0.8.0)
 
 Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
 
@@ -187,6 +187,13 @@ zw epoch apply    # each non-revoked member: verify bundle, update config, then 
 ```
 
 The bundle is gossiped to non-revoked members only, and the discovery switch takes effect on restart. See [SPEC.md](SPEC.md) §10.
+
+### Built-in Split-DNS (`*.zw.internal`)
+
+Zero-dependency RFC 1035 `A`/`AAAA` responder runs automatically inside `zw up` and serves `<peer>.zw.internal` directly from a live `watch<Arc<DnsTable>>` snapshot synced with `PeerTable` (with deterministic collision handling):
+
+- **Config (`[interface]` in `node.toml`):** `dns = true` (default) and optional `dns_listen = "100.64.x.y:53"` (override defaults to `<local_virtual_ipv4>:53`; `zw doctor` warns on LAN-exposed binds).
+- **OS integration:** Automatically installs and tears down macOS `/etc/resolver/zw.internal` (symlink & managed-header protected) and Linux `resolvectl` split-DNS hooks; Windows falls back to `zw hosts`.
 
 ### Opt-in exit node (IPv4-only)
 
