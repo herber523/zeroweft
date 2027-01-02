@@ -186,6 +186,8 @@ pub struct TunnelConfig {
     pub relay_urls: Vec<String>,
     /// Optional shared network secret used to seal/open `ZWRL1` relay lists in discovery.
     pub network_secret: Option<[u8; 32]>,
+    /// Optional path to persist `(seq, relay_urls)` across restarts for anti-rollback.
+    pub relay_cache_path: Option<PathBuf>,
     pub enable_peer_relay: bool,
     pub relay_peers: HashMap<NodeId, NodeId>,
     pub event_log_path: Option<PathBuf>,
@@ -230,6 +232,7 @@ impl TunnelConfig {
             relay_url: None,
             relay_urls: Vec::new(),
             network_secret: None,
+            relay_cache_path: None,
             enable_peer_relay: false,
             relay_peers: HashMap::new(),
             event_log_path: None,
@@ -425,6 +428,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) relay_index: usize,
     pub(super) active_relay_url: Option<String>,
     pub(super) relay_list_seq: u64,
+    pub(super) relay_cache_path: Option<PathBuf>,
     pub(super) network_secret: Option<[u8; 32]>,
     pub(super) last_relay_list_publish: Option<Instant>,
     pub(super) last_relay_list_lookup: Option<Instant>,
@@ -602,10 +606,24 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let slow_rx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
 
-        let relay_urls = merge_relay_urls(
+        let mut relay_urls = merge_relay_urls(
             config.relay_url.take(),
             std::mem::take(&mut config.relay_urls),
         );
+        let mut relay_list_seq = 0u64;
+        if let Some(ref cache_path) = config.relay_cache_path {
+            if let Some(cached) = crate::cache::RelayListCache::load(cache_path) {
+                if cached.seq > 0 {
+                    relay_list_seq = cached.seq;
+                    let is_member = config
+                        .admin_pubkey
+                        .is_some_and(|admin| admin != config.identity.node_id());
+                    if is_member {
+                        relay_urls = cached.relay_urls;
+                    }
+                }
+            }
+        }
         Self {
             identity: config.identity,
             tun,
@@ -668,7 +686,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             relay_urls,
             relay_index: 0,
             active_relay_url: None,
-            relay_list_seq: 0,
+            relay_list_seq,
+            relay_cache_path: config.relay_cache_path,
             network_secret: config.network_secret,
             last_relay_list_publish: None,
             last_relay_list_lookup: None,
@@ -2374,6 +2393,92 @@ mod tests {
         assert!(!tunnel.relay_list_lookup_in_flight);
         tunnel.maybe_sync_relay_list(t0 + maintenance::RELAY_LIST_LOOKUP_COOLDOWN, true);
         assert!(tunnel.relay_list_lookup_in_flight);
+    }
+
+    #[tokio::test]
+    async fn relay_list_cache_persists_member_anti_rollback_and_admin_monotonicity() {
+        let dir = std::env::temp_dir().join(format!("zw-rl-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_path = dir.join("relay_list.json");
+
+        let admin = Identity::generate(&mut OsRng);
+        let member = Identity::generate(&mut OsRng);
+        let secret = [0x77u8; 32];
+
+        // 1. Member accepts seq=200 and persists it.
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _h) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(member.clone(), Vec::new());
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.network_secret = Some(secret);
+            cfg.relay_cache_path = Some(cache_path.clone());
+            let mut t = Tunnel::new(tun, sock, cfg);
+            let list_200 = zeroweft_core::SignedRelayList::sign(
+                &admin,
+                200,
+                1_700_000_200,
+                vec!["wss://persisted.example.com".to_string()],
+            )
+            .unwrap();
+            t.handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&list_200, &secret).unwrap()],
+            })
+            .await;
+            assert_eq!(t.relay_list_seq, 200);
+        }
+
+        // 2. Restarted member loads seq=200 + relay_urls and rejects stale seq=150.
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _h) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(member, Vec::new());
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.network_secret = Some(secret);
+            cfg.relay_cache_path = Some(cache_path.clone());
+            let mut t = Tunnel::new(tun, sock, cfg);
+            assert_eq!(t.relay_list_seq, 200);
+            assert_eq!(t.relay_urls, vec!["wss://persisted.example.com"]);
+            let stale_150 = zeroweft_core::SignedRelayList::sign(
+                &admin,
+                150,
+                1_700_000_150,
+                vec!["wss://stale.example.com".to_string()],
+            )
+            .unwrap();
+            t.handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&stale_150, &secret).unwrap()],
+            })
+            .await;
+            assert_eq!(t.relay_list_seq, 200);
+            assert_eq!(t.relay_urls, vec!["wss://persisted.example.com"]);
+        }
+
+        // 3. Admin restart with high cached seq stays strictly monotonic.
+        let future_seq = crate::util::unix_now_secs() + 3600;
+        crate::cache::RelayListCache {
+            seq: future_seq,
+            relay_urls: vec!["wss://admin.example.com".to_string()],
+        }
+        .save(&cache_path)
+        .unwrap();
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _h) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(admin.clone(), Vec::new());
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.network_secret = Some(secret);
+            cfg.relay_urls = vec!["wss://admin.example.com".to_string()];
+            cfg.relay_cache_path = Some(cache_path.clone());
+            let mut t = Tunnel::new(tun, sock, cfg);
+            assert_eq!(t.relay_list_seq, future_seq);
+            t.maybe_sync_relay_list(Instant::now(), true);
+            assert_eq!(t.relay_list_seq, future_seq + 1);
+            let saved = crate::cache::RelayListCache::load(&cache_path).unwrap();
+            assert_eq!(saved.seq, future_seq + 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

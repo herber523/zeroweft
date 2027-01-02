@@ -21,7 +21,7 @@ pub mod upnp;
 pub mod util;
 
 pub use acl::{allow_packet, inspect_l3_packet, parse_acl_rule, AclProto, AclRule};
-pub use cache::EndpointCache;
+pub use cache::{EndpointCache, RelayListCache};
 pub use candidates::{
     collect_host_candidates, is_usable_host_ip, merge_candidates, MAX_HOST_CANDIDATES,
 };

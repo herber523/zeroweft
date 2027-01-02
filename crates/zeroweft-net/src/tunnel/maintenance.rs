@@ -240,6 +240,15 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             };
             self.relay_list_seq = seq;
             self.last_relay_list_publish = Some(now);
+            if let Some(ref cache_path) = self.relay_cache_path {
+                let cache = crate::cache::RelayListCache {
+                    seq,
+                    relay_urls: self.relay_urls.clone(),
+                };
+                if let Err(e) = cache.save(cache_path) {
+                    tracing::warn!(path = %cache_path.display(), error = %e, "failed to persist admin relay list cache");
+                }
+            }
             let discovery = self.discovery.clone();
             let identity = self.identity.clone();
             tokio::spawn(async move {
@@ -335,8 +344,17 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         .as_ref()
                         .is_some_and(|u| !list.relay_urls.contains(u));
                     self.relay_list_seq = list.seq;
-                    self.relay_urls = list.relay_urls;
+                    self.relay_urls = list.relay_urls.clone();
                     self.relay_index = 0;
+                    if let Some(ref cache_path) = self.relay_cache_path {
+                        let cache = crate::cache::RelayListCache {
+                            seq: list.seq,
+                            relay_urls: list.relay_urls,
+                        };
+                        if let Err(e) = cache.save(cache_path) {
+                            tracing::warn!(path = %cache_path.display(), error = %e, "failed to persist relay list cache");
+                        }
+                    }
                     if active_removed {
                         self.relay = None;
                         self.active_relay_url = None;

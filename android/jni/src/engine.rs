@@ -208,6 +208,7 @@ pub fn start(state_json: &str, cache_dir: &Path, tun_fd: i32) -> Result<String, 
             // version across restarts; roster peers themselves re-sync via
             // signed gossip from any online peer.
             cfg.endpoint_cache_path = Some(cache_dir.join("endpoint-cache.json"));
+            cfg.relay_cache_path = Some(cache_dir.join("relay_list.json"));
             cfg.dns_enabled = true;
             cfg.enable_peer_relay = true;
             // Blind-relay fallback from the invite: without it a phone on

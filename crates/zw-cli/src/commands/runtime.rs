@@ -193,6 +193,7 @@ pub async fn cmd_up(
     let self_node_id = identity.node_id();
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
+    tunnel_cfg.relay_cache_path = Some(config_path.with_file_name("relay_list.json"));
     tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
     tunnel_cfg.event_log_path = event_log;
     tunnel_cfg.admin_pubkey = admin_pubkey;
