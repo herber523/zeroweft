@@ -79,7 +79,7 @@ impl UdpBatchIo {
                 .collect(),
             rx_meta: Vec::with_capacity(UDP_BATCH_SIZE),
             gro_rx_buf: vec![0u8; MAX_GRO_RX_BYTES],
-            gro_cmsg: vec![0u8; cmsg_space!(i32).max(64)],
+            gro_cmsg: cmsg_space!(i32),
         }
     }
 
