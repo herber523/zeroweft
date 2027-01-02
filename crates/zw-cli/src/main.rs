@@ -248,7 +248,11 @@ async fn main() {
                 config,
                 relay_urls,
                 retire,
-            }) => commands::runtime::cmd_relay_publish(admin_key, config, relay_urls, retire).await,
+                seq,
+            }) => {
+                commands::runtime::cmd_relay_publish(admin_key, config, relay_urls, retire, seq)
+                    .await
+            }
             None => commands::runtime::cmd_relay(listen).await,
         },
         Commands::Epoch { action } => commands::admin::cmd_epoch(action),

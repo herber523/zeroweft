@@ -35,6 +35,9 @@ pub enum RelayAction {
         /// Explicitly publish an empty relay list (count = 0) to retire all relays
         #[arg(long)]
         retire: bool,
+        /// Explicit sequence number (>= 1); defaults to max(local_cache_seq, discovered_seq) + 1
+        #[arg(long)]
+        seq: Option<u64>,
     },
 }
 

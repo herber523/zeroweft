@@ -357,15 +357,60 @@ pub async fn cmd_relay(listen: String) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_ADMIN_KEY_STDIN_BYTES: usize = 1024;
+
+fn read_admin_key_from_reader<R: std::io::Read>(
+    reader: R,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read as _;
+    let mut buf = zeroize::Zeroizing::new(String::new());
+    reader
+        .take((MAX_ADMIN_KEY_STDIN_BYTES + 1) as u64)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("failed to read --admin-key from stdin: {e}"))?;
+    if buf.len() > MAX_ADMIN_KEY_STDIN_BYTES {
+        return Err(format!(
+            "--admin-key from stdin exceeds {MAX_ADMIN_KEY_STDIN_BYTES} bytes"
+        ));
+    }
+    if buf.trim().is_empty() {
+        return Err("--admin-key from stdin is empty".to_string());
+    }
+    Ok(buf)
+}
+
+fn select_publish_seq(
+    explicit_seq: Option<u64>,
+    local_cache_seq: u64,
+    discovered_seq: u64,
+) -> Result<(u64, Option<String>), String> {
+    if let Some(s) = explicit_seq {
+        if s == 0 {
+            return Err("--seq must be >= 1".to_string());
+        }
+        let warn = if s <= local_cache_seq {
+            Some(format!(
+                "warning: explicit --seq {s} is <= local cached seq {local_cache_seq}"
+            ))
+        } else {
+            None
+        };
+        return Ok((s, warn));
+    }
+    let base = local_cache_seq.max(discovered_seq);
+    Ok((base.saturating_add(1), None))
+}
+
 pub async fn cmd_relay_publish(
     admin_key: PathBuf,
     config: Option<PathBuf>,
     relay_urls: Vec<String>,
     retire: bool,
+    explicit_seq: Option<u64>,
 ) -> Result<(), String> {
-    use std::io::Read as _;
     use zeroweft_core::{
-        seal_relay_list, validate_and_dedup_relay_urls, Identity, SignedRelayList,
+        open_relay_list_at, seal_relay_list, validate_and_dedup_relay_urls, Identity,
+        SignedRelayList,
     };
     use zeroweft_net::{relay_cache_scope_id, Discovery, RelayListCache};
 
@@ -374,17 +419,15 @@ pub async fn cmd_relay_publish(
     }
 
     let raw_key = if admin_key == std::path::Path::new("-") {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("failed to read --admin-key from stdin: {e}"))?;
-        buf
+        read_admin_key_from_reader(std::io::stdin())?
     } else {
-        std::fs::read_to_string(&admin_key)
-            .map_err(|e| format!("failed to read --admin-key {}: {e}", admin_key.display()))?
+        zeroize::Zeroizing::new(
+            std::fs::read_to_string(&admin_key)
+                .map_err(|e| format!("failed to read --admin-key {}: {e}", admin_key.display()))?,
+        )
     };
-    let admin_secret = crate::config::decode_key32(&raw_key, "admin-key")?;
-    let admin = Identity::from_ed25519_bytes(admin_secret);
+    let admin_secret = zeroize::Zeroizing::new(crate::config::decode_key32(&raw_key, "admin-key")?);
+    let admin = Identity::from_ed25519_bytes(*admin_secret);
 
     let (config_path, cfg, _identity) = load_node_config(config)?;
     let network_secret = parse_network_secret(&cfg.discovery)?.ok_or_else(|| {
@@ -415,44 +458,97 @@ pub async fn cmd_relay_publish(
         validate_and_dedup_relay_urls(from_cfg)?
     };
 
+    let epoch = cfg.discovery.network_epoch;
+    let dht_backend = if cfg.discovery.dht {
+        match DhtDiscovery::new() {
+            Ok(dht) => Some(
+                dht.with_network_secret(network_secret)
+                    .with_network_epoch(epoch),
+            ),
+            Err(e) => {
+                eprintln!("dht: error: unavailable ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let nostr_backend = if !cfg.discovery.nostr_relays.is_empty() {
+        Some(
+            NostrDiscovery::new(cfg.discovery.nostr_relays.clone())
+                .with_network_secret(network_secret)
+                .with_network_epoch(epoch),
+        )
+    } else {
+        None
+    };
+
     let scope_id = relay_cache_scope_id(&admin.node_id(), &network_secret);
     let cache_path = config_path.with_file_name("relay_list.json");
-    let prev_seq = RelayListCache::load(&cache_path, &scope_id)
+    let local_cache_seq = RelayListCache::load(&cache_path, &scope_id)
         .map(|c| c.seq)
         .unwrap_or(0);
-    let seq = prev_seq.saturating_add(1);
     let now_secs = zeroweft_net::unix_now_secs();
+
+    let mut discovered_seq = 0u64;
+    if explicit_seq.is_none() {
+        let admin_id = admin.node_id();
+        if let Some(ref dht) = dht_backend {
+            if let Ok(blobs) = dht.lookup_relay_list(&admin_id).await {
+                if let Some(max_seq) = blobs
+                    .iter()
+                    .filter_map(|b| {
+                        open_relay_list_at(b, &network_secret, &admin_id, now_secs).ok()
+                    })
+                    .map(|l| l.seq)
+                    .max()
+                {
+                    discovered_seq = discovered_seq.max(max_seq);
+                }
+            }
+        }
+        if let Some(ref nostr) = nostr_backend {
+            if let Ok(blobs) = nostr.lookup_relay_list(&admin_id).await {
+                if let Some(max_seq) = blobs
+                    .iter()
+                    .filter_map(|b| {
+                        open_relay_list_at(b, &network_secret, &admin_id, now_secs).ok()
+                    })
+                    .map(|l| l.seq)
+                    .max()
+                {
+                    discovered_seq = discovered_seq.max(max_seq);
+                }
+            }
+        }
+    }
+
+    let (seq, warn) = select_publish_seq(explicit_seq, local_cache_seq, discovered_seq)?;
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
+
     let list = SignedRelayList::sign(&admin, seq, now_secs, urls.clone())?;
     let sealed = seal_relay_list(&list, &network_secret)?;
 
-    let epoch = cfg.discovery.network_epoch;
     let mut attempted = 0usize;
     let mut succeeded = 0usize;
 
     if cfg.discovery.dht {
         attempted += 1;
-        match DhtDiscovery::new() {
-            Ok(dht) => {
-                let dht = dht
-                    .with_network_secret(network_secret)
-                    .with_network_epoch(epoch);
-                match dht.publish_relay_list(&admin, &sealed, seq).await {
-                    Ok(()) => {
-                        succeeded += 1;
-                        println!("dht: ok");
-                    }
-                    Err(e) => eprintln!("dht: error: {e}"),
+        if let Some(ref dht) = dht_backend {
+            match dht.publish_relay_list(&admin, &sealed, seq).await {
+                Ok(()) => {
+                    succeeded += 1;
+                    println!("dht: ok");
                 }
+                Err(e) => eprintln!("dht: error: {e}"),
             }
-            Err(e) => eprintln!("dht: error: unavailable ({e})"),
         }
     }
 
-    if !cfg.discovery.nostr_relays.is_empty() {
+    if let Some(ref nostr) = nostr_backend {
         attempted += 1;
-        let nostr = NostrDiscovery::new(cfg.discovery.nostr_relays.clone())
-            .with_network_secret(network_secret)
-            .with_network_epoch(epoch);
         match nostr.publish_relay_list(&admin, &sealed, seq).await {
             Ok(()) => {
                 succeeded += 1;
@@ -1172,5 +1268,41 @@ mod tests {
                 "{exposed}"
             );
         }
+    }
+
+    #[test]
+    fn select_publish_seq_handles_explicit_cache_and_discovered() {
+        // Explicit 0 rejected.
+        assert!(select_publish_seq(Some(0), 5, 10).is_err());
+
+        // Explicit > local cache succeeds without warning.
+        assert_eq!(select_publish_seq(Some(10), 5, 0).unwrap(), (10, None));
+
+        // Explicit <= local cache succeeds with warning.
+        let (seq, warn) = select_publish_seq(Some(5), 5, 0).unwrap();
+        assert_eq!(seq, 5);
+        assert!(warn.is_some());
+
+        // Auto chooses max(local_cache, discovered) + 1.
+        assert_eq!(select_publish_seq(None, 0, 0).unwrap(), (1, None));
+        assert_eq!(select_publish_seq(None, 5, 3).unwrap(), (6, None));
+        assert_eq!(
+            select_publish_seq(None, 5, 1_760_000_000).unwrap(),
+            (1_760_000_001, None)
+        );
+        assert_eq!(
+            select_publish_seq(None, u64::MAX, 0).unwrap(),
+            (u64::MAX, None)
+        );
+    }
+
+    #[test]
+    fn read_admin_key_from_reader_bounds_and_rejects_empty() {
+        assert!(read_admin_key_from_reader(b"".as_slice()).is_err());
+        assert!(read_admin_key_from_reader(b"   \n\t ".as_slice()).is_err());
+        let ok = read_admin_key_from_reader(b"abcd1234\n".as_slice()).unwrap();
+        assert_eq!(ok.trim(), "abcd1234");
+        let oversized = vec![b'a'; MAX_ADMIN_KEY_STDIN_BYTES + 1];
+        assert!(read_admin_key_from_reader(oversized.as_slice()).is_err());
     }
 }

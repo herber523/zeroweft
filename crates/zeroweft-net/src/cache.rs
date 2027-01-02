@@ -442,6 +442,9 @@ impl RelayListCache {
 
     /// Atomically writes the relay list cache to `path` with `0600` permissions on Unix.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::io::Write as _;
+
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -449,14 +452,32 @@ impl RelayListCache {
         }
         let body =
             serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, body)?;
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("relay_list.json");
+        let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        fs::rename(tmp, path)
+        let mut file = opts.open(&tmp)?;
+        if let Err(e) = file.write_all(&body).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -578,6 +599,12 @@ mod tests {
             ],
         };
         cache.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(RelayListCache::load(&path, &scope), Some(cache));
         // Mismatched admin_pubkey or network_secret scope rejected.
         assert!(RelayListCache::load(&path, &wrong_admin_scope).is_none());

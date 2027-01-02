@@ -437,7 +437,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) relay_cache_path: Option<PathBuf>,
     pub(super) network_secret: Option<[u8; 32]>,
     pub(super) last_relay_list_publish: Option<Instant>,
+    pub(super) relay_list_publish_retry_at: Option<Instant>,
     pub(super) relay_list_publish_in_flight: bool,
+    pub(super) relay_list_initial_lookup_done: bool,
     pub(super) last_relay_list_lookup: Option<Instant>,
     pub(super) relay_list_lookup_in_flight: bool,
     pub(super) last_relay_reconnect: Option<Instant>,
@@ -700,7 +702,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             relay_cache_path: config.relay_cache_path,
             network_secret: config.network_secret,
             last_relay_list_publish: None,
+            relay_list_publish_retry_at: None,
             relay_list_publish_in_flight: false,
+            relay_list_initial_lookup_done: relay_list_seq > 0,
             last_relay_list_lookup: None,
             relay_list_lookup_in_flight: false,
             last_relay_reconnect: None,
@@ -2505,7 +2509,8 @@ mod tests {
             assert!(t.relay_list_publish_in_flight);
             assert_eq!(t.relay_list_seq, initial_seq);
 
-            // Total backend failure leaves seq unchanged.
+            // Total backend failure leaves seq unchanged, does not set last_relay_list_publish
+            // to the full 15m window, and schedules a short retry backoff.
             t.handle_maint_event(MaintEvent::RelayListPublished {
                 ok: false,
                 seq: initial_seq + 1,
@@ -2515,8 +2520,15 @@ mod tests {
             .await;
             assert!(!t.relay_list_publish_in_flight);
             assert_eq!(t.relay_list_seq, initial_seq);
+            assert!(t.last_relay_list_publish.is_none());
+            assert!(t.relay_list_publish_retry_at.is_some());
 
-            // Backend success advances and persists monotonic seq + 1.
+            // Non-forced sync during backoff window does not retry yet.
+            t.maybe_sync_relay_list(Instant::now(), false);
+            assert!(!t.relay_list_publish_in_flight);
+
+            // Backend success advances and persists monotonic seq + 1, sets
+            // last_relay_list_publish, and clears retry backoff.
             t.handle_maint_event(MaintEvent::RelayListPublished {
                 ok: true,
                 seq: initial_seq + 1,
@@ -2525,8 +2537,44 @@ mod tests {
             })
             .await;
             assert_eq!(t.relay_list_seq, initial_seq + 1);
+            assert!(t.last_relay_list_publish.is_some());
+            assert!(t.relay_list_publish_retry_at.is_none());
             let saved = crate::cache::RelayListCache::load(&cache_path, &scope_id).unwrap();
             assert_eq!(saved.seq, initial_seq + 1);
+        }
+
+        // 3b. Fresh admin with no cached seq performs an initial lookup before publishing
+        //     so it cannot regress below a higher live seq on DHT/Nostr.
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _h) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(admin.clone(), Vec::new());
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.network_secret = Some(secret);
+            cfg.relay_urls = vec!["wss://admin.example.com".to_string()];
+            let mut t = Tunnel::new(tun, sock, cfg);
+            assert_eq!(t.relay_list_seq, 0);
+            assert!(!t.relay_list_initial_lookup_done);
+
+            t.maybe_sync_relay_list(Instant::now(), true);
+            assert!(!t.relay_list_publish_in_flight);
+            assert!(t.relay_list_lookup_in_flight);
+
+            let live_list = zeroweft_core::SignedRelayList::sign(
+                &admin,
+                1_760_000_000,
+                crate::util::unix_now_secs(),
+                vec!["wss://old.example.com".to_string()],
+            )
+            .unwrap();
+            t.handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&live_list, &secret).unwrap()],
+            })
+            .await;
+            assert!(t.relay_list_initial_lookup_done);
+            assert_eq!(t.relay_list_seq, 1_760_000_000);
+            // Admin keeps its own configured relay_urls.
+            assert_eq!(t.relay_urls, vec!["wss://admin.example.com".to_string()]);
         }
 
         // 4. Future issued_at beyond +300s is rejected by member acceptance.

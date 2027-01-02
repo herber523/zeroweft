@@ -24,6 +24,7 @@ const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LIST_PUBLISH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const RELAY_LIST_PUBLISH_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const RELAY_LIST_LOOKUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Minimum cooldown between disconnect-triggered `lookup_relay_list` calls.
 pub(super) const RELAY_LIST_LOOKUP_COOLDOWN: Duration = Duration::from_secs(60);
@@ -241,10 +242,33 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             if self.relay_urls.is_empty() || self.relay_list_publish_in_flight {
                 return;
             }
+            // Before an admin with no cached seq publishes seq=1, observe any
+            // higher live seq already on DHT/Nostr (e.g. pre-PR #62 wall-clock
+            // seq or another admin host's publish).
+            if !self.relay_list_initial_lookup_done {
+                if self.relay_list_lookup_in_flight {
+                    return;
+                }
+                self.relay_list_lookup_in_flight = true;
+                self.last_relay_list_lookup = Some(now);
+                let discovery = self.discovery.clone();
+                let tx = self.maint_tx.clone();
+                tokio::spawn(async move {
+                    let blobs = discovery
+                        .lookup_relay_list(&admin_id)
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx.send(MaintEvent::RelayListFound { blobs }).await;
+                });
+                return;
+            }
             let due = force
-                || self
-                    .last_relay_list_publish
-                    .is_none_or(|t| now.duration_since(t) >= RELAY_LIST_PUBLISH_INTERVAL);
+                || match self.relay_list_publish_retry_at {
+                    Some(retry_at) => now >= retry_at,
+                    None => self
+                        .last_relay_list_publish
+                        .is_none_or(|t| now.duration_since(t) >= RELAY_LIST_PUBLISH_INTERVAL),
+                };
             if !due {
                 return;
             }
@@ -263,7 +287,6 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             let Ok(sealed) = zeroweft_core::seal_relay_list(&list, &secret) else {
                 return;
             };
-            self.last_relay_list_publish = Some(now);
             self.relay_list_publish_in_flight = true;
             let discovery = self.discovery.clone();
             let identity = self.identity.clone();
@@ -357,7 +380,10 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 err,
             } => {
                 self.relay_list_publish_in_flight = false;
+                let now = Instant::now();
                 if ok {
+                    self.last_relay_list_publish = Some(now);
+                    self.relay_list_publish_retry_at = None;
                     self.relay_list_seq = self.relay_list_seq.max(seq);
                     if let (Some(ref cache_path), Some(admin_id), Some(secret)) = (
                         &self.relay_cache_path,
@@ -375,6 +401,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         }
                     }
                 } else {
+                    self.relay_list_publish_retry_at =
+                        Some(now + RELAY_LIST_PUBLISH_RETRY_INTERVAL);
                     tracing::warn!(
                         seq,
                         error = %err.unwrap_or_else(|| "unknown error".to_string()),
@@ -388,10 +416,21 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 else {
                     return;
                 };
+                let now_secs = crate::util::unix_now_secs();
                 if admin_id == self.identity.node_id() {
+                    self.relay_list_initial_lookup_done = true;
+                    if let Some(max_seq) = blobs
+                        .iter()
+                        .filter_map(|b| {
+                            zeroweft_core::open_relay_list_at(b, &secret, &admin_id, now_secs).ok()
+                        })
+                        .map(|list| list.seq)
+                        .max()
+                    {
+                        self.relay_list_seq = self.relay_list_seq.max(max_seq);
+                    }
                     return;
                 }
-                let now_secs = crate::util::unix_now_secs();
                 let best = blobs
                     .iter()
                     .filter_map(|b| {
