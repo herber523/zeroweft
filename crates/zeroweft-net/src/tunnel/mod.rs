@@ -439,6 +439,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     /// Bounded pool of recycled `TUN_GRO_BUF_CAP` buffers backing `tun_tx_scratch`.
     tun_tx_pool: Vec<Vec<u8>>,
     started_at: Instant,
+    status_shared: Arc<std::sync::RwLock<Option<TunnelStatusSnapshot>>>,
     pub(super) keepalive_interval: Duration,
     pub(super) rekey_interval: Duration,
     pub(super) handshake_retry_interval: Duration,
@@ -655,6 +656,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             tun_tx_scratch: Vec::new(),
             tun_tx_pool: Vec::with_capacity(TUN_TX_POOL_CAP),
             started_at: Instant::now(),
+            status_shared: Arc::new(std::sync::RwLock::new(None)),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
             handshake_retry_interval: config.handshake_retry_interval,
@@ -791,6 +793,19 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
 
     pub fn has_peer(&self, node_id: &NodeId) -> bool {
         self.peers.get(node_id).is_some()
+    }
+
+    /// Handle to the latest snapshot published by [`Tunnel::run`] on each
+    /// maintenance tick. Embedded/mobile clients poll this instead of the
+    /// Unix IPC socket.
+    pub fn status_handle(&self) -> Arc<std::sync::RwLock<Option<TunnelStatusSnapshot>>> {
+        Arc::clone(&self.status_shared)
+    }
+
+    fn publish_status(&self) {
+        if let Ok(mut slot) = self.status_shared.write() {
+            *slot = Some(self.snapshot());
+        }
     }
 
     /// Returns a point-in-time telemetry snapshot across all peers.
@@ -1211,6 +1226,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 }
                 _ = tick.tick() => {
                     self.run_maintenance().await;
+                    self.publish_status();
                 }
             }
         }

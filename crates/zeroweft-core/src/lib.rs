@@ -5,6 +5,7 @@
 pub mod blocklist;
 pub mod cert;
 pub mod crypto;
+pub mod enroll;
 pub mod epoch;
 pub mod reassembler;
 pub mod replay;
@@ -28,6 +29,7 @@ pub use crypto::{
     verify_mac1, verify_mac2, CookieGuard, Identity, NodeId, PeerConfig, RxSessionHandle,
     SessionKeys, TxSessionHandle,
 };
+pub use enroll::{decode_enroll_uri, encode_enroll_uri, DecodedEnroll, ENROLL_URI_PREFIX};
 pub use epoch::{EpochError, SignedEpochKey, EPOCH_GOSSIP_MAGIC, SIGNED_EPOCH_KEY_LEN};
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
