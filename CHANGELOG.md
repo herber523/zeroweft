@@ -1,5 +1,52 @@
 # Changelog
 
+## v0.9.2 — 2027-01-02
+
+Out-of-the-box blind-relay enrollment and multi-relay failover with
+admin-signed, AEAD-encrypted `ZWRL1` relay discovery over Mainline DHT and
+Nostr ([#59](https://github.com/herber523/zeroweft/pull/59),
+[#60](https://github.com/herber523/zeroweft/pull/60),
+[#62](https://github.com/herber523/zeroweft/pull/62)).
+
+### Features
+- **Blind-relay URL trailer in `zw://e/` enrollment invites** ([#59](https://github.com/herber523/zeroweft/pull/59)):
+  - `zw invite --enroll` / `zw party` embed the admin's `[discovery] relay_url`;
+    `zw join` and Android persist it so phones behind CGNAT get blind-relay
+    fallback out of the box without manual config.
+  - `fuzz_enroll_uri` now calls `zeroweft_core::decode_enroll_uri` directly.
+- **Multi-relay failover & admin-signed `ZWRL1` relay discovery** ([#60](https://github.com/herber523/zeroweft/pull/60)):
+  - Backwards-compatible `[discovery] relay_urls` round-robin failover merged
+    with legacy `relay_url` (deduplicated, capped at `MAX_RELAY_URLS = 4`).
+  - Admin-signed, AEAD-encrypted (`ChaCha20Poly1305`, `Zeroizing` key) `ZWRL1`
+    relay list broadcast over both Mainline DHT (BEP-44 salt `b"zwrl1"`) and
+    Nostr (kind-30078 NIP-33 replaceable event with deterministic secp256k1
+    author key).
+  - Supports `count = 0` relay retirement, 60s disconnect-triggered lookup
+    cooldown, strict URL host validation, and atomic `0600` `RelayListCache`
+    (`relay_list.json`) persistence for anti-rollback across restarts on both
+    desktop and Android.
+
+### Security & Hardening
+- **`ZWRL1` relay-discovery hardening** ([#62](https://github.com/herber523/zeroweft/pull/62)):
+  - Wired `network_secret` into the Android JNI engine so mobile clients
+    actually decrypt and apply discovered `ZWRL1` updates.
+  - Added offline admin publishing via `zw relay publish --admin-key`
+    (`--retire` for intentional `count = 0`, `--seq` for explicit sequence
+    numbers, best-effort pre-publish discovery lookup when `--seq` is omitted,
+    `Zeroizing` key buffers, and 1024-byte bounded stdin read) and stopped
+    `zw up` from auto-publishing empty relay lists.
+  - Added a 10s per-attempt blind-relay connect timeout so blackholed relays
+    fail over promptly.
+  - Scoped `RelayListCache` by BLAKE3 `(admin_pubkey, network_secret)` and
+    hardened atomic writes with PID + counter temp filenames created with
+    `create_new` and Unix mode `0600`.
+  - Enforced a `+300s` future `issued_at` ceiling (`open_relay_list_at`),
+    checked `i64::try_from(seq)` for DHT BEP-44, and prevented fresh admins
+    from publishing `seq = 1` before an initial discovery lookup.
+  - Made DHT and Nostr `publish_relay_list` fail loudly on errors, timeouts,
+    and NIP-01 rejections, with `last_relay_list_publish` updated only on
+    success and a 60s retry backoff on transient failure.
+
 ## v0.9.1 — 2027-01-02
 
 Automated Android `arm64-v8a` APK builds in CI and GitHub Releases
