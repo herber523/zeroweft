@@ -380,7 +380,7 @@ pub async fn cmd_relay_publish(
             .map_err(|e| format!("failed to read --admin-key from stdin: {e}"))?;
         buf
     } else {
-        fs::read_to_string(&admin_key)
+        std::fs::read_to_string(&admin_key)
             .map_err(|e| format!("failed to read --admin-key {}: {e}", admin_key.display()))?
     };
     let admin_secret = crate::config::decode_key32(&raw_key, "admin-key")?;
