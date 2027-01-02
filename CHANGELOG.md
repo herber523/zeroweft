@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.9.1 — 2027-01-02
+
+Automated Android `arm64-v8a` APK builds in CI and GitHub Releases
+([#57](https://github.com/herber523/zeroweft/pull/57)).
+
+### CI & Release Automation
+- Added reusable `scripts/build_android_apk.sh` cross-compiling `android/jni`
+  for `aarch64-linux-android`, packaging and zipaligning `android/app`, signing
+  with optional `ANDROID_KEYSTORE_BASE64` (or an ephemeral debug keystore), and
+  verifying with `apksigner`.
+- Updated `.github/workflows/release.yml` to automatically build, attach,
+  checksum (`SHA256SUMS.txt`), and Cosign-sign `zw-v0.9.1-android-arm64.apk` on
+  every GitHub Release.
+- Added `Build Android APK (arm64-v8a)` + `android/jni` clippy job to
+  `.github/workflows/ci.yml`, and removed unused `unsafe fn FdTun::from_raw_fd`.
+
 ## v0.9.0 — 2027-01-02
 
 Embeddable core groundwork and Android Client Preview (`android/jni` +
