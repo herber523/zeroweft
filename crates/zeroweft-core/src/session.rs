@@ -4,6 +4,8 @@
 //! caller-provided bytes and monotonic timestamps (`now_ms`) and returns packets
 //! or events directly.
 
+use std::sync::{Arc, Mutex};
+
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand_core::CryptoRngCore;
@@ -26,14 +28,14 @@ use crate::CoreError;
 
 struct SessionSlot {
     keys: SessionKeys,
-    replay: ReplayWindow,
+    replay: Arc<Mutex<ReplayWindow>>,
 }
 
 impl SessionSlot {
     fn new(keys: SessionKeys) -> Self {
         Self {
             keys,
-            replay: ReplayWindow::new(),
+            replay: Arc::new(Mutex::new(ReplayWindow::new())),
         }
     }
 }
@@ -162,6 +164,20 @@ impl SessionEngine {
     /// Returns a cloneable fast-path TX handle for the active session, if established.
     pub fn tx_handle(&self) -> Option<crate::crypto::TxSessionHandle> {
         self.current.as_ref().map(|s| s.keys.tx_handle())
+    }
+
+    /// Returns cloneable fast-path RX handles for the active and (if still alive)
+    /// previous session slots, sharing their replay windows so concurrent fast-path
+    /// and slow-path receives never double-accept a counter.
+    pub fn rx_handles(&self) -> Vec<crate::crypto::RxSessionHandle> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(ref s) = self.current {
+            out.push(s.keys.rx_handle(Arc::clone(&s.replay)));
+        }
+        if let Some(ref s) = self.previous {
+            out.push(s.keys.rx_handle(Arc::clone(&s.replay)));
+        }
+        out
     }
 
     pub fn has_pending_handshake(&self) -> bool {
@@ -693,13 +709,22 @@ impl SessionEngine {
             return ReceiveOutcome::silent();
         };
 
-        if !slot.replay.check(hdr.counter) {
-            return ReceiveOutcome::silent();
+        {
+            let replay = slot.replay.lock().unwrap_or_else(|e| e.into_inner());
+            if !replay.check(hdr.counter) {
+                return ReceiveOutcome::silent();
+            }
         }
         let Some(plaintext) = slot.keys.decrypt(hdr.counter, aad, ct) else {
             return ReceiveOutcome::silent();
         };
-        slot.replay.accept(hdr.counter);
+        {
+            let mut replay = slot.replay.lock().unwrap_or_else(|e| e.into_inner());
+            if !replay.check(hdr.counter) {
+                return ReceiveOutcome::silent();
+            }
+            replay.accept(hdr.counter);
+        }
         let event = if packet[0] == PacketType::BlocklistGossip as u8 {
             if plaintext.len() > crate::wire::MAX_GOSSIP_PAYLOAD {
                 return ReceiveOutcome::silent();

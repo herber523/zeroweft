@@ -2,15 +2,16 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::CryptoRngCore;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::replay::ReplayWindow;
 use crate::CoreError;
 
 /// 32-byte Ed25519 verifying key used as the peer's NodeID.
@@ -405,6 +406,83 @@ impl TxSessionHandle {
     }
 }
 
+/// Cloneable, lock-free RX decryption handle sharing the session's replay window
+/// so concurrent fast-path and slow-path (roaming/rekey) receives never
+/// double-accept a sequence number.
+///
+/// Key material inside `recv_cipher` is zeroized on drop via `chacha20poly1305`'s
+/// `ZeroizeOnDrop` implementation (verified by compile-time assertion above).
+#[derive(Clone)]
+pub struct RxSessionHandle {
+    pub local_index: u32,
+    recv_cipher: ChaCha20Poly1305,
+    replay: Arc<Mutex<ReplayWindow>>,
+}
+
+impl core::fmt::Debug for RxSessionHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RxSessionHandle")
+            .field("local_index", &self.local_index)
+            .field("recv_cipher", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RxSessionHandle {
+    /// Checks the replay window, decrypts `ct_and_tag` directly into `out[offset..]`
+    /// (writing `pt_len = ct_and_tag.len() - DATA_TAG_LEN` bytes with zero intermediate
+    /// plaintext allocation), verifies the AEAD tag BEFORE advancing the replay window,
+    /// and truncates `out` to `offset + pt_len`.
+    ///
+    /// Returns `false` (fail-closed) on truncation, replay, or authentication failure.
+    pub fn decrypt_data_into(
+        &self,
+        counter: u64,
+        aad: &[u8],
+        ct_and_tag: &[u8],
+        offset: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if ct_and_tag.len() < crate::wire::DATA_TAG_LEN {
+            return false;
+        }
+        {
+            let replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+            if !replay.check(counter) {
+                return false;
+            }
+        }
+        let pt_len = ct_and_tag.len() - crate::wire::DATA_TAG_LEN;
+        let (ct, tag_bytes) = ct_and_tag.split_at(pt_len);
+        out.clear();
+        let needed = offset.saturating_add(pt_len);
+        if out.capacity() < needed {
+            out.reserve(needed - out.capacity());
+        }
+        out.resize(offset, 0);
+        out.extend_from_slice(ct);
+
+        let nonce = counter_nonce(counter);
+        let tag = Tag::from_slice(tag_bytes);
+        if self
+            .recv_cipher
+            .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, &mut out[offset..], tag)
+            .is_err()
+        {
+            out.clear();
+            return false;
+        }
+
+        let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        if !replay.check(counter) {
+            out.clear();
+            return false;
+        }
+        replay.accept(counter);
+        true
+    }
+}
+
 /// Symmetric session keys derived from hybrid X25519 + ML-KEM-768 handshake.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
@@ -483,6 +561,15 @@ impl SessionKeys {
             remote_index: self.remote_index,
             send_cipher: self.send_cipher.clone(),
             send_counter: Arc::clone(&self.send_counter),
+        }
+    }
+
+    /// Returns a cloneable fast-path RX decryption handle sharing the given replay window.
+    pub(crate) fn rx_handle(&self, replay: Arc<Mutex<ReplayWindow>>) -> RxSessionHandle {
+        RxSessionHandle {
+            local_index: self.local_index,
+            recv_cipher: self.recv_cipher.clone(),
+            replay,
         }
     }
 
