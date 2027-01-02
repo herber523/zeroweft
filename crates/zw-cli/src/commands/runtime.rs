@@ -21,7 +21,7 @@ use crate::config::{
     check_ipv4_collisions, endpoint_cache_path, load_blocklist, load_config, load_delegation,
     load_node_cert, load_node_config, load_roster_bundle, parse_admin_pubkey, parse_identity,
     parse_network_secret, parse_peers, parse_relay_peers, resolve_addresses, resolve_config_path,
-    resolve_listen_port, FileConfig, PeerFileConfig,
+    resolve_exit_node, resolve_listen_port, FileConfig, PeerFileConfig,
 };
 use crate::hosts;
 
@@ -47,12 +47,32 @@ async fn shutdown_signal() {
     }
 }
 
-pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Result<(), String> {
+pub async fn cmd_up(
+    config: Option<PathBuf>,
+    event_log: Option<PathBuf>,
+    advertise_exit_node_cli: bool,
+    exit_node_cli: Option<String>,
+) -> Result<(), String> {
     let (config_path, cfg, identity) = load_node_config(config)?;
     let addresses = resolve_addresses(&cfg.interface, &identity);
     let listen_port = resolve_listen_port(&cfg.interface);
     let peers = parse_peers(&cfg.peer)?;
     check_ipv4_collisions(&addresses, &peers)?;
+    let advertise_exit_node = advertise_exit_node_cli || cfg.interface.advertise_exit_node;
+    let exit_node_selector = exit_node_cli
+        .as_deref()
+        .or(cfg.interface.exit_node.as_deref());
+    let exit_node = match exit_node_selector {
+        Some(sel) => Some(resolve_exit_node(sel, &cfg.peer, &peers)?),
+        None => None,
+    };
+    let exit_endpoint_ip = exit_node.and_then(|eid| {
+        peers
+            .iter()
+            .find(|p| p.node_id == eid)
+            .and_then(|p| p.endpoint)
+            .map(|addr| addr.ip())
+    });
     let cache_path = endpoint_cache_path(&config_path);
 
     let tun = RealTun::create(&TunConfig {
@@ -64,6 +84,9 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
 
     let socket = bind_dual_stack(listen_port)
         .map_err(|e| format!("failed to bind UDP port {listen_port}: {e}"))?;
+    if exit_node.is_some() {
+        let _ = zeroweft_net::apply_exit_node_socket_mark(&socket);
+    }
 
     let tun_name = tun.name().unwrap_or_else(|_| "unknown".to_string());
     let local_addr = socket
@@ -160,6 +183,20 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
             .dns_names
             .entry(self_node_id)
             .or_insert_with(|| iface_name.clone());
+    }
+    tunnel_cfg.advertise_exit_node = advertise_exit_node;
+    tunnel_cfg.exit_node = exit_node;
+
+    // Best-effort OS-level exit-node route/NAT setup; cleaned up automatically on Drop.
+    let mut exit_mgr = (exit_node.is_some() || advertise_exit_node)
+        .then(|| zeroweft_net::ExitNodeManager::new(tun_name.clone()));
+    if let Some(ref mut mgr) = exit_mgr {
+        if exit_node.is_some() {
+            mgr.enable_client(exit_endpoint_ip);
+        }
+        if advertise_exit_node {
+            mgr.enable_server();
+        }
     }
 
     let network_secret = parse_network_secret(&cfg.discovery)?;

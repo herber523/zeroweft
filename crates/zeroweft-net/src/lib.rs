@@ -38,11 +38,16 @@ pub use dns::{
     DEFAULT_DNS_PORT, DNS_TTL_SECS, INTERNAL_DOMAIN, MACOS_RESOLVER_PATH, MANAGED_HEADER,
 };
 pub use event_log::{summarize as summarize_event_log, EventLog, EventStats};
-pub use peer::{PeerEntry, PeerSpec, PeerTable};
+pub use peer::{allow_inbound_packet, PeerEntry, PeerSpec, PeerTable};
 pub use relay::{
     probe_relay_latency, RelayClient, RelayServer, MAX_RELAY_CLIENTS, MAX_RELAY_FRAME_BYTES,
 };
-pub use routes::{is_safe_routable_cidr, route_command_args, RouteManager};
+pub use routes::{
+    apply_exit_node_socket_mark, is_public_ip, is_safe_routable_cidr, linux_exit_client_commands,
+    linux_exit_server_commands, linux_nat_check_args, linux_nat_rule_args,
+    macos_exit_client_commands, parse_macos_default_gateway, route_command_args, ExitNodeManager,
+    RouteManager, EXIT_NODE_FWMARK, EXIT_NODE_ROUTE_TABLE, MESH_IPV4_CIDR,
+};
 pub use stun::{
     build_binding_request, discover_reflexive_addr, is_stun_response, parse_binding_response,
     parse_stun_tx_id, stun_servers_from_env, DEFAULT_STUN_SERVERS, DEFAULT_STUN_TIMEOUT,

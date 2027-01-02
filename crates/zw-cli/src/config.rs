@@ -128,6 +128,10 @@ pub struct InterfaceConfig {
     /// Override the Split-DNS UDP listen address (defaults to `<local_virtual_ipv4>:53`).
     #[serde(default)]
     pub dns_listen: Option<SocketAddr>,
+    #[serde(default)]
+    pub advertise_exit_node: bool,
+    #[serde(default)]
+    pub exit_node: Option<String>,
 }
 
 impl std::fmt::Debug for InterfaceConfig {
@@ -145,6 +149,8 @@ impl std::fmt::Debug for InterfaceConfig {
             .field("accept_routes", &self.accept_routes)
             .field("dns", &self.dns)
             .field("dns_listen", &self.dns_listen)
+            .field("advertise_exit_node", &self.advertise_exit_node)
+            .field("exit_node", &self.exit_node)
             .finish()
     }
 }
@@ -374,6 +380,34 @@ pub fn parse_relay_peers(
         }
     }
     Ok(map)
+}
+
+/// Resolves an `exit_node` selector (peer alias `name` or 64-char hex `NodeID`)
+/// against the configured peers.
+pub fn resolve_exit_node(
+    selector: &str,
+    file_peers: &[PeerFileConfig],
+    peers: &[PeerSpec],
+) -> Result<NodeId, String> {
+    let target = selector.trim();
+    if target.is_empty() {
+        return Err("exit_node must not be empty".to_string());
+    }
+    if let Some(fp) = file_peers
+        .iter()
+        .find(|p| p.name.as_deref() == Some(target))
+    {
+        return decode_key32(&fp.public_key, "exit_node");
+    }
+    let node_id = decode_key32(target, "exit_node")
+        .map_err(|_| format!("unknown exit_node peer '{target}': expected a configured peer name or 64-char hex NodeID"))?;
+    if !peers.iter().any(|p| p.node_id == node_id) {
+        return Err(format!(
+            "exit_node {} is not in configured [[peer]] entries",
+            short_node_id(&node_id)
+        ));
+    }
+    Ok(node_id)
 }
 
 pub fn parse_admin_pubkey(cfg: &DiscoveryConfig) -> Result<Option<NodeId>, String> {
@@ -681,5 +715,39 @@ mod tests {
                 "path must round-trip exactly: {raw_path:?}"
             );
         }
+    }
+
+    #[test]
+    fn exit_node_config_defaults_and_resolves_by_name_or_hex() {
+        let self_id = Identity::generate(&mut rand_core::OsRng);
+        let peer_id = Identity::generate(&mut rand_core::OsRng);
+        let self_key = hex::encode(self_id.ed25519_secret_bytes());
+        let peer_hex = hex::encode(peer_id.node_id());
+
+        let minimal: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n",
+            toml_string(&self_key)
+        ))
+        .unwrap();
+        assert!(!minimal.interface.advertise_exit_node);
+        assert!(minimal.interface.exit_node.is_none());
+
+        let cfg: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\nadvertise_exit_node = true\nexit_node = \"vps\"\n[[peer]]\npublic_key = {}\nname = \"vps\"\n",
+            toml_string(&self_key),
+            toml_string(&peer_hex),
+        ))
+        .unwrap();
+        assert!(cfg.interface.advertise_exit_node);
+        let peers = parse_peers(&cfg.peer).unwrap();
+        assert_eq!(
+            resolve_exit_node("vps", &cfg.peer, &peers).unwrap(),
+            peer_id.node_id()
+        );
+        assert_eq!(
+            resolve_exit_node(&peer_hex, &cfg.peer, &peers).unwrap(),
+            peer_id.node_id()
+        );
+        assert!(resolve_exit_node("missing", &cfg.peer, &peers).is_err());
     }
 }

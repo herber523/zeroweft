@@ -102,6 +102,12 @@ enum Commands {
         /// Append state-transition events (JSONL, metadata only) to this path
         #[arg(long)]
         event_log: Option<PathBuf>,
+        /// Opt in to forwarding mesh peers' internet traffic out this node
+        #[arg(long)]
+        advertise_exit_node: bool,
+        /// Route default internet traffic through the named peer or hex NodeID
+        #[arg(long)]
+        exit_node: Option<String>,
     },
     /// Summarize an events.jsonl dogfooding log
     Stats {
@@ -216,7 +222,12 @@ async fn main() {
             commands::node::cmd_keygen();
             Ok(())
         }
-        Commands::Up { config, event_log } => commands::runtime::cmd_up(config, event_log).await,
+        Commands::Up {
+            config,
+            event_log,
+            advertise_exit_node,
+            exit_node,
+        } => commands::runtime::cmd_up(config, event_log, advertise_exit_node, exit_node).await,
         Commands::Stats { event_log, config } => commands::runtime::cmd_stats(event_log, config),
         Commands::Status { config } => commands::runtime::cmd_status(config).await,
         Commands::Top { config } => commands::runtime::cmd_top(config).await,

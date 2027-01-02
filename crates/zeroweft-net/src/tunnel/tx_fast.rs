@@ -20,6 +20,7 @@ use zeroweft_tun::{extract_dst_ip, AsyncTun, TUN_BATCH_SIZE, TUN_HEADROOM};
 #[cfg(not(target_os = "linux"))]
 use super::send_udp_family;
 use super::{IO_BATCH_SIZE, TUN_BUF_SIZE};
+use crate::routes::is_public_ip;
 
 /// Capacity of the fast-path -> slow-path fallback channel (handshakes, relays, misses).
 pub(super) const SLOW_TX_CHANNEL_CAP: usize = 1024;
@@ -46,14 +47,19 @@ pub(super) struct TxFastEntry {
 #[derive(Default)]
 pub(super) struct TxFastTable {
     entries: Vec<TxFastEntry>,
+    exit_index: Option<usize>,
 }
 
 impl TxFastTable {
-    pub(super) fn from_entries(entries: Vec<TxFastEntry>) -> Self {
-        Self { entries }
+    pub(super) fn from_entries(entries: Vec<TxFastEntry>, exit_index: Option<usize>) -> Self {
+        Self {
+            entries,
+            exit_index,
+        }
     }
 
     /// Longest-prefix match lookup for an outbound L3 destination IP.
+    /// Falls back to `exit_index` for public destinations when no mesh/subnet route matches.
     fn lookup(&self, dst: IpAddr) -> Option<&TxFastEntry> {
         let mut best: Option<(u8, &TxFastEntry)> = None;
         for entry in &self.entries {
@@ -66,7 +72,13 @@ impl TxFastTable {
                 }
             }
         }
-        best.map(|(_, e)| e)
+        if let Some((_, e)) = best {
+            return Some(e);
+        }
+        if is_public_ip(dst) {
+            return self.exit_index.and_then(|i| self.entries.get(i));
+        }
+        None
     }
 }
 
@@ -393,14 +405,17 @@ mod tests {
         let tx_bytes = Arc::new(AtomicU64::new(0));
         let tx_packets = Arc::new(AtomicU64::new(0));
         let last_tx_ms = Arc::new(AtomicU64::new(0));
-        let table = TxFastTable::from_entries(vec![TxFastEntry {
-            allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
-            endpoint: "127.0.0.1:51877".parse().unwrap(),
-            tx: keys.tx_handle(),
-            tx_bytes: Arc::clone(&tx_bytes),
-            tx_packets: Arc::clone(&tx_packets),
-            last_tx_ms: Arc::clone(&last_tx_ms),
-        }]);
+        let table = TxFastTable::from_entries(
+            vec![TxFastEntry {
+                allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
+                endpoint: "127.0.0.1:51877".parse().unwrap(),
+                tx: keys.tx_handle(),
+                tx_bytes: Arc::clone(&tx_bytes),
+                tx_packets: Arc::clone(&tx_packets),
+                last_tx_ms: Arc::clone(&last_tx_ms),
+            }],
+            None,
+        );
 
         let (slow_tx, _slow_rx) = mpsc::channel(4);
         let drops = AtomicU64::new(0);
@@ -422,5 +437,75 @@ mod tests {
         assert_eq!(tx_packets.load(Ordering::Relaxed), 1);
         assert!(tx_bytes.load(Ordering::Relaxed) > 0);
         assert_eq!(last_tx_ms.load(Ordering::Relaxed), 43); // now_ms + 1
+    }
+
+    #[test]
+    fn tx_fast_table_falls_back_to_exit_node_only_for_public_destinations() {
+        let secrets_a = HybridSecrets {
+            x25519_ephemeral: [4u8; 32],
+            x25519_static: [5u8; 32],
+            mlkem_shared: [6u8; 32],
+        };
+        let secrets_exit = HybridSecrets {
+            x25519_ephemeral: [7u8; 32],
+            x25519_static: [8u8; 32],
+            mlkem_shared: [9u8; 32],
+        };
+        let keys_a = SessionKeys::derive(
+            SUITE_X25519_MLKEM768_ED25519,
+            true,
+            1,
+            2,
+            secrets_a,
+            b"i1",
+            b"r1",
+        );
+        let keys_exit = SessionKeys::derive(
+            SUITE_X25519_MLKEM768_ED25519,
+            true,
+            3,
+            4,
+            secrets_exit,
+            b"i2",
+            b"r2",
+        );
+        let ep_a: SocketAddr = "127.0.0.1:51001".parse().unwrap();
+        let ep_exit: SocketAddr = "127.0.0.1:51002".parse().unwrap();
+
+        let table = TxFastTable::from_entries(
+            vec![
+                TxFastEntry {
+                    allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
+                    endpoint: ep_a,
+                    tx: keys_a.tx_handle(),
+                    tx_bytes: Arc::new(AtomicU64::new(0)),
+                    tx_packets: Arc::new(AtomicU64::new(0)),
+                    last_tx_ms: Arc::new(AtomicU64::new(0)),
+                },
+                TxFastEntry {
+                    allowed_ips: vec!["100.64.0.3/32".parse().unwrap()],
+                    endpoint: ep_exit,
+                    tx: keys_exit.tx_handle(),
+                    tx_bytes: Arc::new(AtomicU64::new(0)),
+                    tx_packets: Arc::new(AtomicU64::new(0)),
+                    last_tx_ms: Arc::new(AtomicU64::new(0)),
+                },
+            ],
+            Some(1),
+        );
+
+        assert_eq!(
+            table
+                .lookup("100.64.0.2".parse().unwrap())
+                .unwrap()
+                .endpoint,
+            ep_a
+        );
+        assert_eq!(
+            table.lookup("1.1.1.1".parse().unwrap()).unwrap().endpoint,
+            ep_exit
+        );
+        assert!(table.lookup("127.0.0.1".parse().unwrap()).is_none());
+        assert!(table.lookup("100.64.0.99".parse().unwrap()).is_none());
     }
 }

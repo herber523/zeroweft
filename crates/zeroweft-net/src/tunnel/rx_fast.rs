@@ -21,9 +21,10 @@ use ipnet::IpNet;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroweft_core::{DataFrameHeader, PacketType, RxSessionHandle};
-use zeroweft_tun::{extract_src_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
+use zeroweft_tun::{AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 
-use crate::acl::{allow_packet, AclRule};
+use crate::acl::AclRule;
+use crate::peer::allow_inbound_packet;
 
 #[cfg(not(target_os = "linux"))]
 use super::{normalize_addr, IO_BATCH_SIZE, UDP_BUF_SIZE};
@@ -44,6 +45,8 @@ pub(super) struct RxFastEntry {
     pub(super) expected_endpoint: SocketAddr,
     pub(super) allowed_ips: Vec<IpNet>,
     pub(super) acl_rules: Vec<AclRule>,
+    pub(super) is_exit_peer: bool,
+    pub(super) advertise_exit_node: bool,
     pub(super) rx: RxSessionHandle,
     pub(super) rx_bytes: Arc<AtomicU64>,
     pub(super) rx_packets: Arc<AtomicU64>,
@@ -382,9 +385,13 @@ impl DecryptCtx<'_> {
             .fetch_max(self.now_ms.saturating_add(1), Ordering::Relaxed);
 
         let allowed = framed.get(TUN_HEADROOM..).is_some_and(|plaintext| {
-            extract_src_ip(plaintext)
-                .is_some_and(|src_ip| entry.allowed_ips.iter().any(|net| net.contains(&src_ip)))
-                && allow_packet(&entry.acl_rules, plaintext)
+            allow_inbound_packet(
+                &entry.allowed_ips,
+                &entry.acl_rules,
+                entry.is_exit_peer,
+                entry.advertise_exit_node,
+                plaintext,
+            )
         });
         if allowed {
             self.out.push(framed);
@@ -480,6 +487,8 @@ mod tests {
                     expected_endpoint: endpoint,
                     allowed_ips: vec![allowed_cidr.parse().unwrap()],
                     acl_rules: Vec::new(),
+                    is_exit_peer: false,
+                    advertise_exit_node: false,
                     rx,
                     rx_bytes: Arc::clone(&rx_bytes),
                     rx_packets: Arc::clone(&rx_packets),
