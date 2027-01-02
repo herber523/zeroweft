@@ -15,21 +15,6 @@ pub struct FdTun {
 }
 
 impl FdTun {
-    /// Adopts `fd`, taking ownership (it is closed on drop). The descriptor
-    /// is switched to non-blocking mode.
-    ///
-    /// # Safety
-    /// `fd` must be a valid, open TUN descriptor whose ownership is
-    /// transferred to this value (e.g. Android `ParcelFileDescriptor.detachFd()`).
-    /// It must not be used or closed elsewhere afterwards.
-    #[allow(unsafe_code)]
-    pub unsafe fn from_raw_fd(fd: std::os::fd::RawFd) -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: caller guarantees ownership transfer of a valid TUN fd.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        Self::from_file(file)
-    }
-
     /// Adopts an already-owned TUN `File`, switching it to non-blocking mode.
     #[allow(unsafe_code)]
     pub fn from_file(file: std::fs::File) -> io::Result<Self> {
