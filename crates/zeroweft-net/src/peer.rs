@@ -33,6 +33,7 @@ pub struct PeerSpec {
 /// Runtime state for a single configured peer.
 pub struct PeerEntry {
     pub node_id: NodeId,
+    pub name: Option<String>,
     pub allowed_ips: Vec<IpNet>,
     pub allowed_subnets: Vec<IpNet>,
     pub acl_rules: Vec<AclRule>,
@@ -210,6 +211,7 @@ impl PeerTable {
                 spec.node_id,
                 PeerEntry {
                     node_id: spec.node_id,
+                    name: None,
                     allowed_ips,
                     allowed_subnets: spec.allowed_subnets,
                     acl_rules: spec.acl_rules,
@@ -301,6 +303,9 @@ impl PeerTable {
                 .collect();
 
             if let Some(existing) = self.peers.get_mut(&entry.node_id) {
+                if !entry.name.is_empty() {
+                    existing.name = Some(entry.name.clone());
+                }
                 let ipv4 = IpNet::from(IpAddr::V4(derive_node_ipv4(&entry.node_id)));
                 let ipv6 = IpNet::from(IpAddr::V6(derive_node_ipv6(&entry.node_id)));
                 if !existing.allowed_ips.contains(&ipv4) {
@@ -356,6 +361,11 @@ impl PeerTable {
                 entry.node_id,
                 PeerEntry {
                     node_id: entry.node_id,
+                    name: if entry.name.is_empty() {
+                        None
+                    } else {
+                        Some(entry.name.clone())
+                    },
                     allowed_ips,
                     allowed_subnets: safe_routes,
                     acl_rules: parsed_acls,

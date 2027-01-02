@@ -122,6 +122,12 @@ pub struct InterfaceConfig {
     pub mtu: u16,
     #[serde(default)]
     pub accept_routes: bool,
+    /// Enable the built-in Split-DNS (`*.zw.internal`) responder (defaults to `true`).
+    #[serde(default)]
+    pub dns: Option<bool>,
+    /// Override the Split-DNS UDP listen address (defaults to `<local_virtual_ipv4>:53`).
+    #[serde(default)]
+    pub dns_listen: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for InterfaceConfig {
@@ -137,6 +143,8 @@ impl std::fmt::Debug for InterfaceConfig {
             .field("listen_port", &self.listen_port)
             .field("mtu", &self.mtu)
             .field("accept_routes", &self.accept_routes)
+            .field("dns", &self.dns)
+            .field("dns_listen", &self.dns_listen)
             .finish()
     }
 }
@@ -624,6 +632,29 @@ mod tests {
             toml_string(&key)
         );
         assert!(toml::from_str::<FileConfig>(&peer).is_err());
+    }
+
+    #[test]
+    fn interface_dns_fields_are_optional_and_backwards_compatible() {
+        let key = hex::encode([0x11u8; 32]);
+        let minimal: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n",
+            toml_string(&key)
+        ))
+        .unwrap();
+        assert_eq!(minimal.interface.dns, None);
+        assert_eq!(minimal.interface.dns_listen, None);
+
+        let configured: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\ndns = false\ndns_listen = \"127.0.0.1:5353\"\n",
+            toml_string(&key)
+        ))
+        .unwrap();
+        assert_eq!(configured.interface.dns, Some(false));
+        assert_eq!(
+            configured.interface.dns_listen,
+            Some("127.0.0.1:5353".parse().unwrap())
+        );
     }
 
     #[test]

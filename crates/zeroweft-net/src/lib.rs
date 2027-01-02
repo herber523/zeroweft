@@ -8,6 +8,7 @@ pub mod acl;
 pub mod cache;
 pub mod candidates;
 pub mod discovery;
+pub mod dns;
 pub mod event_log;
 pub mod local_file;
 pub mod peer;
@@ -30,6 +31,11 @@ pub use discovery::{
     seal_announcement_with_epoch, DhtDiscovery, Discovery, MockDiscovery, MultiDiscovery,
     NoDiscovery, NostrDiscovery, PeerAnnouncement, ANNOUNCEMENT_VERSION, DEFAULT_NETWORK_EPOCH,
     MAX_ANNOUNCEMENT_ADDRS, MAX_ANNOUNCEMENT_BYTES,
+};
+pub use dns::{
+    format_macos_resolver, handle_query, remove_managed_file_if_owned, sanitize_dns_label,
+    spawn_split_dns, DnsTable, SplitDnsGuard, SplitDnsOsHook, DEFAULT_DNS_PORT, DNS_TTL_SECS,
+    INTERNAL_DOMAIN, MACOS_RESOLVER_PATH, MANAGED_HEADER,
 };
 pub use event_log::{summarize as summarize_event_log, EventLog, EventStats};
 pub use peer::{PeerEntry, PeerSpec, PeerTable};
