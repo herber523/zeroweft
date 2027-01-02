@@ -796,6 +796,12 @@ for f in "$WORKDIR/exit_gw/node.toml" "$WORKDIR/exit_client/node.toml"; do
     sed -i 's/dht = true/dht = false/' "$f"
     sed -i 's|nostr_relays = .*|nostr_relays = []|' "$f"
 done
+# Bind exit_gw to the static endpoint port configured on ns_client.
+if grep -q '^listen_port' "$WORKDIR/exit_gw/node.toml"; then
+    sed -i 's/^listen_port.*/listen_port = 51877/' "$WORKDIR/exit_gw/node.toml"
+else
+    sed -i 's/^\[interface\]/[interface]\nlisten_port = 51877/' "$WORKDIR/exit_gw/node.toml"
+fi
 
 EXIT_GW_ID="$("$ZW_BIN" id --config "$WORKDIR/exit_gw/node.toml" | awk '/^node_id:/ {print $2}')"
 EXIT_GW_IP="$("$ZW_BIN" id --config "$WORKDIR/exit_gw/node.toml" | awk '/^ipv4:/ {print $2}')"
@@ -826,6 +832,18 @@ dump_exit_logs() {
     echo "--- ns_exit nat POSTROUTING ---" >&2
     ip netns exec ns_exit iptables -t nat -S POSTROUTING >&2 || true
 }
+
+# Wait for the deferred exit-node client policy rule (table 51877) installed after handshake.
+exit_rule_ok=0
+for _ in $(seq 1 20); do
+    if ip netns exec ns_client ip rule list | grep -q "51877"; then
+        exit_rule_ok=1
+        break
+    fi
+    sleep 1
+done
+[[ "$exit_rule_ok" -eq 1 ]] \
+    || { echo "FAIL: Case 18 deferred exit-node rule (table 51877) was not installed on ns_client" >&2; dump_exit_logs; exit 1; }
 
 # (a) Wait for public IPv4 ping through ns_exit (proves deferred enable_client, SO_MARK, suppress_prefixlength 0, MASQUERADE).
 exit_pub_ok=0
