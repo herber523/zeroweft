@@ -45,6 +45,7 @@ pub(super) struct RxFastEntry {
     pub(super) expected_endpoint: SocketAddr,
     pub(super) allowed_ips: Vec<IpNet>,
     pub(super) acl_rules: Vec<AclRule>,
+    pub(super) local_allowed_dst: Vec<IpNet>,
     pub(super) is_exit_peer: bool,
     pub(super) advertise_exit_node: bool,
     pub(super) rx: RxSessionHandle,
@@ -388,6 +389,7 @@ impl DecryptCtx<'_> {
             allow_inbound_packet(
                 &entry.allowed_ips,
                 &entry.acl_rules,
+                &entry.local_allowed_dst,
                 entry.is_exit_peer,
                 entry.advertise_exit_node,
                 plaintext,
@@ -487,6 +489,7 @@ mod tests {
                     expected_endpoint: endpoint,
                     allowed_ips: vec![allowed_cidr.parse().unwrap()],
                     acl_rules: Vec::new(),
+                    local_allowed_dst: Vec::new(),
                     is_exit_peer: false,
                     advertise_exit_node: false,
                     rx,

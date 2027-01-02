@@ -186,10 +186,11 @@ impl Drop for RouteManager {
 }
 
 /// Firewall mark applied to zeroweft's UDP socket on Linux exit-node clients to prevent routing loops.
-pub const EXIT_NODE_FWMARK: u32 = 0x51820;
+/// Uses `0x5A570` ("ZW") to avoid colliding with WireGuard's default `0x51820`.
+pub const EXIT_NODE_FWMARK: u32 = 0x5A570;
 
-/// Policy routing table ID used on Linux exit-node clients.
-pub const EXIT_NODE_ROUTE_TABLE: u32 = 51820;
+/// Policy routing table ID used on Linux exit-node clients (matches zeroweft's port `51877`).
+pub const EXIT_NODE_ROUTE_TABLE: u32 = 51877;
 
 /// Linux `ip rule` priority keeping `main` table non-default routes above the exit-node rule.
 pub const EXIT_NODE_MAIN_RULE_PRIORITY: u32 = 32764;
@@ -261,9 +262,9 @@ pub fn is_public_ipv4(ip: IpAddr) -> bool {
 ///
 /// Follows WireGuard/wg-quick policy routing (IPv4-only):
 /// - `ip rule add table main suppress_prefixlength 0 priority 32764` so local LAN /
-///   connected subnet / local DNS routes in `main` always win.
-/// - `ip rule add not fwmark 0x51820 table 51820 priority 32765`
-/// - `ip route replace default dev <tun> table 51820`
+///   connected subnet / pinned `/32` host routes in `main` always win.
+/// - `ip rule add not fwmark 0x5a570 table 51877 priority 32765`
+/// - `ip route replace default dev <tun> table 51877`
 ///
 /// Teardown (`add = false`) removes the route and both rules in reverse order.
 pub fn linux_exit_client_commands(tun_name: &str, add: bool) -> Vec<(&'static str, Vec<String>)> {
@@ -309,19 +310,38 @@ pub fn linux_exit_client_commands(tun_name: &str, add: bool) -> Vec<(&'static st
     }
 }
 
-/// Builds the ordered `(program, args)` commands for macOS exit-node client split default routes
-/// (`0.0.0.0/1` and `128.0.0.0/1`) plus an optional endpoint `/32` pin via the original gateway.
-pub fn macos_exit_client_commands(
-    tun_name: &str,
-    exit_endpoint: Option<IpAddr>,
-    original_gateway: Option<IpAddr>,
+/// Builds a Linux `/32` host pin command in the `main` table via the original gateway.
+pub fn linux_host_pin_cmd(
+    ip: IpAddr,
+    original_gateway: IpAddr,
     add: bool,
-) -> Vec<(&'static str, Vec<String>)> {
-    let action = if add { "add" } else { "delete" };
-    let mut cmds = Vec::with_capacity(3);
+) -> Option<(&'static str, Vec<String>)> {
+    let (IpAddr::V4(ep), IpAddr::V4(gw)) = (ip, original_gateway) else {
+        return None;
+    };
+    Some((
+        "ip",
+        vec![
+            "route".to_string(),
+            if add { "replace" } else { "del" }.to_string(),
+            format!("{ep}/32"),
+            "via".to_string(),
+            gw.to_string(),
+            "table".to_string(),
+            "main".to_string(),
+        ],
+    ))
+}
 
-    let pin_cmd = match (exit_endpoint, original_gateway) {
-        (Some(IpAddr::V4(ep)), Some(IpAddr::V4(gw))) => Some((
+/// Builds a macOS host pin command (`-host <ip> <gw>`) via the original gateway.
+pub fn macos_host_pin_cmd(
+    exit_endpoint: IpAddr,
+    original_gateway: IpAddr,
+    add: bool,
+) -> Option<(&'static str, Vec<String>)> {
+    let action = if add { "add" } else { "delete" };
+    match (exit_endpoint, original_gateway) {
+        (IpAddr::V4(ep), IpAddr::V4(gw)) => Some((
             "route",
             vec![
                 "-n".to_string(),
@@ -331,7 +351,7 @@ pub fn macos_exit_client_commands(
                 gw.to_string(),
             ],
         )),
-        (Some(IpAddr::V6(ep)), Some(IpAddr::V6(gw))) => Some((
+        (IpAddr::V6(ep), IpAddr::V6(gw)) => Some((
             "route",
             vec![
                 "-n".to_string(),
@@ -342,6 +362,50 @@ pub fn macos_exit_client_commands(
                 gw.to_string(),
             ],
         )),
+        _ => None,
+    }
+}
+
+/// Parses the default IPv4 gateway from `ip -4 route show default` output on Linux.
+pub fn parse_linux_default_gateway(output: &str) -> Option<IpAddr> {
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        while let Some(tok) = parts.next() {
+            if tok == "via" {
+                if let Some(ip_str) = parts.next() {
+                    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deduplicates `exit_endpoint` and auxiliary relay/discovery IPv4 addresses while preserving order.
+pub fn dedup_pinned_ipv4s(exit_endpoint: Option<IpAddr>, extra_pins: &[IpAddr]) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for ip in exit_endpoint.into_iter().chain(extra_pins.iter().copied()) {
+        if is_public_ipv4(ip) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Builds the ordered `(program, args)` commands for macOS exit-node client split default routes
+/// (`0.0.0.0/1` and `128.0.0.0/1`) plus an optional endpoint `/32` pin via the original gateway.
+pub fn macos_exit_client_commands(
+    tun_name: &str,
+    exit_endpoint: Option<IpAddr>,
+    original_gateway: Option<IpAddr>,
+    add: bool,
+) -> Vec<(&'static str, Vec<String>)> {
+    let action = if add { "add" } else { "delete" };
+    let mut cmds = Vec::with_capacity(3);
+    let pin_cmd = match (exit_endpoint, original_gateway) {
+        (Some(ep), Some(gw)) => macos_host_pin_cmd(ep, gw, add),
         _ => None,
     };
 
@@ -458,6 +522,7 @@ pub fn parse_macos_default_gateway(output: &str) -> Option<IpAddr> {
     None
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_command(prog: &str, args: &[String]) -> bool {
     match std::process::Command::new(prog).args(args).status() {
         Ok(status) if status.success() => true,
@@ -477,8 +542,8 @@ fn run_command(prog: &str, args: &[String]) -> bool {
     }
 }
 
-/// Best-effort sets `SO_MARK` (`0x51820`) on the tunnel UDP socket on Linux so
-/// encapsulated exit-node packets bypass policy routing table `51820`.
+/// Best-effort sets `SO_MARK` (`0x5A570`) on the tunnel UDP socket on Linux so
+/// encapsulated exit-node packets bypass policy routing table `51877`.
 pub fn apply_exit_node_socket_mark(socket: &tokio::net::UdpSocket) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -508,12 +573,13 @@ pub fn apply_exit_node_socket_mark(socket: &tokio::net::UdpSocket) -> bool {
 /// Manages OS-level IPv4 exit-node client routes and Linux exit-node NAT masquerade rules.
 /// Never instantiated in `MockTun` unit tests; cleans up automatically on drop.
 pub struct ExitNodeManager {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     tun_name: String,
     client_active: bool,
     server_active: bool,
-    #[cfg(target_os = "macos")]
-    pinned_endpoint: Option<IpAddr>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pinned_ips: Vec<IpAddr>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     original_gateway: Option<IpAddr>,
     #[cfg(target_os = "linux")]
     nat_rule_added: bool,
@@ -523,13 +589,16 @@ pub struct ExitNodeManager {
 
 impl ExitNodeManager {
     pub fn new(tun_name: String) -> Self {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = tun_name;
         Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             tun_name,
             client_active: false,
             server_active: false,
-            #[cfg(target_os = "macos")]
-            pinned_endpoint: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            pinned_ips: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             original_gateway: None,
             #[cfg(target_os = "linux")]
             nat_rule_added: false,
@@ -539,13 +608,44 @@ impl ExitNodeManager {
     }
 
     /// Installs loop-free OS routes directing default IPv4 internet traffic through `tun_name`.
+    /// Also pins `exit_endpoint` and any auxiliary relay/discovery IPv4s (`aux_pins`) as `/32`
+    /// host routes via the original default gateway on both Linux and macOS.
     /// Fails closed: rolls back any partial rules/routes and returns `Err` on failure.
-    pub fn enable_client(&mut self, exit_endpoint: Option<IpAddr>) -> std::io::Result<()> {
+    pub fn enable_client(
+        &mut self,
+        exit_endpoint: Option<IpAddr>,
+        aux_pins: &[IpAddr],
+    ) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            let _ = exit_endpoint;
-            let cmds = linux_exit_client_commands(&self.tun_name, true);
+            let to_pin = dedup_pinned_ipv4s(exit_endpoint, aux_pins);
+            let original_gateway = if !to_pin.is_empty() {
+                std::process::Command::new("ip")
+                    .args(["-4", "route", "show", "default"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .and_then(|s| parse_linux_default_gateway(&s))
+            } else {
+                None
+            };
+            self.original_gateway = original_gateway;
             self.client_active = true;
+            if let Some(gw) = original_gateway {
+                for ip in to_pin {
+                    if let Some((prog, args)) = linux_host_pin_cmd(ip, gw, true) {
+                        if !run_command(prog, &args) {
+                            self.cleanup();
+                            return Err(std::io::Error::other(format!(
+                                "Linux exit-node pin failed: {prog} {}",
+                                args.join(" ")
+                            )));
+                        }
+                        self.pinned_ips.push(ip);
+                    }
+                }
+            }
+            let cmds = linux_exit_client_commands(&self.tun_name, true);
             for (prog, args) in &cmds {
                 if !run_command(prog, args) {
                     self.cleanup();
@@ -559,6 +659,7 @@ impl ExitNodeManager {
                 tun = %self.tun_name,
                 fwmark = %format!("{EXIT_NODE_FWMARK:#x}"),
                 table = EXIT_NODE_ROUTE_TABLE,
+                pinned = self.pinned_ips.len(),
                 "exit-node client enabled (IPv4-only; tunnel UDP uses fwmark)"
             );
             Ok(())
@@ -582,10 +683,22 @@ impl ExitNodeManager {
                     "could not determine macOS default gateway for exit-node endpoint pin",
                 ));
             };
-            self.pinned_endpoint = Some(ep);
             self.original_gateway = Some(gw);
             self.client_active = true;
-            let cmds = macos_exit_client_commands(&self.tun_name, Some(ep), Some(gw), true);
+            let to_pin = dedup_pinned_ipv4s(Some(ep), aux_pins);
+            for ip in to_pin {
+                if let Some((prog, args)) = macos_host_pin_cmd(ip, gw, true) {
+                    if !run_command(prog, &args) {
+                        self.cleanup();
+                        return Err(std::io::Error::other(format!(
+                            "macOS exit-node pin failed: {prog} {}",
+                            args.join(" ")
+                        )));
+                    }
+                    self.pinned_ips.push(ip);
+                }
+            }
+            let cmds = macos_exit_client_commands(&self.tun_name, None, None, true);
             for (prog, args) in &cmds {
                 if !run_command(prog, args) {
                     self.cleanup();
@@ -598,13 +711,14 @@ impl ExitNodeManager {
             tracing::info!(
                 tun = %self.tun_name,
                 endpoint = %ep,
+                pinned = self.pinned_ips.len(),
                 "macOS exit-node client enabled (IPv4-only split default routes)"
             );
             Ok(())
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = exit_endpoint;
+            let _ = (exit_endpoint, aux_pins);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "automatic exit-node client routing is unsupported on this platform",
@@ -612,29 +726,30 @@ impl ExitNodeManager {
         }
     }
 
-    /// Updates the macOS endpoint `/32` pin when an exit peer roams to a new IP.
-    /// No-op on Linux (which uses `SO_MARK`) and other platforms.
+    /// Adds a `/32` host pin for a roaming exit peer endpoint if not already pinned.
     pub fn update_endpoint_pin(&mut self, new_endpoint: IpAddr) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            if !self.client_active || self.pinned_endpoint == Some(new_endpoint) {
+            if !self.client_active
+                || !is_public_ipv4(new_endpoint)
+                || self.pinned_ips.contains(&new_endpoint)
+            {
                 return;
             }
             let Some(gw) = self.original_gateway else {
                 return;
             };
-            if let Some(old_ep) = self.pinned_endpoint {
-                if let Some((prog, args)) = macos_host_pin_cmd(old_ep, gw, false) {
-                    let _ = run_command(prog, &args);
-                }
-            }
-            if let Some((prog, args)) = macos_host_pin_cmd(new_endpoint, gw, true) {
+            #[cfg(target_os = "linux")]
+            let cmd = linux_host_pin_cmd(new_endpoint, gw, true);
+            #[cfg(target_os = "macos")]
+            let cmd = macos_host_pin_cmd(new_endpoint, gw, true);
+            if let Some((prog, args)) = cmd {
                 if run_command(prog, &args) {
-                    self.pinned_endpoint = Some(new_endpoint);
+                    self.pinned_ips.push(new_endpoint);
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = new_endpoint;
         }
@@ -694,17 +809,30 @@ impl ExitNodeManager {
     pub fn cleanup(&mut self) {
         if self.client_active {
             #[cfg(target_os = "linux")]
-            for (prog, args) in &linux_exit_client_commands(&self.tun_name, false) {
-                let _ = run_command(prog, args);
+            {
+                for (prog, args) in &linux_exit_client_commands(&self.tun_name, false) {
+                    let _ = run_command(prog, args);
+                }
+                if let Some(gw) = self.original_gateway {
+                    for ip in self.pinned_ips.drain(..) {
+                        if let Some((prog, args)) = linux_host_pin_cmd(ip, gw, false) {
+                            let _ = run_command(prog, &args);
+                        }
+                    }
+                }
             }
             #[cfg(target_os = "macos")]
-            for (prog, args) in &macos_exit_client_commands(
-                &self.tun_name,
-                self.pinned_endpoint,
-                self.original_gateway,
-                false,
-            ) {
-                let _ = run_command(prog, args);
+            {
+                for (prog, args) in &macos_exit_client_commands(&self.tun_name, None, None, false) {
+                    let _ = run_command(prog, args);
+                }
+                if let Some(gw) = self.original_gateway {
+                    for ip in self.pinned_ips.drain(..) {
+                        if let Some((prog, args)) = macos_host_pin_cmd(ip, gw, false) {
+                            let _ = run_command(prog, &args);
+                        }
+                    }
+                }
             }
             self.client_active = false;
         }
@@ -726,39 +854,6 @@ impl ExitNodeManager {
             }
             self.server_active = false;
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_host_pin_cmd(
-    exit_endpoint: IpAddr,
-    original_gateway: IpAddr,
-    add: bool,
-) -> Option<(&'static str, Vec<String>)> {
-    let action = if add { "add" } else { "delete" };
-    match (exit_endpoint, original_gateway) {
-        (IpAddr::V4(ep), IpAddr::V4(gw)) => Some((
-            "route",
-            vec![
-                "-n".to_string(),
-                action.to_string(),
-                "-host".to_string(),
-                ep.to_string(),
-                gw.to_string(),
-            ],
-        )),
-        (IpAddr::V6(ep), IpAddr::V6(gw)) => Some((
-            "route",
-            vec![
-                "-n".to_string(),
-                action.to_string(),
-                "-inet6".to_string(),
-                "-host".to_string(),
-                ep.to_string(),
-                gw.to_string(),
-            ],
-        )),
-        _ => None,
     }
 }
 
@@ -920,7 +1015,7 @@ mod tests {
                 (
                     "ip",
                     vec![
-                        "rule", "add", "not", "fwmark", "0x51820", "table", "51820", "priority",
+                        "rule", "add", "not", "fwmark", "0x5a570", "table", "51877", "priority",
                         "32765"
                     ]
                     .into_iter()
@@ -929,7 +1024,7 @@ mod tests {
                 ),
                 (
                     "ip",
-                    vec!["route", "replace", "default", "dev", "zw0", "table", "51820"]
+                    vec!["route", "replace", "default", "dev", "zw0", "table", "51877"]
                         .into_iter()
                         .map(String::from)
                         .collect()
@@ -943,7 +1038,7 @@ mod tests {
             vec![
                 (
                     "ip",
-                    vec!["route", "del", "default", "dev", "zw0", "table", "51820"]
+                    vec!["route", "del", "default", "dev", "zw0", "table", "51877"]
                         .into_iter()
                         .map(String::from)
                         .collect()
@@ -951,7 +1046,7 @@ mod tests {
                 (
                     "ip",
                     vec![
-                        "rule", "del", "not", "fwmark", "0x51820", "table", "51820", "priority",
+                        "rule", "del", "not", "fwmark", "0x5a570", "table", "51877", "priority",
                         "32765"
                     ]
                     .into_iter()
@@ -975,6 +1070,77 @@ mod tests {
                     .collect()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn host_pin_commands_and_dedup_for_linux_and_macos() {
+        let ep: IpAddr = "93.184.216.34".parse().unwrap();
+        let relay: IpAddr = "1.1.1.1".parse().unwrap();
+        let gw: IpAddr = "192.168.1.1".parse().unwrap();
+
+        let pins = dedup_pinned_ipv4s(Some(ep), &[relay, ep, "192.168.1.50".parse().unwrap()]);
+        assert_eq!(pins, vec![ep, relay]);
+
+        assert_eq!(
+            linux_host_pin_cmd(relay, gw, true),
+            Some((
+                "ip",
+                vec![
+                    "route",
+                    "replace",
+                    "1.1.1.1/32",
+                    "via",
+                    "192.168.1.1",
+                    "table",
+                    "main"
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            ))
+        );
+        assert_eq!(
+            linux_host_pin_cmd(relay, gw, false),
+            Some((
+                "ip",
+                vec![
+                    "route",
+                    "del",
+                    "1.1.1.1/32",
+                    "via",
+                    "192.168.1.1",
+                    "table",
+                    "main"
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            ))
+        );
+        assert_eq!(
+            macos_host_pin_cmd(relay, gw, true),
+            Some((
+                "route",
+                vec!["-n", "add", "-host", "1.1.1.1", "192.168.1.1"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            ))
+        );
+        assert_eq!(
+            macos_host_pin_cmd(relay, gw, false),
+            Some((
+                "route",
+                vec!["-n", "delete", "-host", "1.1.1.1", "192.168.1.1"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            ))
+        );
+        assert_eq!(
+            parse_linux_default_gateway("default via 192.168.1.1 dev eth0 proto dhcp\n"),
+            Some(gw)
         );
     }
 
@@ -1071,7 +1237,7 @@ destination: default
         let mut mgr = ExitNodeManager::new("utun99".to_string());
         #[cfg(target_os = "macos")]
         {
-            let err = mgr.enable_client(None).unwrap_err();
+            let err = mgr.enable_client(None, &[]).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             assert!(!mgr.client_active);
 
@@ -1081,7 +1247,7 @@ destination: default
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let err = mgr.enable_client(None).unwrap_err();
+            let err = mgr.enable_client(None, &[]).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
             assert!(!mgr.client_active);
 

@@ -300,6 +300,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     allow_inbound_packet(
                         &p.allowed_ips,
                         &p.acl_rules,
+                        &self.local_allowed_dst,
                         is_exit_peer,
                         self.advertise_exit_node,
                         &plaintext,

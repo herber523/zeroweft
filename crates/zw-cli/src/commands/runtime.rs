@@ -25,6 +25,47 @@ use crate::config::{
 };
 use crate::hosts;
 
+/// Resolves IPv4 addresses of configured WebSocket relay and Nostr relay URLs
+/// so exit-node client routing pins them via the original default gateway.
+fn resolve_aux_pin_ips(relay_url: Option<&str>, nostr_relays: &[String]) -> Vec<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    let mut ips = Vec::new();
+    for raw in relay_url
+        .into_iter()
+        .chain(nostr_relays.iter().map(String::as_str))
+    {
+        let without_scheme = raw
+            .split_once("://")
+            .map_or(raw, |(_, rest)| rest)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let host = if without_scheme.starts_with('[') {
+            continue; // skip IPv6 literals (exit node is IPv4-only)
+        } else {
+            without_scheme.split(':').next().unwrap_or("").trim()
+        };
+        if host.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if zeroweft_net::is_public_ipv4(ip) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+            continue;
+        }
+        if let Ok(addrs) = (host, 443u16).to_socket_addrs() {
+            for addr in addrs {
+                let ip = addr.ip();
+                if zeroweft_net::is_public_ipv4(ip) && !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -208,12 +249,17 @@ pub async fn cmd_up(
         .then(|| zeroweft_net::ExitNodeManager::new(tun_name.clone()));
     if let Some(ref mut mgr) = exit_mgr {
         if exit_node.is_some() {
-            println!(
-                "exit-node: client mode active (IPv4-only; Linux fwmark={:#x} table={})",
-                zeroweft_net::EXIT_NODE_FWMARK,
-                zeroweft_net::EXIT_NODE_ROUTE_TABLE
+            let aux_pins = resolve_aux_pin_ips(
+                cfg.discovery.relay_url.as_deref(),
+                &cfg.discovery.nostr_relays,
             );
-            mgr.enable_client(exit_endpoint_ip)
+            println!(
+                "exit-node: client mode active (IPv4-only; Linux fwmark={:#x} table={} aux_pins={})",
+                zeroweft_net::EXIT_NODE_FWMARK,
+                zeroweft_net::EXIT_NODE_ROUTE_TABLE,
+                aux_pins.len()
+            );
+            mgr.enable_client(exit_endpoint_ip, &aux_pins)
                 .map_err(|e| format!("failed to enable exit-node client routing: {e}"))?;
         }
         if advertise_exit_node {

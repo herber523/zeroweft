@@ -17,22 +17,33 @@ use crate::acl::{allow_packet, parse_acl_rule, AclRule};
 use crate::routes::{is_public_ip, is_public_ipv4, is_safe_routable_cidr};
 use zeroweft_tun::{extract_dst_ip, extract_src_ip};
 
+/// Returns the local node's derived mesh IPv4 `/32` and IPv6 `/128` prefixes.
+pub fn local_mesh_ips(node_id: &NodeId) -> Vec<IpNet> {
+    vec![
+        IpNet::from(IpAddr::V4(derive_node_ipv4(node_id))),
+        IpNet::from(IpAddr::V6(derive_node_ipv6(node_id))),
+    ]
+}
+
 /// Validates an inbound decrypted L3 packet against anti-spoofing, IPv4-only exit-node policy,
-/// and ACLs.
+/// bidirectional anti-pivot boundaries, and ACLs.
 ///
 /// - When `is_exit_peer` is `true` (client receiving return traffic from its configured
-///   `exit_node`), public IPv4 source IPs are accepted in addition to `allowed_ips`.
+///   `exit_node`), public IPv4 source IPs are accepted in addition to `allowed_ips`, AND
+///   the destination MUST be in `local_allowed_dst` (reverse-pivot guard blocking LAN,
+///   loopback, metadata, or arbitrary destinations).
 /// - Otherwise, `src_ip` must strictly match `allowed_ips` (anti-spoofing).
+/// - When `is_exit_peer` is `false` and `advertise_exit_node` is `true` (exit server),
+///   destinations MUST be in `local_allowed_dst` (server's own mesh traffic) OR strictly
+///   public IPv4 (`is_public_ipv4(dst_ip)`), blocking RFC1918 LAN, loopback, link-local /
+///   cloud metadata (`169.254.169.254`), other peers' CGNAT IPs, and public IPv6.
 /// - When `is_exit_peer` is `false` and `advertise_exit_node` is `false`, packets destined
 ///   for any public IP (IPv4 or IPv6) are dropped.
-/// - When `is_exit_peer` is `false` and `advertise_exit_node` is `true`, packets may ONLY
-///   forward to strictly public IPv4 destinations (`is_public_ipv4(dst_ip)`), blocking RFC1918
-///   LAN, loopback, link-local / cloud metadata (`169.254.169.254`), CGNAT, and IPv6 ULA/LL
-///   anti-pivot targets (and public IPv6 until IPv6 NAT/policy routing is implemented).
 /// - Peer ACL rules are always enforced.
 pub fn allow_inbound_packet(
     allowed_ips: &[IpNet],
     acl_rules: &[AclRule],
+    local_allowed_dst: &[IpNet],
     is_exit_peer: bool,
     advertise_exit_node: bool,
     plaintext: &[u8],
@@ -45,15 +56,20 @@ pub fn allow_inbound_packet(
     if !src_ok {
         return false;
     }
-    if !is_exit_peer {
+    if is_exit_peer || advertise_exit_node {
         let Some(dst_ip) = extract_dst_ip(plaintext) else {
             return false;
         };
-        if advertise_exit_node {
-            if !is_public_ipv4(dst_ip) {
+        let dst_is_local = local_allowed_dst.iter().any(|net| net.contains(&dst_ip));
+        if is_exit_peer {
+            if !dst_is_local {
                 return false;
             }
-        } else if is_public_ip(dst_ip) {
+        } else if !dst_is_local && !is_public_ipv4(dst_ip) {
+            return false;
+        }
+    } else if let Some(dst_ip) = extract_dst_ip(plaintext) {
+        if is_public_ip(dst_ip) {
             return false;
         }
     }
@@ -853,18 +869,31 @@ mod tests {
         );
         assert_eq!(table.route_by_dst_ip("127.0.0.1".parse().unwrap()), None);
 
-        // Inbound public-IP return packet accepted from exit_node, rejected from non-exit peer.
+        // Inbound public-IP return packet targeting client's own mesh IP is accepted from
+        // exit_node, rejected from non-exit peer; reverse-pivot targeting client LAN is rejected.
+        let client_local = vec!["100.64.0.5/32".parse::<IpNet>().unwrap()];
         let reply_from_internet = make_ipv4_pkt([1, 1, 1, 1], [100, 64, 0, 5], 17, 5353);
+        let reverse_pivot_lan = make_ipv4_pkt([1, 1, 1, 1], [192, 168, 1, 5], 6, 443);
         assert!(allow_inbound_packet(
             &exit_allowed,
             &[],
+            &client_local,
             true,
             false,
             &reply_from_internet
         ));
         assert!(!allow_inbound_packet(
+            &exit_allowed,
+            &[],
+            &client_local,
+            true,
+            false,
+            &reverse_pivot_lan
+        ));
+        assert!(!allow_inbound_packet(
             &a_allowed,
             &[],
+            &client_local,
             false,
             false,
             &reply_from_internet
@@ -876,6 +905,7 @@ mod tests {
             assert!(!allow_inbound_packet(
                 &exit_allowed,
                 &[],
+                &client_local,
                 true,
                 false,
                 &spoofed_mesh_src
@@ -889,6 +919,10 @@ mod tests {
 
         let client_ip = [100, 64, 1, 2];
         let allowed_ips = vec!["100.64.1.2/32".parse::<IpNet>().unwrap()];
+        let server_local = vec![
+            "100.64.0.10/32".parse::<IpNet>().unwrap(),
+            "fd7a:115c:a1e0::10/128".parse::<IpNet>().unwrap(),
+        ];
         let acl = vec![
             AclRule {
                 proto: AclProto::Tcp,
@@ -906,11 +940,13 @@ mod tests {
         let denied_ssh = make_ipv4_pkt(client_ip, [1, 1, 1, 1], 6, 22);
         let spoofed_src = make_ipv4_pkt([1, 1, 1, 1], [8, 8, 8, 8], 6, 443);
         let mesh_dst = make_ipv4_pkt(client_ip, [100, 64, 1, 3], 6, 443);
+        let server_own_v4 = make_ipv4_pkt(client_ip, [100, 64, 0, 10], 6, 443);
 
         // advertise_exit_node = false: public destination is dropped, mesh destination still works.
         assert!(!allow_inbound_packet(
             &allowed_ips,
             &acl,
+            &server_local,
             false,
             false,
             &legit_https
@@ -918,22 +954,34 @@ mod tests {
         assert!(allow_inbound_packet(
             &allowed_ips,
             &acl,
+            &server_local,
             false,
             false,
             &mesh_dst
         ));
 
-        // advertise_exit_node = true: legit public traffic allowed, spoofed src and ACL-denied dropped.
+        // advertise_exit_node = true: legit public traffic and server's own mesh IPv4/IPv6
+        // are allowed; spoofed src and ACL-denied traffic are dropped.
         assert!(allow_inbound_packet(
             &allowed_ips,
             &acl,
+            &server_local,
             false,
             true,
             &legit_https
         ));
+        assert!(allow_inbound_packet(
+            &allowed_ips,
+            &acl,
+            &server_local,
+            false,
+            true,
+            &server_own_v4
+        ));
         assert!(!allow_inbound_packet(
             &allowed_ips,
             &acl,
+            &server_local,
             false,
             true,
             &denied_ssh
@@ -941,13 +989,14 @@ mod tests {
         assert!(!allow_inbound_packet(
             &allowed_ips,
             &acl,
+            &server_local,
             false,
             true,
             &spoofed_src
         ));
 
         // Anti-pivot guard: exit server (advertise_exit_node = true) MUST reject LAN,
-        // loopback, cloud-metadata, and CGNAT destinations while allowing 1.1.1.1.
+        // loopback, cloud-metadata, and other peers' CGNAT destinations.
         for blocked_dst in [
             [192, 168, 1, 1],
             [10, 0, 0, 1],
@@ -957,26 +1006,38 @@ mod tests {
         ] {
             let pivot_pkt = make_ipv4_pkt(client_ip, blocked_dst, 6, 443);
             assert!(
-                !allow_inbound_packet(&allowed_ips, &acl, false, true, &pivot_pkt),
+                !allow_inbound_packet(&allowed_ips, &acl, &server_local, false, true, &pivot_pkt),
                 "exit server must reject pivot destination {blocked_dst:?}"
             );
         }
 
-        // Even with advertise_exit_node = true, public IPv6 destinations are rejected
-        // (IPv4-only exit routing/NAT in this PR).
-        let mut v6_public_dst = vec![0u8; 60];
-        v6_public_dst[0] = 0x60; // IPv6
-        v6_public_dst[4..6].copy_from_slice(&20u16.to_be_bytes());
-        v6_public_dst[6] = 6; // TCP
+        // Peer -> server's own mesh IPv6 is allowed; public IPv6 destination is rejected.
+        let mut v6_server_dst = vec![0u8; 60];
+        v6_server_dst[0] = 0x60;
+        v6_server_dst[4..6].copy_from_slice(&20u16.to_be_bytes());
+        v6_server_dst[6] = 6;
         let v6_src: std::net::Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
-        let v6_dst: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
-        v6_public_dst[8..24].copy_from_slice(&v6_src.octets());
-        v6_public_dst[24..40].copy_from_slice(&v6_dst.octets());
-        v6_public_dst[42..44].copy_from_slice(&443u16.to_be_bytes());
+        let v6_own_dst: std::net::Ipv6Addr = "fd7a:115c:a1e0::10".parse().unwrap();
+        v6_server_dst[8..24].copy_from_slice(&v6_src.octets());
+        v6_server_dst[24..40].copy_from_slice(&v6_own_dst.octets());
+        v6_server_dst[42..44].copy_from_slice(&443u16.to_be_bytes());
         let v6_allowed = vec!["fd7a:115c:a1e0::2/128".parse::<IpNet>().unwrap()];
+        assert!(allow_inbound_packet(
+            &v6_allowed,
+            &acl,
+            &server_local,
+            false,
+            true,
+            &v6_server_dst
+        ));
+
+        let mut v6_public_dst = v6_server_dst.clone();
+        let v6_dst: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        v6_public_dst[24..40].copy_from_slice(&v6_dst.octets());
         assert!(!allow_inbound_packet(
             &v6_allowed,
             &acl,
+            &server_local,
             false,
             true,
             &v6_public_dst

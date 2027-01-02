@@ -33,7 +33,7 @@ use zeroweft_tun::{extract_dst_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 
 use crate::cache::{EndpointCache, EnrollClaim};
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
-use crate::peer::{allow_inbound_packet, PeerSpec, PeerTable};
+use crate::peer::{allow_inbound_packet, local_mesh_ips, PeerSpec, PeerTable};
 use crate::relay::RelayClient;
 use crate::stun::{is_stun_response, parse_binding_response, parse_stun_tx_id};
 use crate::telemetry::{PathKind, PeerSnapshot, TunnelStatusSnapshot};
@@ -421,6 +421,7 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) roster_verifier: Option<RosterVerifier>,
     pub(super) latest_roster: Option<(RosterMeta, Vec<RosterPage>)>,
     pub(super) route_manager: Option<crate::routes::RouteManager>,
+    pub(super) local_allowed_dst: Vec<ipnet::IpNet>,
     pub(super) advertise_exit_node: bool,
     pub(super) exit_node: Option<NodeId>,
     pub(super) cookie_guard: CookieGuard,
@@ -487,6 +488,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let mut peers =
             PeerTable::new_with_options(&config.identity, config.peers, config.accept_routes);
         peers.set_exit_node(config.exit_node);
+        let local_allowed_dst = local_mesh_ips(&config.identity.node_id());
 
         let mut roster_verifier =
             config
@@ -642,6 +644,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             roster_verifier,
             latest_roster,
             route_manager: None,
+            local_allowed_dst,
             advertise_exit_node: config.advertise_exit_node,
             exit_node: config.exit_node,
             cookie_guard: CookieGuard::new(&mut OsRng, 0),
@@ -903,6 +906,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         expected_endpoint: endpoint,
                         allowed_ips: peer.allowed_ips.clone(),
                         acl_rules: peer.acl_rules.clone(),
+                        local_allowed_dst: self.local_allowed_dst.clone(),
                         is_exit_peer,
                         advertise_exit_node: self.advertise_exit_node,
                         rx,
@@ -1425,6 +1429,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     allow_inbound_packet(
                         &p.allowed_ips,
                         &p.acl_rules,
+                        &self.local_allowed_dst,
                         is_exit_peer,
                         self.advertise_exit_node,
                         &plaintext,

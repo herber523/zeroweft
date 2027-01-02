@@ -108,3 +108,10 @@ This document is an engineering-grade threat model for external security review 
   - `crates/zeroweft-net/src/tunnel/gossip.rs`: `record_enroll_claim`, `gossip_enroll_claims`, `handle_gossip_payload`.
   - `crates/zeroweft-net/src/cache.rs`: `EndpointCache::record_enroll_claim`.
 - **Explicit non-goals / residual risks:** A `zw://e/...` URI is a bearer credential during its issuance window; if intercepted before the legitimate user claims it, the interceptor can claim that single named slot until revoked by the admin. Compromise of the *admin private key* itself (in the default tier: compromise of the inviting node) is out of scope and requires rotating `admin_pubkey` out-of-band on every node.
+
+## Exit Node Trust Boundary & Scope (IPv4-Only)
+
+- **IPv4-only scope:** Opt-in exit-node routing and Linux NAT masquerading cover **IPv4 only**; public IPv6 client traffic currently bypasses the exit node and is rejected at exit servers.
+- **Anti-pivot guards:** Exit clients accept return traffic from their configured exit peer only when the destination matches the client's own mesh IP(s) (blocking reverse-pivots to client LAN/loopback/metadata); exit servers (`advertise_exit_node = true`) forward only to their own mesh IP(s) or strictly public IPv4 destinations (blocking RFC1918 LAN, loopback, link-local/cloud metadata `169.254.169.254`, and other peers' CGNAT IPs).
+- **Fail-closed routing:** Linux exit clients use `fwmark 0x5A570` / table `51877` with `suppress_prefixlength 0` and refuse to start if `SO_MARK` or policy-route installation fails; macOS exit clients require a static exit endpoint IP before installing split default routes; configured relay/discovery hosts are pinned as `/32` routes via the original gateway.
+- **Roster invariant:** Remote Roster v2 gossip continues to reject default and split-default prefixes (`prefix_len < 2`, including `0.0.0.0/0`, `0.0.0.0/1`, `128.0.0.0/1`, `::/0`, `::/1`, `8000::/1`).
