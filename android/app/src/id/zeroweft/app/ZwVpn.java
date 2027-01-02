@@ -11,12 +11,17 @@ import android.util.Log;
 import org.json.JSONObject;
 
 public class ZwVpn extends VpnService {
-  private Thread worker;
+  public static final String ACTION_REVOKED = "id.zeroweft.app.VPN_REVOKED";
+  // Serializes start/stop/revoke native calls off the main thread.
+  private static final java.util.concurrent.ExecutorService BG =
+      java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "zw-vpn"); t.setDaemon(true); return t;
+      });
 
   public int onStartCommand(Intent i, int f, int id) {
     startForegroundCompat();
     // Native start can block up to 10s waiting for the engine; never on main.
-    worker = new Thread(() -> {
+    BG.execute(() -> {
       try {
         String state = new StateStore(this).load();
         JSONObject info = new JSONObject(Native.localInfo(state));
@@ -41,8 +46,7 @@ public class ZwVpn extends VpnService {
         Log.e("zeroweft", "vpn start failed", e);
         stopSelf();
       }
-    }, "zw-vpn-start");
-    worker.start();
+    });
     return START_STICKY;
   }
 
@@ -71,12 +75,14 @@ public class ZwVpn extends VpnService {
 
   public void onDestroy() {
     // Native stop joins the engine thread; keep it off the main thread.
-    new Thread(() -> Log.i("zeroweft", "engine stop: " + Native.stop()),
-        "zw-vpn-stop").start();
+    BG.execute(() -> Log.i("zeroweft", "engine stop: " + Native.stop()));
     super.onDestroy();
   }
   public void onRevoke() {
-    new Thread(() -> { Native.stop(); }, "zw-vpn-revoke").start();
+    super.onRevoke();
+    BG.execute(() -> Native.stop());
+    // Let the UI drop its connected state instead of showing a dead tunnel.
+    sendBroadcast(new Intent(ACTION_REVOKED).setPackage(getPackageName()));
     stopSelf();
   }
 }

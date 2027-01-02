@@ -2,7 +2,8 @@ package id.zeroweft.app;
 import android.app.Activity; import android.content.Intent; import android.net.VpnService;
 import android.os.*; import android.view.Gravity; import android.widget.*;
 import android.graphics.*; import android.graphics.drawable.GradientDrawable;
-import java.util.*; import org.json.*;
+import java.util.*; import java.util.concurrent.*; import java.util.concurrent.atomic.*;
+import android.content.*; import org.json.*;
 
 public class Main extends Activity {
   TextView status, detail, down, up, summary;
@@ -11,6 +12,13 @@ public class Main extends Activity {
   List<Peer> peers = new ArrayList<>();
   List<Double> history = new ArrayList<>();
   Handler handler = new Handler(Looper.getMainLooper());
+  // One background executor for all JNI/Keystore work (enroll, localInfo,
+  // status poll) instead of spawning a thread per call.
+  final ExecutorService bg = Executors.newSingleThreadExecutor(r -> {
+    Thread t = new Thread(r, "zw-bg"); t.setDaemon(true); return t;
+  });
+  final AtomicBoolean statusInFlight = new AtomicBoolean(false);
+  BroadcastReceiver revokeReceiver;
   StateStore store() { return new StateStore(this); }
 
   GradientDrawable card(int bg, int r) { GradientDrawable g = new GradientDrawable();
@@ -97,21 +105,49 @@ public class Main extends Activity {
     scroll.setBackgroundColor(Color.parseColor("#070B16"));
     setContentView(scroll);
     refreshEnrolled();
-    Intent intent = getIntent();
-    if (intent != null && intent.getData() != null
-        && "zw".equals(intent.getData().getScheme())) {
-      enrollInput.setText(intent.getData().toString());
-      if (!enrolled) doEnroll(intent.getData().toString());
-    }
+    handleDeepLink(getIntent());
+  }
+  // A BROWSABLE zw:// link must never silently enroll: any webpage could
+  // redirect here. Prefill only; the user taps Join to confirm.
+  void handleDeepLink(Intent intent) {
+    if (intent == null || intent.getData() == null
+        || !"zw".equals(intent.getData().getScheme())) return;
+    enrollInput.setText(intent.getData().toString());
+    enrollBox.setVisibility(android.view.View.VISIBLE);
+    detail.setText("已填入加入連結，確認來源後按「加入」");
+  }
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent); setIntent(intent); handleDeepLink(intent);
   }
   protected void onResume() { super.onResume(); handler.removeCallbacksAndMessages(null);
-    handler.postDelayed(this::poll, 1000); }
-  protected void onPause() { handler.removeCallbacksAndMessages(null); super.onPause(); }
+    handler.postDelayed(this::poll, 1000);
+    revokeReceiver = new BroadcastReceiver() {
+      public void onReceive(Context c, Intent i) {
+        on = false; setDisconnectedUi();
+        detail.setText("VPN 權限已被系統收回");
+      }
+    };
+    IntentFilter f = new IntentFilter(ZwVpn.ACTION_REVOKED);
+    if (Build.VERSION.SDK_INT >= 33) registerReceiver(revokeReceiver, f, 4 /* RECEIVER_NOT_EXPORTED, API 33 */);
+    else registerReceiver(revokeReceiver, f);
+  }
+  protected void onPause() { handler.removeCallbacksAndMessages(null);
+    if (revokeReceiver != null) { unregisterReceiver(revokeReceiver); revokeReceiver = null; }
+    super.onPause(); }
 
   void refreshEnrolled() {
-    String info = Native.localInfo(store().load());
+    // Keystore load + JNI localInfo off the main thread.
+    bg.execute(() -> {
+      String info = Native.localInfo(store().load());
+      runOnUiThread(() -> applyEnrolled(info));
+    });
+  }
+  void applyEnrolled(String info) {
     enrolled = !info.startsWith("error:");
-    enrollBox.setVisibility(enrolled ? android.view.View.GONE : android.view.View.VISIBLE);
+    // A pending deep-link prefill stays visible for explicit confirmation.
+    boolean pendingLink = enrollInput.getText().toString().startsWith("zw://");
+    enrollBox.setVisibility(enrolled && !pendingLink
+        ? android.view.View.GONE : android.view.View.VISIBLE);
     toggle.setEnabled(enrolled);
     toggle.setAlpha(enrolled ? 1f : 0.4f);
     if (enrolled) {
@@ -119,9 +155,10 @@ public class Main extends Activity {
         peers.clear();
         peers.add(new Peer("這台手機", o.getString("ipv4"), "self", 0, 0, 0, 0.5f, 0.52f));
         mesh.peers = peers; mesh.invalidate();
-        detail.setText(o.getString("name") + " · " + o.getString("ipv4"));
+        if (!pendingLink)
+          detail.setText(o.getString("name") + " · " + o.getString("ipv4"));
       } catch (Exception e) { detail.setText(info); }
-    } else {
+    } else if (!pendingLink) {
       detail.setText("尚未加入網路");
     }
   }
@@ -129,7 +166,12 @@ public class Main extends Activity {
   volatile String statusCache = "{\"running\":false}";
   void poll() {
     if (on) {
-      new Thread(() -> statusCache = Native.status(), "zw-status").start();
+      if (statusInFlight.compareAndSet(false, true)) {
+        bg.execute(() -> {
+          try { statusCache = Native.status(); }
+          finally { statusInFlight.set(false); }
+        });
+      }
       try {
         JSONObject s = new JSONObject(statusCache);
         JSONArray arr = s.optJSONArray("peers");
@@ -196,7 +238,7 @@ public class Main extends Activity {
 
   void doEnroll(String uri) {
     // Native enroll does crypto + Keystore I/O; keep it off the main thread.
-    new Thread(() -> {
+    bg.execute(() -> {
       String r = Native.enroll(uri);
       if (r.startsWith("error:")) {
         runOnUiThread(() -> detail.setText(r)); return;
@@ -205,7 +247,7 @@ public class Main extends Activity {
       catch (Exception e) {
         runOnUiThread(() -> detail.setText("error: Keystore save failed: " + e));
       }
-    }, "zw-enroll").start();
+    });
   }
   protected void onActivityResult(int r, int c, Intent d) {
     if (r == 2) { // QR scan result
@@ -224,6 +266,9 @@ public class Main extends Activity {
   }
   void stopVpn() {
     stopService(new Intent(this, ZwVpn.class)); on = false;
+    setDisconnectedUi();
+  }
+  void setDisconnectedUi() {
     status.setText("●  未連線"); status.setTextColor(Color.parseColor("#FFB454"));
     toggle.setText("連線"); toggle.setBackground(card(Color.parseColor("#2563EB"), 999));
     down.setText("0.0"); up.setText("0.0"); mesh.connected = false; mesh.invalidate();

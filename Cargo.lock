@@ -2216,7 +2216,6 @@ name = "zeroweft-tun"
 version = "0.8.0"
 dependencies = [
  "ipnet",
- "libc",
  "tokio",
  "tun-rs",
 ]

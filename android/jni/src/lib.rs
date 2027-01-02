@@ -28,6 +28,9 @@ unsafe fn table_fn<T>(env: JNIEnv, index: usize) -> T {
 
 #[allow(unsafe_code)]
 fn to_jstring(env: JNIEnv, s: &str) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
     let cs = CString::new(s).unwrap_or_else(|_| CString::new("error").unwrap());
     // SAFETY: cs is NUL-terminated and lives across the call.
     unsafe {
@@ -38,7 +41,7 @@ fn to_jstring(env: JNIEnv, s: &str) -> JString {
 
 #[allow(unsafe_code)]
 fn from_jstring(env: JNIEnv, s: JString) -> String {
-    if s.is_null() {
+    if env.is_null() || s.is_null() {
         return String::new();
     }
     // SAFETY: s is a Java String; chars are released before returning.
@@ -82,6 +85,9 @@ pub extern "system" fn Java_id_zeroweft_app_Native_enroll(
     _cls: JClass,
     uri: JString,
 ) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
     let uri = from_jstring(env, uri);
     guarded(env, || engine::enroll(&uri))
 }
@@ -93,6 +99,9 @@ pub extern "system" fn Java_id_zeroweft_app_Native_localInfo(
     _cls: JClass,
     state_json: JString,
 ) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
     let state_json = from_jstring(env, state_json);
     guarded(env, || engine::local_info(&state_json))
 }
@@ -106,6 +115,9 @@ pub extern "system" fn Java_id_zeroweft_app_Native_start(
     cache_dir: JString,
     tun_fd: i32,
 ) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
     let state_json = from_jstring(env, state_json);
     let cache_dir = from_jstring(env, cache_dir);
     guarded(env, || engine::start(&state_json, Path::new(&cache_dir), tun_fd))

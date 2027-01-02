@@ -125,6 +125,9 @@ static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
 /// Starts the tunnel on an adopted TUN fd (ownership transferred).
 pub fn start(state_json: &str, cache_dir: &Path, tun_fd: i32) -> Result<String, String> {
+    if tun_fd < 0 {
+        return Err("invalid TUN fd".into());
+    }
     // Adopt the fd immediately so every early return closes it (no leak).
     // SAFETY: ownership transferred from VpnService detachFd().
     #[allow(unsafe_code)]
@@ -243,8 +246,13 @@ pub fn start(state_json: &str, cache_dir: &Path, tun_fd: i32) -> Result<String, 
 }
 
 pub fn stop() -> Result<String, String> {
-    let mut slot = RUNNING.lock().map_err(|_| "engine lock poisoned")?;
-    let Some(running) = slot.take() else {
+    // Take the handle out and drop the lock before joining, so status()
+    // and enroll() are not stalled behind engine shutdown.
+    let running = {
+        let mut slot = RUNNING.lock().map_err(|_| "engine lock poisoned")?;
+        slot.take()
+    };
+    let Some(running) = running else {
         return Ok("not running".into());
     };
     let _ = running.shutdown.send(());
@@ -261,7 +269,9 @@ pub fn status() -> String {
     let Some(running) = slot.as_ref() else {
         return "{\"running\":false}".into();
     };
-    let snap = running.status.read().ok().and_then(|s| s.clone());
+    let status = Arc::clone(&running.status);
+    drop(slot);
+    let snap = status.read().ok().and_then(|s| s.clone());
     match snap {
         Some(s) => serde_json::to_string(&s).unwrap_or_else(|_| "{\"running\":true}".into()),
         None => "{\"running\":true,\"peers\":[]}".into(),
