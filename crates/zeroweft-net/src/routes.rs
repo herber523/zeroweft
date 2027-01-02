@@ -713,7 +713,7 @@ impl ExitNodeManager {
             {
                 if self.nat_rule_added {
                     let (prog, args) = linux_nat_rule_args(&self.tun_name, false);
-                    let _ = run_command(prog, args);
+                    let _ = run_command(prog, &args);
                     self.nat_rule_added = false;
                 }
                 if self.ip_forward_was_disabled {
