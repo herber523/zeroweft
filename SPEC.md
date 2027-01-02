@@ -564,9 +564,24 @@ Outer sealed envelope (<= 950 B):
   - *Mainline DHT:* admin Ed25519 public key with dedicated salt `b"zwrl1"`.
   - *Nostr (TCP/443 fallback):* kind `30078` replaceable event with blinded
     `d`/`t` tag `hex(BLAKE3(b"zwrl1" || admin_id || network_secret)[0..16])`.
-- **Fail-closed & anti-rollback:** Receivers reject payloads `> 950 B`, invalid
-  URLs (non-`ws://`/`wss://`, whitespace/control chars), bad AEAD tags, or
-  invalid `admin_sig` against `admin_pubkey`. Only strictly newer `seq` values
-  (`seq > current_seq`) replace the active `relay_urls` list. A mesh member
-  holding `network_secret` can decrypt the list but cannot forge one without
-  the admin's Ed25519 private key.
+- **Fail-closed & anti-rollback:** Receivers (`open_relay_list_at`) reject
+  payloads `> 950 B`, invalid URLs (non-`ws://`/`wss://`, whitespace/control
+  chars), bad AEAD tags, invalid `admin_sig` against `admin_pubkey`, and
+  timestamps more than `+300s` in the future (`MAX_RELAY_LIST_FUTURE_SKEW_SECS`).
+  Only strictly newer `seq` values (`seq > current_seq`) replace the active
+  `relay_urls` list. DHT publishing checks `i64::try_from(seq)` and rejects
+  overflow with `InvalidData`. A mesh member holding `network_secret` can
+  decrypt the list but cannot forge one without the admin's Ed25519 private key.
+- **Scoped persistence:** `RelayListCache` (`relay_list.json`) binds persisted
+  `(scope_id, seq, relay_urls)` to `BLAKE3(admin_pubkey || network_secret)` and
+  saves atomically via a unique PID + counter temp filename opened with
+  `create_new(true)` and Unix mode `0600`.
+- **Publishing & failure semantics:** Both DHT and Nostr `publish_relay_list`
+  propagate connect/send errors, timeouts, and NIP-01 `["OK", id, false, ...]`
+  rejections; `MultiDiscovery` / `NostrDiscovery` fail unless at least one
+  backend/relay accepts. `zw up` never auto-publishes an empty list, delays
+  admin publishing until an initial lookup runs when no local `seq` is cached,
+  updates `last_relay_list_publish` only on success, and retries failures after
+  a 60s backoff. Offline admins publish via `zw relay publish --admin-key
+  <path|-> [--relay-url <URL>...] [--retire] [--seq <u64>]`, which performs a
+  best-effort pre-publish lookup when `--seq` is omitted.

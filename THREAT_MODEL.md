@@ -67,6 +67,15 @@ This document is an engineering-grade threat model for external security review 
   - `crates/zeroweft-net/src/tunnel/mod.rs`: `is_announcement_fresh`.
 - **Explicit non-goals / residual risks:** Discovery providers can still censor records (mitigated partially by `MultiDiscovery` across DHT + multiple Nostr relays) and observe publisher/requester source IPs.
 
+#### `ZWRL1` Relay-List Discovery Threats & Mitigations
+
+- **Replay / downgrade across restarts or admin hosts:** `SignedRelayList` enforces strictly monotonic `seq` (`seq > current_seq`) and checked `i64::try_from(seq)` for DHT BEP-44; `zw relay publish` performs a best-effort pre-publish lookup when `--seq` is omitted (taking `max(local_cache_seq, discovered_seq) + 1`), and fresh admin nodes (`relay_list_seq == 0`) run an initial lookup before auto-publishing.
+- **Future-clock pinning DoS:** `open_relay_list_at` rejects records with `issued_at` more than `+300s` in the future (`MAX_RELAY_LIST_FUTURE_SKEW_SECS`).
+- **Cross-network cache poisoning & temp-file races:** `RelayListCache` (`relay_list.json`) binds persisted entries to `BLAKE3(admin_pubkey || network_secret)` (`scope_id`) and saves atomically using a unique PID + counter temp file with `create_new(true)` and Unix mode `0600`.
+- **Admin key exposure on tunnel nodes:** Offline admins publish or retire (`--retire`) relay lists with `zw relay publish --admin-key <path|->` (`Zeroizing` buffers, 1024-byte bounded stdin read); `zw up` never auto-publishes an empty `count = 0` list.
+- **Silent publish drops:** `DhtDiscovery::publish_relay_list` and `NostrDiscovery::publish_relay_list` propagate errors, timeouts, and NIP-01 rejections; `Tunnel` records `last_relay_list_publish` only on success and retries transient failures after 60s.
+- **Exact code enforcement:** `crates/zeroweft-core/src/relay_list.rs` (`open_relay_list_at`, `MAX_RELAY_LIST_FUTURE_SKEW_SECS`), `crates/zeroweft-net/src/cache.rs` (`RelayListCache`, `relay_cache_scope_id`), `crates/zeroweft-net/src/discovery.rs` (`publish_one_relay`, `aggregate_publish_results`), `crates/zeroweft-net/src/tunnel/maintenance.rs` (`maybe_sync_relay_list`), `crates/zw-cli/src/commands/runtime.rs` (`cmd_relay_publish`).
+
 ### 5. Revoked or Expired Member (Offline & Online Revocation)
 
 - **Assumed capabilities:** Possesses a valid former `NodeId` and historical `NodeCert` or cached endpoint, and attempts to reconnect or remain connected after revocation or certificate expiry.

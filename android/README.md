@@ -17,15 +17,19 @@ milestones: [`docs/android-spec.md`](../docs/android-spec.md).
 
 1. Enroll: paste a `zw://e/...` link from `zw invite --enroll <name>`,
    scan its QR code (ZXing intent), or open it as a `zw://` deep link.
-   The engine verifies the delegation, generates an identity and
-   self-signs the delegated cert; the app layer wraps the returned state
-   JSON with an Android Keystore AES-GCM key (`StateStore`) before it
-   touches disk. Pre-Keystore plaintext state migrates on first read.
+   The engine verifies the delegation, persists any bundled blind-relay
+   URL trailer from the invite for zero-config CGNAT fallback, generates
+   an identity, and self-signs the delegated cert; the app layer wraps the
+   returned state JSON with an Android Keystore AES-GCM key (`StateStore`)
+   before it touches disk. Pre-Keystore plaintext state migrates on first
+   read.
 2. Connect: `VpnService` builds the TUN (virtual IPv4/IPv6, mesh routes,
    DNS) and hands the fd to the engine via `detachFd()`.
-3. The tunnel runs with DHT + Nostr discovery (network secret from the
-   enrollment), STUN, peer relay, and a mobile power profile
-   (keepalive 25 s, discovery 60 s).
+3. The tunnel runs with DHT + Nostr discovery (`network_secret` wired into
+   `android/jni/src/engine.rs` so `ZWRL1` admin-signed relay lists can be
+   decrypted and applied), multi-relay failover with a 10 s connect timeout
+   and BLAKE3-scoped `RelayListCache` persistence, STUN, peer relay, and a
+   mobile power profile (keepalive 25 s, discovery 60 s).
 4. UI polls `Native.status()` once per second and renders peers (roster
    names when synced), paths (direct/relay/offline), rates, and latency.
    Roster peers sync via signed gossip; endpoints, enroll claims and the
