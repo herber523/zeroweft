@@ -148,6 +148,9 @@ pub(super) enum MaintEvent {
         client: Option<RelayClient>,
         url: String,
     },
+    RelayListFound {
+        blobs: Vec<Vec<u8>>,
+    },
 }
 
 /// Configuration for [`Tunnel`].
@@ -179,6 +182,10 @@ pub struct TunnelConfig {
     pub roster: Option<(RosterMeta, Vec<RosterPage>)>,
     pub peer_certs: HashMap<NodeId, NodeCert>,
     pub relay_url: Option<String>,
+    /// Optional failover list of blind-relay WebSocket URLs (merged with `relay_url`).
+    pub relay_urls: Vec<String>,
+    /// Optional shared network secret used to seal/open `ZWRL1` relay lists in discovery.
+    pub network_secret: Option<[u8; 32]>,
     pub enable_peer_relay: bool,
     pub relay_peers: HashMap<NodeId, NodeId>,
     pub event_log_path: Option<PathBuf>,
@@ -221,6 +228,8 @@ impl TunnelConfig {
             roster: None,
             peer_certs: HashMap::new(),
             relay_url: None,
+            relay_urls: Vec::new(),
+            network_secret: None,
             enable_peer_relay: false,
             relay_peers: HashMap::new(),
             event_log_path: None,
@@ -258,6 +267,22 @@ fn configure_udp_socket(socket: &Socket) {
         let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
         let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
     }
+}
+
+/// Merges legacy single `relay_url` with `relay_urls`, deduplicating and capping
+/// at `zeroweft_core::MAX_RELAY_URLS`.
+pub(super) fn merge_relay_urls(single: Option<String>, multi: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in single.into_iter().chain(multi) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            if out.len() >= zeroweft_core::MAX_RELAY_URLS {
+                break;
+            }
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// Returns the kernel-granted `(SO_RCVBUF, SO_SNDBUF)` sizes in bytes for startup diagnostics.
@@ -396,7 +421,14 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) claim_rates: HashMap<NodeId, (Instant, u32)>,
     pub(super) admitted_delegations: HashMap<NodeId, [u8; 16]>,
     pub(super) relay: Option<RelayClient>,
-    pub(super) relay_url: Option<String>,
+    pub(super) relay_urls: Vec<String>,
+    pub(super) relay_index: usize,
+    pub(super) active_relay_url: Option<String>,
+    pub(super) relay_list_seq: u64,
+    pub(super) network_secret: Option<[u8; 32]>,
+    pub(super) last_relay_list_publish: Option<Instant>,
+    pub(super) last_relay_list_lookup: Option<Instant>,
+    pub(super) relay_list_lookup_in_flight: bool,
     pub(super) last_relay_reconnect: Option<Instant>,
     pub(super) relay_connect_in_flight: bool,
     pub(super) enable_peer_relay: bool,
@@ -570,6 +602,10 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let slow_rx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
 
+        let relay_urls = merge_relay_urls(
+            config.relay_url.take(),
+            std::mem::take(&mut config.relay_urls),
+        );
         Self {
             identity: config.identity,
             tun,
@@ -629,7 +665,14 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             claim_rates: HashMap::new(),
             admitted_delegations: HashMap::new(),
             relay: None,
-            relay_url: config.relay_url,
+            relay_urls,
+            relay_index: 0,
+            active_relay_url: None,
+            relay_list_seq: 0,
+            network_secret: config.network_secret,
+            last_relay_list_publish: None,
+            last_relay_list_lookup: None,
+            relay_list_lookup_in_flight: false,
             last_relay_reconnect: None,
             relay_connect_in_flight: false,
             enable_peer_relay: config.enable_peer_relay,
@@ -817,8 +860,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
         let has_relay = self.relay.is_some();
         let relay_label = self
-            .relay_url
+            .active_relay_url
             .clone()
+            .or_else(|| self.relay_urls.first().cloned())
             .unwrap_or_else(|| "relay".to_string());
 
         let mut peers = Vec::new();
@@ -1038,14 +1082,22 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let mut rx_err_done = false;
         let mut maint_rx_closed = false;
 
-        // Auto-connect to blind relay if configured and not already attached.
-        if self.relay.is_none() {
-            if let Some(ref url) = self.relay_url {
-                if let Ok(client) = RelayClient::connect(url, &self.identity).await {
+        // Auto-connect to blind relay (round-robin across configured relay_urls).
+        if self.relay.is_none() && !self.relay_urls.is_empty() {
+            let start_idx = self.relay_index % self.relay_urls.len();
+            for offset in 0..self.relay_urls.len() {
+                let idx = (start_idx + offset) % self.relay_urls.len();
+                let url = self.relay_urls[idx].clone();
+                if let Ok(client) = RelayClient::connect(&url, &self.identity).await {
                     self.relay = Some(client);
+                    self.active_relay_url = Some(url);
+                    self.relay_index = (idx + 1) % self.relay_urls.len();
+                    break;
                 }
             }
         }
+        // Admin auto-publish or member auto-discover of ZWRL1 relay list at startup.
+        self.maybe_sync_relay_list(Instant::now(), true);
 
         // Optionally kick off non-blocking STUN probe and best-effort UPnP IGD
         // before entering the packet loop so startup never blocks L3 forwarding.
@@ -2193,6 +2245,109 @@ mod tests {
             .await;
         assert!(!tunnel.relay_connect_in_flight);
         assert!(tunnel.relay.is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_failover_rotates_round_robin_and_applies_highest_valid_zwrl1() {
+        let admin = Identity::generate(&mut OsRng);
+        let member = Identity::generate(&mut OsRng);
+        let impostor = Identity::generate(&mut OsRng);
+        let secret = [0x5au8; 32];
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(8);
+        let mut cfg = TunnelConfig::new(member.clone(), Vec::new());
+        cfg.admin_pubkey = Some(admin.node_id());
+        cfg.network_secret = Some(secret);
+        cfg.relay_url = Some("wss://r1.example.com".to_string());
+        cfg.relay_urls = vec![
+            "wss://r1.example.com".to_string(),
+            "wss://r2.example.com".to_string(),
+            "wss://r3.example.com".to_string(),
+        ];
+
+        let discovery = crate::discovery::MockDiscovery::new();
+        let mut tunnel = Tunnel::with_discovery(tun, sock, cfg, discovery);
+
+        // Round-robin rotation across deduplicated relay URLs.
+        assert_eq!(tunnel.relay_urls.len(), 3);
+        assert_eq!(
+            tunnel.next_relay_url().as_deref(),
+            Some("wss://r1.example.com")
+        );
+        assert_eq!(
+            tunnel.next_relay_url().as_deref(),
+            Some("wss://r2.example.com")
+        );
+        assert_eq!(
+            tunnel.next_relay_url().as_deref(),
+            Some("wss://r3.example.com")
+        );
+        assert_eq!(
+            tunnel.next_relay_url().as_deref(),
+            Some("wss://r1.example.com")
+        );
+
+        // Inject valid seq=10, valid seq=20, and forged seq=999 (same network_secret, wrong signer).
+        let list_10 = zeroweft_core::SignedRelayList::sign(
+            &admin,
+            10,
+            1_700_000_010,
+            vec!["wss://old.example.com".to_string()],
+        )
+        .unwrap();
+        let list_20 = zeroweft_core::SignedRelayList::sign(
+            &admin,
+            20,
+            1_700_000_020,
+            vec![
+                "wss://new-a.example.com".to_string(),
+                "wss://new-b.example.com".to_string(),
+            ],
+        )
+        .unwrap();
+        let forged_999 = zeroweft_core::SignedRelayList::sign(
+            &impostor,
+            999,
+            1_700_000_999,
+            vec!["wss://evil.example.com".to_string()],
+        )
+        .unwrap();
+
+        let blobs = vec![
+            zeroweft_core::seal_relay_list(&list_10, &secret).unwrap(),
+            zeroweft_core::seal_relay_list(&list_20, &secret).unwrap(),
+            zeroweft_core::seal_relay_list(&forged_999, &secret).unwrap(),
+            b"ZWRL1garbage".to_vec(),
+        ];
+
+        tunnel
+            .handle_maint_event(MaintEvent::RelayListFound { blobs })
+            .await;
+        assert_eq!(tunnel.relay_list_seq, 20);
+        assert_eq!(
+            tunnel.relay_urls,
+            vec![
+                "wss://new-a.example.com".to_string(),
+                "wss://new-b.example.com".to_string(),
+            ]
+        );
+
+        // Stale seq=15 must be ignored (anti-rollback).
+        let stale_15 = zeroweft_core::SignedRelayList::sign(
+            &admin,
+            15,
+            1_700_000_015,
+            vec!["wss://rollback.example.com".to_string()],
+        )
+        .unwrap();
+        tunnel
+            .handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&stale_15, &secret).unwrap()],
+            })
+            .await;
+        assert_eq!(tunnel.relay_list_seq, 20);
+        assert_eq!(tunnel.relay_urls[0], "wss://new-a.example.com");
     }
 
     #[cfg(unix)]

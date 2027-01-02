@@ -27,7 +27,7 @@ pub use candidates::{
 };
 pub use discovery::{
     blinded_d_tag, blinded_d_tag_with_epoch, derive_epoch_secret, ensure_crypto_provider,
-    open_announcement, open_announcement_with_epoch, seal_announcement,
+    open_announcement, open_announcement_with_epoch, relay_list_d_tag, seal_announcement,
     seal_announcement_with_epoch, DhtDiscovery, Discovery, MockDiscovery, MultiDiscovery,
     NoDiscovery, NostrDiscovery, PeerAnnouncement, ANNOUNCEMENT_VERSION, DEFAULT_NETWORK_EPOCH,
     MAX_ANNOUNCEMENT_ADDRS, MAX_ANNOUNCEMENT_BYTES,

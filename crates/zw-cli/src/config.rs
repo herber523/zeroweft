@@ -35,6 +35,8 @@ pub struct DiscoveryConfig {
     pub network_epoch: u32,
     pub relay_url: Option<String>,
     #[serde(default)]
+    pub relay_urls: Vec<String>,
+    #[serde(default)]
     pub enable_peer_relay: bool,
     pub admin_pubkey: Option<String>,
     pub blocklist_path: Option<PathBuf>,
@@ -58,6 +60,7 @@ impl std::fmt::Debug for DiscoveryConfig {
             )
             .field("network_epoch", &self.network_epoch)
             .field("relay_url", &self.relay_url)
+            .field("relay_urls", &self.relay_urls)
             .field("enable_peer_relay", &self.enable_peer_relay)
             .field("admin_pubkey", &self.admin_pubkey)
             .field("blocklist_path", &self.blocklist_path)
@@ -87,6 +90,7 @@ impl Default for DiscoveryConfig {
             network_secret: None,
             network_epoch: default_network_epoch(),
             relay_url: None,
+            relay_urls: Vec::new(),
             enable_peer_relay: false,
             admin_pubkey: None,
             blocklist_path: None,
@@ -95,6 +99,24 @@ impl Default for DiscoveryConfig {
             delegation_path: None,
             roster_path: None,
         }
+    }
+}
+
+impl DiscoveryConfig {
+    /// Merges legacy `relay_url` and `relay_urls`, preserving order, deduplicating,
+    /// and capping at `zeroweft_core::MAX_RELAY_URLS` (4).
+    pub fn effective_relay_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for url in self.relay_url.iter().chain(self.relay_urls.iter()) {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                if out.len() >= zeroweft_core::MAX_RELAY_URLS {
+                    break;
+                }
+                out.push(trimmed.to_string());
+            }
+        }
+        out
     }
 }
 
@@ -749,5 +771,34 @@ mod tests {
             peer_id.node_id()
         );
         assert!(resolve_exit_node("missing", &cfg.peer, &peers).is_err());
+    }
+
+    #[test]
+    fn relay_url_and_relay_urls_merge_dedup_and_cap() {
+        let key = hex::encode([0x11u8; 32]);
+        let legacy: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nrelay_url = \"wss://r1.example.com\"\n",
+            toml_string(&key)
+        ))
+        .unwrap();
+        assert_eq!(
+            legacy.discovery.effective_relay_urls(),
+            vec!["wss://r1.example.com"]
+        );
+
+        let multi: FileConfig = toml::from_str(&format!(
+            "[interface]\nprivate_key = {}\n[discovery]\nrelay_url = \"wss://r1.example.com\"\nrelay_urls = [\"wss://r1.example.com\", \"wss://r2.example.com\", \"wss://r3.example.com\", \"wss://r4.example.com\", \"wss://r5.example.com\"]\n",
+            toml_string(&key)
+        ))
+        .unwrap();
+        assert_eq!(
+            multi.discovery.effective_relay_urls(),
+            vec![
+                "wss://r1.example.com",
+                "wss://r2.example.com",
+                "wss://r3.example.com",
+                "wss://r4.example.com",
+            ]
+        );
     }
 }
