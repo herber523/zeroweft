@@ -28,7 +28,7 @@ use zeroweft_core::{
     RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist,
     SignedEpochKey,
 };
-use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun, TUN_HEADROOM};
+use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 
 use crate::acl::allow_packet;
 use crate::cache::{EndpointCache, EnrollClaim};
@@ -124,6 +124,8 @@ const TUN_BUF_SIZE: usize = 2048;
 /// Maximum packets drained from TUN or UDP per `tokio::select!` wakeup to amortize
 /// polling overhead without starving maintenance, IPC, or shutdown.
 const IO_BATCH_SIZE: usize = 32;
+/// Maximum reusable GRO-sized inbound TUN buffers retained in `tun_tx_pool`.
+const TUN_TX_POOL_CAP: usize = 64;
 pub(super) const MAINT_CHANNEL_CAP: usize = 64;
 pub(super) const STUN_PROBE_TTL: Duration = Duration::from_secs(5);
 pub(super) const MAX_PENDING_STUN: usize = 16;
@@ -408,8 +410,11 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     /// When `true`, inbound decrypted packets are queued in `tun_tx_scratch` for
     /// a single GRO-coalesced `write_packets` flush after draining a UDP burst.
     defer_tun_writes: bool,
-    /// Reusable inbound L3 packet batch buffer (each entry has `TUN_HEADROOM` leading bytes).
+    /// Reusable inbound L3 packet batch buffer (each entry has `TUN_HEADROOM` leading bytes
+    /// and `TUN_GRO_BUF_CAP` capacity so `tun-rs` GRO can coalesce in-place).
     tun_tx_scratch: Vec<Vec<u8>>,
+    /// Bounded pool of recycled `TUN_GRO_BUF_CAP` buffers backing `tun_tx_scratch`.
+    tun_tx_pool: Vec<Vec<u8>>,
     /// Pre-allocated Linux `recvmmsg` / `sendmmsg` batch I/O state for UDP RX.
     #[cfg(target_os = "linux")]
     udp_batch: udp_batch::UdpBatchIo,
@@ -612,6 +617,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             relay_scratch: Vec::new(),
             defer_tun_writes: false,
             tun_tx_scratch: Vec::new(),
+            tun_tx_pool: Vec::with_capacity(TUN_TX_POOL_CAP),
             #[cfg(target_os = "linux")]
             udp_batch: udp_batch::UdpBatchIo::new(),
             started_at: Instant::now(),
@@ -1281,10 +1287,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 });
                 if allowed {
                     if self.defer_tun_writes {
-                        let mut framed = Vec::with_capacity(TUN_HEADROOM + plaintext.len());
-                        framed.resize(TUN_HEADROOM, 0);
-                        framed.extend_from_slice(&plaintext);
-                        self.tun_tx_scratch.push(framed);
+                        self.queue_tun_tx(&plaintext);
                     } else if let Err(e) = self.tun.write_packet(&plaintext).await {
                         tracing::warn!(error = %e, "tun write_packet failed");
                     }
@@ -1323,6 +1326,20 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
     }
 
+    fn queue_tun_tx(&mut self, plaintext: &[u8]) {
+        let mut framed = self
+            .tun_tx_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(TUN_GRO_BUF_CAP));
+        framed.clear();
+        if framed.capacity() < TUN_GRO_BUF_CAP {
+            framed.reserve(TUN_GRO_BUF_CAP);
+        }
+        framed.resize(TUN_HEADROOM, 0);
+        framed.extend_from_slice(plaintext);
+        self.tun_tx_scratch.push(framed);
+    }
+
     async fn flush_tun_tx(&mut self) {
         if self.tun_tx_scratch.is_empty() {
             return;
@@ -1331,7 +1348,12 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         if let Err(e) = self.tun.write_packets(&mut batch, TUN_HEADROOM).await {
             tracing::warn!(error = %e, count = batch.len(), "tun write_packets failed");
         }
-        batch.clear();
+        for mut buf in batch.drain(..) {
+            buf.clear();
+            if self.tun_tx_pool.len() < TUN_TX_POOL_CAP {
+                self.tun_tx_pool.push(buf);
+            }
+        }
         self.tun_tx_scratch = batch;
     }
 
@@ -2127,5 +2149,44 @@ mod tests {
             !tunnel_r.relay_rates.contains_key(&id_a.node_id()),
             "forged 0x06 PeerRelay packet must be dropped before quota accounting"
         );
+    }
+
+    #[tokio::test]
+    async fn tun_tx_pool_preallocates_gro_cap_and_recycles_bounded() {
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, mut handle) = MockTun::pair(TUN_TX_POOL_CAP + 32);
+        let mut tunnel = Tunnel::new(tun, sock, TunnelConfig::new(local, vec![]));
+
+        let pkt = vec![0x45u8; 40];
+        tunnel.queue_tun_tx(&pkt);
+        assert_eq!(tunnel.tun_tx_scratch.len(), 1);
+        assert!(tunnel.tun_tx_scratch[0].capacity() >= TUN_GRO_BUF_CAP);
+        assert_eq!(
+            &tunnel.tun_tx_scratch[0][..TUN_HEADROOM],
+            &[0u8; TUN_HEADROOM]
+        );
+        assert_eq!(&tunnel.tun_tx_scratch[0][TUN_HEADROOM..], &pkt[..]);
+        let ptr_first = tunnel.tun_tx_scratch[0].as_ptr();
+
+        tunnel.flush_tun_tx().await;
+        assert!(tunnel.tun_tx_scratch.is_empty());
+        assert_eq!(tunnel.tun_tx_pool.len(), 1);
+        assert!(tunnel.tun_tx_pool[0].capacity() >= TUN_GRO_BUF_CAP);
+        assert_eq!(handle.recv().await.as_deref(), Some(pkt.as_slice()));
+
+        // Re-queuing must reuse the exact same allocation pointer (zero realloc).
+        tunnel.queue_tun_tx(&pkt);
+        assert_eq!(tunnel.tun_tx_scratch[0].as_ptr(), ptr_first);
+        tunnel.flush_tun_tx().await;
+        let _ = handle.recv().await;
+
+        // Flooding beyond TUN_TX_POOL_CAP must keep the pool bounded.
+        for _ in 0..(TUN_TX_POOL_CAP + 10) {
+            tunnel.queue_tun_tx(&pkt);
+        }
+        tunnel.flush_tun_tx().await;
+        assert_eq!(tunnel.tun_tx_pool.len(), TUN_TX_POOL_CAP);
+        assert!(tunnel.tun_tx_scratch.is_empty());
     }
 }
