@@ -21,6 +21,7 @@ use super::{
 };
 
 const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const STUN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LIST_PUBLISH_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -133,11 +134,18 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
 
         let mut sent_any = false;
         for server in stun_servers_from_env() {
-            if let Ok(addrs) = tokio::net::lookup_host(&server).await {
-                for addr in addrs.take(2) {
-                    if send_udp(&self.socket, &req, addr).await.is_ok() {
-                        sent_any = true;
+            match tokio::time::timeout(STUN_LOOKUP_TIMEOUT, tokio::net::lookup_host(&server)).await
+            {
+                Ok(Ok(addrs)) => {
+                    for addr in addrs.take(2) {
+                        if send_udp(&self.socket, &req, addr).await.is_ok() {
+                            sent_any = true;
+                        }
                     }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    tracing::debug!(server = %server, "STUN DNS lookup timed out");
                 }
             }
         }

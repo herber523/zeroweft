@@ -88,12 +88,50 @@ async fn shutdown_signal() {
     }
 }
 
+/// Synchronously registers `SIGINT` and `SIGTERM` handlers immediately on Unix
+/// so pressing Ctrl-C during startup always unwinds and runs `Drop` cleanup.
+fn arm_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigint = signal(SignalKind::interrupt()).ok();
+        let sigterm = signal(SignalKind::terminate()).ok();
+        async move {
+            match (sigint, sigterm) {
+                (Some(mut s_int), Some(mut s_term)) => {
+                    tokio::select! {
+                        _ = s_int.recv() => {}
+                        _ = s_term.recv() => {}
+                    }
+                }
+                (Some(mut s_int), None) => {
+                    let _ = s_int.recv().await;
+                }
+                (None, Some(mut s_term)) => {
+                    let _ = s_term.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
 pub async fn cmd_up(
     config: Option<PathBuf>,
     event_log: Option<PathBuf>,
     advertise_exit_node_cli: bool,
     exit_node_cli: Option<String>,
 ) -> Result<(), String> {
+    // Register signal handlers before any TUN, socket, DNS, or route setup.
+    let shutdown = arm_shutdown_signal();
     let (config_path, cfg, identity) = load_node_config(config)?;
     let addresses = resolve_addresses(&cfg.interface, &identity);
     let listen_port = resolve_listen_port(&cfg.interface);
@@ -250,25 +288,38 @@ pub async fn cmd_up(
                 .to_string(),
         );
     }
-    let mut exit_mgr = (exit_node.is_some() || advertise_exit_node)
-        .then(|| zeroweft_net::ExitNodeManager::new(tun_name.clone()));
-    if let Some(ref mut mgr) = exit_mgr {
+    let exit_mgr = (exit_node.is_some() || advertise_exit_node).then(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(zeroweft_net::ExitNodeManager::new(
+            tun_name.clone(),
+        )))
+    });
+    let mut exit_client_hook: Option<zeroweft_net::ExitClientActivateHook> = None;
+    if let Some(ref mgr) = exit_mgr {
         if exit_node.is_some() {
             let mut pin_urls = effective_relays.clone();
             pin_urls.extend(cfg.discovery.nostr_relays.iter().cloned());
             let aux_pins = resolve_aux_pin_ips(None, &pin_urls);
             println!(
-                "exit-node: client mode active (IPv4-only; Linux fwmark={:#x} table={} aux_pins={})",
+                "exit-node: client mode armed (IPv4-only; Linux fwmark={:#x} table={} aux_pins={}; waiting for exit peer handshake)",
                 zeroweft_net::EXIT_NODE_FWMARK,
                 zeroweft_net::EXIT_NODE_ROUTE_TABLE,
                 aux_pins.len()
             );
-            mgr.enable_client(exit_endpoint_ip, &aux_pins)
-                .map_err(|e| format!("failed to enable exit-node client routing: {e}"))?;
+            let mgr_clone = std::sync::Arc::clone(mgr);
+            exit_client_hook = Some(Box::new(move || {
+                let mut guard = mgr_clone
+                    .lock()
+                    .map_err(|_| std::io::Error::other("exit-node manager lock poisoned"))?;
+                guard.enable_client(exit_endpoint_ip, &aux_pins)
+            }));
         }
         if advertise_exit_node {
             println!("exit-node: server mode active (IPv4-only forwarding + NAT masquerade)");
-            mgr.enable_server()
+            let mut guard = mgr
+                .lock()
+                .map_err(|_| "exit-node manager lock poisoned".to_string())?;
+            guard
+                .enable_server()
                 .map_err(|e| format!("failed to enable exit-node gateway forwarding/NAT: {e}"))?;
         }
     }
@@ -317,8 +368,11 @@ pub async fn cmd_up(
         if accept_routes {
             tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
         }
+        if let Some(hook) = exit_client_hook.take() {
+            tunnel.attach_exit_client_hook(hook);
+        }
         tunnel
-            .run(shutdown_signal())
+            .run(shutdown)
             .await
             .map_err(|e| format!("tunnel exited with error: {e}"))?;
     } else {
@@ -332,8 +386,11 @@ pub async fn cmd_up(
         if accept_routes {
             tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
         }
+        if let Some(hook) = exit_client_hook.take() {
+            tunnel.attach_exit_client_hook(hook);
+        }
         tunnel
-            .run(shutdown_signal())
+            .run(shutdown)
             .await
             .map_err(|e| format!("tunnel exited with error: {e}"))?;
     }
