@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.9.0 — 2027-01-02
+
+Embeddable core groundwork and Android Client Preview (`android/jni` +
+`android/app`), keeping all four core workspace crates **100%
+`#![forbid(unsafe_code)]`** with FFI cleanly isolated at the `android/jni`
+boundary.
+
+### Features
+- **Embeddable Core Groundwork** ([#55](https://github.com/herber523/zeroweft/pull/55)):
+  - Moved the `zw://e/` enrollment URI codec into `zeroweft-core::enroll` for
+    shared reuse across CLI and mobile clients.
+  - Added `Tunnel::status_handle()` to expose live embedded telemetry snapshots
+    without requiring a Unix domain IPC socket.
+  - Preserved `100% #![forbid(unsafe_code)]` across all four core workspace
+    crates (`zeroweft-core`, `zeroweft-net`, `zeroweft-tun`, `zw-cli`).
+- **Android Client Preview (`android/jni` + `android/app`)** ([#55](https://github.com/herber523/zeroweft/pull/55)):
+  - Added JNI embedded engine (`android/jni`) with `FdTun` isolated at the FFI
+    boundary (`catch_unwind` and `OwnedFd` safety).
+  - Encrypted local state with Android Keystore AES-GCM atomic wrapping.
+  - Added `VpnService` with `addDisallowedApplication` self-bypass and Android
+    14 `specialUse` Foreground Service declaration.
+  - Added live mesh view with 60s traffic sparkline and QR / deep-link
+    enrollment requiring explicit user confirmation.
+  - *Preview status:* verified on tinydroid; real-device NAT/Doze testing and
+    automated APK release packaging are upcoming.
+
 ## v0.8.0 — 2027-01-02
 
 Built-in Split-DNS (`*.zw.internal`) and opt-in IPv4 Exit Node (client + Linux
