@@ -18,6 +18,7 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 use crate::crypto::{Identity, NodeId};
 use crate::enroll::validate_relay_url;
@@ -217,8 +218,8 @@ pub fn seal_relay_list(
     network_secret: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
     let plaintext = list.encode()?;
-    let key = blake3::derive_key(RELAY_LIST_AEAD_CONTEXT, network_secret);
-    let cipher = ChaCha20Poly1305::new((&key).into());
+    let key = Zeroizing::new(blake3::derive_key(RELAY_LIST_AEAD_CONTEXT, network_secret));
+    let cipher = ChaCha20Poly1305::new((&*key).into());
     let mut nonce = [0u8; SEALED_NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
 
@@ -265,8 +266,8 @@ pub fn open_relay_list(
     if !sealed.starts_with(RELAY_LIST_MAGIC) {
         return Err("missing sealed ZWRL1 magic".to_string());
     }
-    let key = blake3::derive_key(RELAY_LIST_AEAD_CONTEXT, network_secret);
-    let cipher = ChaCha20Poly1305::new((&key).into());
+    let key = Zeroizing::new(blake3::derive_key(RELAY_LIST_AEAD_CONTEXT, network_secret));
+    let cipher = ChaCha20Poly1305::new((&*key).into());
     let nonce = &sealed[RELAY_LIST_MAGIC.len()..RELAY_LIST_MAGIC.len() + SEALED_NONCE_LEN];
     let ct = &sealed[RELAY_LIST_MAGIC.len() + SEALED_NONCE_LEN..];
     let plaintext = cipher

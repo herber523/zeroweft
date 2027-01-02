@@ -864,17 +864,37 @@ async fn lookup_one_relay(
     tokio::time::timeout(timeout, fut).await.ok().flatten()
 }
 
+/// Derives a deterministic secp256k1 BIP-340 signing key for NIP-33 kind-30078
+/// `ZWRL1` relay-list publishing so subsequent admin publishes replace prior
+/// events in-place on Nostr relays (preventing accumulation / eclipsing).
+pub fn derive_nostr_relay_list_key(identity: &Identity) -> io::Result<k256::schnorr::SigningKey> {
+    let secret = zeroize::Zeroizing::new(identity.ed25519_secret_bytes());
+    for counter in 0u8..=u8::MAX {
+        let mut h = blake3::Hasher::new_derive_key("zeroweft-v1-nostr-relay-sk");
+        h.update(&*secret);
+        h.update(&[counter]);
+        let candidate = zeroize::Zeroizing::new(*h.finalize().as_bytes());
+        if let Ok(key) = k256::schnorr::SigningKey::from_bytes(&*candidate) {
+            return Ok(key);
+        }
+    }
+    Err(io::Error::other(
+        "failed to derive deterministic Nostr signing key",
+    ))
+}
+
 fn build_nostr_relay_list_event(
-    admin_id: &NodeId,
+    identity: &Identity,
     sealed: &[u8],
     seq: u64,
     network_secret: &[u8; 32],
 ) -> io::Result<Value> {
+    let admin_id = identity.node_id();
     let content = BASE64.encode(sealed);
-    let d_tag = relay_list_d_tag(admin_id, network_secret);
+    let d_tag = relay_list_d_tag(&admin_id, network_secret);
     let tags = json!([["d", d_tag], ["t", d_tag]]);
 
-    let signing_key = k256::schnorr::SigningKey::random(&mut OsRng);
+    let signing_key = derive_nostr_relay_list_key(identity)?;
     let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let serialized = json!([0, pubkey_hex, seq, NOSTR_KIND_APP_DATA, tags, content]);
     let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
@@ -915,7 +935,7 @@ async fn lookup_relay_list_one_relay(
             {
                 "kinds": [NOSTR_KIND_APP_DATA],
                 "#d": [d_tag],
-                "limit": 10
+                "limit": 20
             }
         ]);
         if ws
@@ -1021,7 +1041,7 @@ impl Discovery for NostrDiscovery {
                 "sealed relay list exceeds MAX_SEALED_RELAY_LIST_LEN",
             ));
         }
-        let event = build_nostr_relay_list_event(&identity.node_id(), sealed, seq, secret)?;
+        let event = build_nostr_relay_list_event(identity, sealed, seq, secret)?;
         let msg = json!(["EVENT", event]).to_string();
         let futs = self
             .relays

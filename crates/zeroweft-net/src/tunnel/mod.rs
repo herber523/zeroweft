@@ -2348,6 +2348,32 @@ mod tests {
             .await;
         assert_eq!(tunnel.relay_list_seq, 20);
         assert_eq!(tunnel.relay_urls[0], "wss://new-a.example.com");
+
+        // Admin retiring all relays via count = 0 with newer seq=30 clears active list.
+        tunnel.active_relay_url = Some("wss://new-a.example.com".to_string());
+        let empty_30 =
+            zeroweft_core::SignedRelayList::sign(&admin, 30, 1_700_000_030, Vec::new()).unwrap();
+        tunnel
+            .handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&empty_30, &secret).unwrap()],
+            })
+            .await;
+        assert_eq!(tunnel.relay_list_seq, 30);
+        assert!(tunnel.relay_urls.is_empty());
+        assert!(tunnel.active_relay_url.is_none());
+        assert!(tunnel.relay.is_none());
+
+        // Disconnect-triggered lookup is rate-limited by RELAY_LIST_LOOKUP_COOLDOWN (60s).
+        let t0 = Instant::now();
+        tunnel.last_relay_list_lookup = None;
+        tunnel.relay_list_lookup_in_flight = false;
+        tunnel.maybe_sync_relay_list(t0, true);
+        assert!(tunnel.relay_list_lookup_in_flight);
+        tunnel.relay_list_lookup_in_flight = false;
+        tunnel.maybe_sync_relay_list(t0 + Duration::from_secs(10), true);
+        assert!(!tunnel.relay_list_lookup_in_flight);
+        tunnel.maybe_sync_relay_list(t0 + maintenance::RELAY_LIST_LOOKUP_COOLDOWN, true);
+        assert!(tunnel.relay_list_lookup_in_flight);
     }
 
     #[cfg(unix)]

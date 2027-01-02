@@ -25,6 +25,8 @@ const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LIST_PUBLISH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const RELAY_LIST_LOOKUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Minimum cooldown between disconnect-triggered `lookup_relay_list` calls.
+pub(super) const RELAY_LIST_LOOKUP_COOLDOWN: Duration = Duration::from_secs(60);
 /// Minimum interval between path-recovery attempts for a suspect direct path.
 const PATH_RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -214,10 +216,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             return;
         };
         if admin_id == self.identity.node_id() {
-            // Admin auto-publish: sign, seal, and publish current relay_urls.
-            if self.relay_urls.is_empty() {
-                return;
-            }
+            // Admin auto-publish: sign, seal, and publish current relay_urls
+            // (including empty `count = 0` so admin can retire/disable relays).
             let due = force
                 || self
                     .last_relay_list_publish
@@ -247,13 +247,19 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             });
         } else {
             // Member auto-discover: fetch candidate ZWRL1 blobs from discovery backends.
+            // Disconnect-triggered lookups (`force = true`) remain rate-limited by
+            // `RELAY_LIST_LOOKUP_COOLDOWN` to prevent lookup storms during total outages.
             if self.relay_list_lookup_in_flight {
                 return;
             }
-            let due = force
-                || self
-                    .last_relay_list_lookup
-                    .is_none_or(|t| now.duration_since(t) >= RELAY_LIST_LOOKUP_INTERVAL);
+            let min_interval = if force {
+                RELAY_LIST_LOOKUP_COOLDOWN
+            } else {
+                RELAY_LIST_LOOKUP_INTERVAL
+            };
+            let due = self
+                .last_relay_list_lookup
+                .is_none_or(|t| now.duration_since(t) >= min_interval);
             if !due {
                 return;
             }
