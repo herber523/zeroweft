@@ -29,12 +29,11 @@ use zeroweft_core::{
     RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist,
     SignedEpochKey,
 };
-use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
+use zeroweft_tun::{extract_dst_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 
-use crate::acl::allow_packet;
 use crate::cache::{EndpointCache, EnrollClaim};
 use crate::discovery::{Discovery, NoDiscovery, PeerAnnouncement};
-use crate::peer::{PeerSpec, PeerTable};
+use crate::peer::{allow_inbound_packet, local_mesh_ips, PeerSpec, PeerTable};
 use crate::relay::RelayClient;
 use crate::stun::{is_stun_response, parse_binding_response, parse_stun_tx_id};
 use crate::telemetry::{PathKind, PeerSnapshot, TunnelStatusSnapshot};
@@ -185,6 +184,8 @@ pub struct TunnelConfig {
     pub event_log_path: Option<PathBuf>,
     pub cookie_load_threshold: usize,
     pub accept_routes: bool,
+    pub advertise_exit_node: bool,
+    pub exit_node: Option<NodeId>,
     pub allow_loopback_candidates: bool,
     /// Enable the built-in Split-DNS (`*.zw.internal`) UDP responder.
     pub dns_enabled: bool,
@@ -225,6 +226,8 @@ impl TunnelConfig {
             event_log_path: None,
             cookie_load_threshold: DEFAULT_COOKIE_LOAD_THRESHOLD,
             accept_routes: false,
+            advertise_exit_node: false,
+            exit_node: None,
             allow_loopback_candidates: false,
             dns_enabled: false,
             dns_listen: None,
@@ -418,6 +421,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) roster_verifier: Option<RosterVerifier>,
     pub(super) latest_roster: Option<(RosterMeta, Vec<RosterPage>)>,
     pub(super) route_manager: Option<crate::routes::RouteManager>,
+    pub(super) local_allowed_dst: Vec<ipnet::IpNet>,
+    pub(super) advertise_exit_node: bool,
+    pub(super) exit_node: Option<NodeId>,
     pub(super) cookie_guard: CookieGuard,
     pub(super) cookie_load_threshold: usize,
     /// Reusable TX send queue scratch buffer to avoid per-packet `Vec` allocations.
@@ -481,6 +487,8 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
 
         let mut peers =
             PeerTable::new_with_options(&config.identity, config.peers, config.accept_routes);
+        peers.set_exit_node(config.exit_node);
+        let local_allowed_dst = local_mesh_ips(&config.identity.node_id());
 
         let mut roster_verifier =
             config
@@ -636,6 +644,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             roster_verifier,
             latest_roster,
             route_manager: None,
+            local_allowed_dst,
+            advertise_exit_node: config.advertise_exit_node,
+            exit_node: config.exit_node,
             cookie_guard: CookieGuard::new(&mut OsRng, 0),
             cookie_load_threshold: config.cookie_load_threshold,
             tx_scratch: Vec::with_capacity(IO_BATCH_SIZE),
@@ -862,6 +873,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
     /// Called only on control-plane state changes (handshake, rekey, endpoint change, revoke, roster sync).
     pub(super) fn rebuild_tx_fast_table(&self) {
         let mut tx_entries = Vec::new();
+        let mut exit_index = None;
         let mut rx_entries = HashMap::new();
         for node_id in self.peers.peer_ids() {
             if self.is_revoked(&node_id) {
@@ -873,7 +885,11 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             let Some(endpoint) = peer.endpoint else {
                 continue;
             };
+            let is_exit_peer = self.exit_node == Some(node_id);
             if let Some(tx) = peer.engine.tx_handle() {
+                if is_exit_peer {
+                    exit_index = Some(tx_entries.len());
+                }
                 tx_entries.push(tx_fast::TxFastEntry {
                     allowed_ips: peer.allowed_ips.clone(),
                     endpoint,
@@ -890,6 +906,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         expected_endpoint: endpoint,
                         allowed_ips: peer.allowed_ips.clone(),
                         acl_rules: peer.acl_rules.clone(),
+                        local_allowed_dst: self.local_allowed_dst.clone(),
+                        is_exit_peer,
+                        advertise_exit_node: self.advertise_exit_node,
                         rx,
                         rx_bytes: Arc::clone(&peer.fast_rx_bytes),
                         rx_packets: Arc::clone(&peer.fast_rx_packets),
@@ -900,7 +919,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
         let _ = self
             .tx_fast_tx
-            .send(Arc::new(tx_fast::TxFastTable::from_entries(tx_entries)));
+            .send(Arc::new(tx_fast::TxFastTable::from_entries(
+                tx_entries, exit_index,
+            )));
         let _ = self
             .rx_fast_tx
             .send(Arc::new(rx_fast::RxFastTable::from_entries(rx_entries)));
@@ -1403,9 +1424,16 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
+                let is_exit_peer = self.exit_node == Some(node_id);
                 let allowed = self.peers.get(&node_id).is_some_and(|p| {
-                    extract_src_ip(&plaintext).is_some_and(|src_ip| p.allows_ip(src_ip))
-                        && allow_packet(&p.acl_rules, &plaintext)
+                    allow_inbound_packet(
+                        &p.allowed_ips,
+                        &p.acl_rules,
+                        &self.local_allowed_dst,
+                        is_exit_peer,
+                        self.advertise_exit_node,
+                        &plaintext,
+                    )
                 });
                 if allowed {
                     if self.defer_tun_writes {

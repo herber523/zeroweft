@@ -7,10 +7,10 @@ use rand_core::OsRng;
 use zeroweft_core::{
     HandshakeChunk, NodeId, PacketType, ReceiveEvent, PEER_RELAY_HEADER_LEN, PEER_RELAY_TAG_LEN,
 };
-use zeroweft_tun::{extract_src_ip, AsyncTun};
+use zeroweft_tun::AsyncTun;
 
-use crate::acl::allow_packet;
 use crate::discovery::Discovery;
+use crate::peer::allow_inbound_packet;
 use crate::relay::RelayClient;
 use crate::util::short_node_id;
 
@@ -295,9 +295,16 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
 
         match outcome.event {
             ReceiveEvent::Data(plaintext) => {
+                let is_exit_peer = self.exit_node == Some(peer_id);
                 let allowed = self.peers.get(&peer_id).is_some_and(|p| {
-                    extract_src_ip(&plaintext).is_some_and(|src_ip| p.allows_ip(src_ip))
-                        && allow_packet(&p.acl_rules, &plaintext)
+                    allow_inbound_packet(
+                        &p.allowed_ips,
+                        &p.acl_rules,
+                        &self.local_allowed_dst,
+                        is_exit_peer,
+                        self.advertise_exit_node,
+                        &plaintext,
+                    )
                 });
                 if allowed {
                     if let Err(e) = self.tun.write_packet(&plaintext).await {

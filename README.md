@@ -188,6 +188,25 @@ zw epoch apply    # each non-revoked member: verify bundle, update config, then 
 
 The bundle is gossiped to non-revoked members only, and the discovery switch takes effect on restart. See [SPEC.md](SPEC.md) §10.
 
+### Opt-in exit node (IPv4-only)
+
+Exit-node forwarding is strictly opt-in on both gateway and client:
+
+```sh
+# On a Linux gateway node (requires root / CAP_NET_ADMIN + iptables):
+zw up --advertise-exit-node
+
+# On a Linux or macOS client (peer name or 64-char hex NodeID):
+zw up --exit-node my-vps
+```
+
+Equivalent `[interface]` keys in `node.toml`: `advertise_exit_node = true` and `exit_node = "my-vps"`.
+
+- **IPv4-only scope:** Exit routing and Linux `iptables` MASQUERADE cover IPv4 only. Public IPv6 client traffic currently bypasses the exit node directly and is dropped by exit servers.
+- **Fail-closed setup & loop prevention:** Linux uses `fwmark 0x5A570` / table `51877` with `table main suppress_prefixlength 0` and refuses to start if `SO_MARK`, gateway lookup, or route/NAT setup fails. macOS requires a static `endpoint` on the selected exit `[[peer]]` before installing `0.0.0.0/1` + `128.0.0.0/1`.
+- **Auxiliary pinning:** Configured `relay_url` and `nostr_relays` hosts are resolved once at startup and pinned as `/32` routes via the original gateway (DHT/STUN hosts are not pinned).
+- **Anti-pivot boundaries:** Exit servers only accept packets destined for their own mesh IP(s) or public IPv4 (blocking LAN, loopback, cloud metadata `169.254.169.254`, and other peers' CGNAT IPs); exit clients only accept exit-peer return traffic destined for their own mesh IP(s). See [SPEC.md](SPEC.md) §11 and [THREAT_MODEL.md](THREAT_MODEL.md).
+
 ## Upgrading
 
 Upgrade the whole network together. Some changes are deliberately

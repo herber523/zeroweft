@@ -499,3 +499,34 @@ Offset  Size  Field
   a revoked member who cached endpoints can still attempt handshakes, and
   only the signed blocklist (plus tearing down live sessions) stops those.
   Revoke first, then rotate, then restart members onto the new epoch.
+
+## 11. Opt-In Exit Node Routing & Anti-Pivot Invariants (IPv4-Only)
+
+- **Explicit local opt-in only:** Remote Roster v2 gossip MUST still reject
+  default and split-default prefixes (`prefix_len < 2`, including
+  `0.0.0.0/0`, `0.0.0.0/1`, `128.0.0.0/1`, `::/0`, `::/1`, `8000::/1`).
+  Default public-IPv4 fallback routing applies only to the locally configured
+  `exit_node` peer (`PeerTable::route_by_dst_ip` and `TxFastTable::lookup`).
+- **IPv4-only scope:** Only globally routable IPv4 addresses
+  (`is_public_ipv4`) participate in exit routing and Linux NAT masquerading;
+  public IPv6 traffic bypasses the exit node on clients and is rejected by
+  exit servers.
+- **Bidirectional anti-pivot (`allow_inbound_packet`):**
+  - *Exit client (`is_exit_peer = true`):* public IPv4 source IPs are
+    accepted only when the destination matches `local_allowed_dst` (the
+    client's own mesh IP(s)), blocking reverse-pivots to client LAN,
+    loopback, or link-local/metadata addresses.
+  - *Exit server (`advertise_exit_node = true`):* source IPs remain strictly
+    anti-spoofed against peer `allowed_ips`, and destinations MUST match
+    either `local_allowed_dst` (server's own mesh IP(s)) or
+    `is_public_ipv4(dst)`. RFC1918 LAN, loopback, link-local/metadata
+    (`169.254.169.254`), other peers' CGNAT IPs, and public IPv6 are dropped.
+  - Peer ACL rules remain enforced on both sides.
+- **Fail-closed OS routes:** Linux exit clients use `fwmark 0x5A570` / table
+  `51877` with `table main suppress_prefixlength 0`, pin the exit endpoint and
+  startup-resolved relay/Nostr IPv4 hosts as `/32` routes in `main`, and
+  abort startup if `SO_MARK`, default-gateway lookup, or route installation
+  fails. macOS requires a static exit endpoint IP before installing
+  `0.0.0.0/1` and `128.0.0.0/1`. Any partial routes, NAT rules, or
+  `net.ipv4.ip_forward` changes (only when changed from `0`) are rolled back
+  on failure and cleaned up on `Drop`.
