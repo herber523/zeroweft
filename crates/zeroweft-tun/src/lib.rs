@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use ipnet::IpNet;
 use tokio::sync::{mpsc, Mutex};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 /// Default tunnel MTU (matches IPv6 minimum MTU to avoid outer fragmentation).
@@ -137,7 +138,9 @@ pub trait AsyncTun: Send + Sync {
     }
 }
 
-/// Real OS TUN interface backed by `tun-rs`.
+/// Real OS TUN interface backed by `tun-rs`. Desktop only: mobile platforms
+/// hand over a configured fd instead (the Android JNI crate owns that type).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct RealTun {
     device: AsyncDevice,
     #[cfg(target_os = "linux")]
@@ -146,6 +149,7 @@ pub struct RealTun {
     gro_table: Mutex<tun_rs::GROTable>,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl RealTun {
     /// Creates and configures a new async TUN interface using `tun-rs`.
     ///
@@ -254,6 +258,7 @@ impl RealTun {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl AsyncTun for RealTun {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(target_os = "linux")]

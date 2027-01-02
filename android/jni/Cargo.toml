@@ -1,0 +1,26 @@
+[package]
+name = "zeroweft-jni"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zeroweft-core = { path = "../../crates/zeroweft-core" }
+zeroweft-net = { path = "../../crates/zeroweft-net" }
+zeroweft-tun = { path = "../../crates/zeroweft-tun" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "fs"] }
+libc = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+ipnet = "2.10"
+rand = "0.8"
+blake3 = { version = "1.5", features = ["pure"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
