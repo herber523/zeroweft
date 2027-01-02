@@ -630,18 +630,33 @@ impl Discovery for DhtDiscovery {
                 "sealed relay list exceeds MAX_SEALED_RELAY_LIST_LEN",
             ));
         }
+        let dht_seq = i64::try_from(seq).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("relay list seq {seq} exceeds i64::MAX"),
+            )
+        })?;
         let secret = identity.ed25519_secret_bytes();
         let encoded = sealed.to_vec();
         let dht = self.dht.clone();
 
         let job = tokio::task::spawn_blocking(move || {
             let signing_key = SigningKey::from_bytes(&secret);
-            let item =
-                MutableItem::new(signing_key, &encoded, seq as i64, Some(RELAY_LIST_DHT_SALT));
-            let _ = dht.put_mutable(item, None);
+            let item = MutableItem::new(signing_key, &encoded, dht_seq, Some(RELAY_LIST_DHT_SALT));
+            dht.put_mutable(item, None)
+                .map(|_| ())
+                .map_err(|e| io::Error::other(format!("dht put_mutable failed: {e}")))
         });
-        let _ = tokio::time::timeout(self.timeout, job).await;
-        Ok(())
+        match tokio::time::timeout(self.timeout, job).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(io::Error::other(format!(
+                "dht publish_relay_list task failed: {join_err}"
+            ))),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("dht publish_relay_list timed out after {:?}", self.timeout),
+            )),
+        }
     }
 
     async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
@@ -768,14 +783,19 @@ fn build_nostr_event(
     }))
 }
 
-async fn publish_one_relay(relay_url: String, event_msg: String, timeout: Duration) {
+async fn publish_one_relay(
+    relay_url: String,
+    event_msg: String,
+    timeout: Duration,
+) -> io::Result<()> {
+    let url_for_err = relay_url.clone();
     let fut = async move {
-        let Ok((mut ws, _)) = connect_async(&relay_url).await else {
-            return;
-        };
-        if ws.send(Message::Text(event_msg.into())).await.is_err() {
-            return;
-        }
+        let (mut ws, _) = connect_async(&relay_url)
+            .await
+            .map_err(|e| io::Error::other(format!("nostr connect {relay_url} failed: {e}")))?;
+        ws.send(Message::Text(event_msg.into()))
+            .await
+            .map_err(|e| io::Error::other(format!("nostr send {relay_url} failed: {e}")))?;
         // Check relay OK response so NIP-01 rejections are never silent.
         if let Some(Ok(Message::Text(text))) = ws.next().await {
             if let Ok(arr) = serde_json::from_str::<Value>(&text) {
@@ -785,12 +805,37 @@ async fn publish_one_relay(relay_url: String, event_msg: String, timeout: Durati
                     let id = arr.get(1).and_then(Value::as_str).unwrap_or("?");
                     let reason = arr.get(3).and_then(Value::as_str).unwrap_or("rejected");
                     tracing::warn!(%relay_url, %id, %reason, "nostr relay rejected event");
+                    let _ = ws.send(Message::Close(None)).await;
+                    return Err(io::Error::other(format!(
+                        "nostr relay {relay_url} rejected event {id}: {reason}"
+                    )));
                 }
             }
         }
         let _ = ws.send(Message::Close(None)).await;
+        Ok(())
     };
-    let _ = tokio::time::timeout(timeout, fut).await;
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("nostr publish to {url_for_err} timed out after {timeout:?}"),
+        )
+    })?
+}
+
+fn aggregate_publish_results(results: Vec<io::Result<()>>, fallback_msg: &str) -> io::Result<()> {
+    let mut succeeded = 0usize;
+    let mut last_err = None;
+    for res in results {
+        match res {
+            Ok(()) => succeeded += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if succeeded == 0 {
+        return Err(last_err.unwrap_or_else(|| io::Error::other(fallback_msg)));
+    }
+    Ok(())
 }
 
 async fn lookup_one_relay(
@@ -1002,8 +1047,8 @@ impl Discovery for NostrDiscovery {
             .iter()
             .cloned()
             .map(|url| publish_one_relay(url, msg.clone(), self.timeout));
-        join_all(futs).await;
-        Ok(())
+        let results = join_all(futs).await;
+        aggregate_publish_results(results, "all nostr relays failed to publish relay list")
     }
 
     async fn lookup(&self, node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
@@ -1048,8 +1093,8 @@ impl Discovery for NostrDiscovery {
             .iter()
             .cloned()
             .map(|url| publish_one_relay(url, msg.clone(), self.timeout));
-        join_all(futs).await;
-        Ok(())
+        let results = join_all(futs).await;
+        aggregate_publish_results(results, "all nostr relays failed to publish relay list")
     }
 
     async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
@@ -1171,8 +1216,8 @@ impl Discovery for MultiDiscovery {
             .backends
             .iter()
             .map(|b| b.publish_boxed(identity, announcement));
-        join_all(futs).await;
-        Ok(())
+        let results = join_all(futs).await;
+        aggregate_publish_results(results, "all nostr relays failed to publish relay list")
     }
 
     async fn lookup(&self, node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
@@ -1193,12 +1238,18 @@ impl Discovery for MultiDiscovery {
         sealed: &[u8],
         seq: u64,
     ) -> io::Result<()> {
+        if self.backends.is_empty() {
+            return Ok(());
+        }
         let futs = self
             .backends
             .iter()
             .map(|b| b.publish_relay_list_boxed(identity, sealed, seq));
-        join_all(futs).await;
-        Ok(())
+        let results = join_all(futs).await;
+        aggregate_publish_results(
+            results,
+            "all discovery backends failed to publish relay list",
+        )
     }
 
     async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
@@ -1212,5 +1263,208 @@ impl Discovery for MultiDiscovery {
             .filter_map(Result::ok)
             .flatten()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::OsRng;
+
+    #[derive(Clone, Copy)]
+    struct FailingRelayPublish;
+
+    impl Discovery for FailingRelayPublish {
+        async fn publish(
+            &self,
+            _identity: &Identity,
+            _announcement: &PeerAnnouncement,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn lookup(&self, _node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
+            Ok(None)
+        }
+
+        async fn publish_relay_list(
+            &self,
+            _identity: &Identity,
+            _sealed: &[u8],
+            _seq: u64,
+        ) -> io::Result<()> {
+            Err(io::Error::other("simulated backend failure"))
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_discovery_publish_relay_list_fails_when_all_backends_fail() {
+        let admin = Identity::generate(&mut OsRng);
+
+        // Empty MultiDiscovery is a no-op Ok(()).
+        let empty = MultiDiscovery::new();
+        assert!(empty
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_ok());
+
+        // Non-empty where every backend fails returns Err.
+        let all_fail = MultiDiscovery::new()
+            .with(FailingRelayPublish)
+            .with(FailingRelayPublish);
+        assert!(all_fail
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_err());
+
+        // If at least one backend succeeds, returns Ok(()).
+        let partial_ok = MultiDiscovery::new()
+            .with(FailingRelayPublish)
+            .with(MockDiscovery::new());
+        assert!(partial_ok
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn nostr_publish_one_relay_propagates_connect_and_rejection_errors() {
+        // Closed local port -> connect error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = publish_one_relay(
+            format!("ws://{closed_addr}"),
+            r#"["EVENT",{}]"#.to_string(),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Mock WS server that replies with NIP-01 ["OK", id, false, reason].
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reject_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Text(
+                    r#"["OK","deadbeef",false,"blocked: policy"]"#.into(),
+                ))
+                .await;
+            let _ = ws.close(None).await;
+        });
+        let err = publish_one_relay(
+            format!("ws://{reject_addr}"),
+            r#"["EVENT",{"id":"deadbeef"}]"#.to_string(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("blocked: policy"));
+
+        // Mock WS server that replies with NIP-01 ["OK", id, true, ""].
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Text(r#"["OK","deadbeef",true,""]"#.into()))
+                .await;
+            let _ = ws.close(None).await;
+        });
+        let ok_res = publish_one_relay(
+            format!("ws://{ok_addr}"),
+            r#"["EVENT",{"id":"deadbeef"}]"#.to_string(),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(ok_res.is_ok());
+
+        // NostrDiscovery::publish_relay_list succeeds when >= 1 relay accepts and fails when 0 do.
+        let admin = Identity::generate(&mut OsRng);
+        let secret = [0x42u8; 32];
+        let fail_nostr = NostrDiscovery::new(vec![format!("ws://{closed_addr}")])
+            .with_network_secret(secret)
+            .with_timeout(Duration::from_secs(2));
+        assert!(fail_nostr
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_err());
+
+        // Mock WS server for NostrDiscovery partial success.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr2 = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Text(r#"["OK","abc",true,""]"#.into()))
+                .await;
+            let _ = ws.close(None).await;
+        });
+        let partial_nostr = NostrDiscovery::new(vec![
+            format!("ws://{closed_addr}"),
+            format!("ws://{ok_addr2}"),
+        ])
+        .with_network_secret(secret)
+        .with_timeout(Duration::from_secs(2));
+        assert!(partial_nostr
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn nostr_publish_one_relay_propagates_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = publish_one_relay(
+            format!("ws://{addr}"),
+            r#"["EVENT",{}]"#.to_string(),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn aggregate_publish_results_semantics() {
+        assert!(aggregate_publish_results(vec![Ok(())], "none").is_ok());
+        assert!(
+            aggregate_publish_results(vec![Err(io::Error::other("fail")), Ok(())], "none").is_ok()
+        );
+        let err = aggregate_publish_results(
+            vec![
+                Err(io::Error::other("first")),
+                Err(io::Error::other("second")),
+            ],
+            "none",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("second"));
+        assert!(aggregate_publish_results(Vec::new(), "no backends").is_err());
+    }
+
+    #[tokio::test]
+    async fn dht_publish_relay_list_rejects_seq_overflow() {
+        let Ok(dht) = DhtDiscovery::new() else {
+            return;
+        };
+        let admin = Identity::generate(&mut OsRng);
+        let err = dht
+            .publish_relay_list(&admin, b"ZWRL1test", (i64::MAX as u64) + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

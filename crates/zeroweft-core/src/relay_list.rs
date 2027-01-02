@@ -38,6 +38,10 @@ pub const MAX_RELAY_URLS: usize = 4;
 /// Maximum encoded size of a sealed `ZWRL1` envelope (fits inside BEP-44's 1000 B limit).
 pub const MAX_SEALED_RELAY_LIST_LEN: usize = 950;
 
+/// Maximum clock skew allowed for a relay list's `issued_at` timestamp in the future
+/// (matching the ±300s tolerance used for certs and claims in `SPEC.md`).
+pub const MAX_RELAY_LIST_FUTURE_SKEW_SECS: u64 = 300;
+
 const SEALED_NONCE_LEN: usize = 12;
 const SEALED_TAG_LEN: usize = 16;
 const ADMIN_SIG_LEN: usize = 64;
@@ -286,6 +290,25 @@ pub fn open_relay_list(
     Ok(list)
 }
 
+/// Decrypts, verifies, and checks that `issued_at` does not exceed
+/// `now_secs + MAX_RELAY_LIST_FUTURE_SKEW_SECS`.
+pub fn open_relay_list_at(
+    sealed: &[u8],
+    network_secret: &[u8; 32],
+    admin_id: &NodeId,
+    now_secs: u64,
+) -> Result<SignedRelayList, String> {
+    let list = open_relay_list(sealed, network_secret, admin_id)?;
+    if list.issued_at > now_secs.saturating_add(MAX_RELAY_LIST_FUTURE_SKEW_SECS) {
+        return Err(format!(
+            "relay list issued_at {} exceeds future skew ceiling {}",
+            list.issued_at,
+            now_secs.saturating_add(MAX_RELAY_LIST_FUTURE_SKEW_SECS)
+        ));
+    }
+    Ok(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +402,32 @@ mod tests {
             .collect();
         let huge = SignedRelayList::sign(&admin, 2, 100, huge_urls).unwrap();
         assert!(seal_relay_list(&huge, &secret).is_err());
+    }
+
+    #[test]
+    fn open_relay_list_at_enforces_future_issued_at_ceiling() {
+        let admin = Identity::generate(&mut OsRng);
+        let secret = [0x55u8; 32];
+        let now = 1_700_000_000u64;
+
+        let at_ceiling = SignedRelayList::sign(
+            &admin,
+            1,
+            now + MAX_RELAY_LIST_FUTURE_SKEW_SECS,
+            vec!["wss://relay.example.com".to_string()],
+        )
+        .unwrap();
+        let sealed_ok = seal_relay_list(&at_ceiling, &secret).unwrap();
+        assert!(open_relay_list_at(&sealed_ok, &secret, &admin.node_id(), now).is_ok());
+
+        let too_far = SignedRelayList::sign(
+            &admin,
+            2,
+            now + MAX_RELAY_LIST_FUTURE_SKEW_SECS + 1,
+            vec!["wss://relay.example.com".to_string()],
+        )
+        .unwrap();
+        let sealed_bad = seal_relay_list(&too_far, &secret).unwrap();
+        assert!(open_relay_list_at(&sealed_bad, &secret, &admin.node_id(), now).is_err());
     }
 }

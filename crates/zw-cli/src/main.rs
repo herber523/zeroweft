@@ -13,7 +13,8 @@ use std::process;
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
-    BlocklistAction, CertAction, EpochAction, HostsAction, PartyAction, RosterAction, ServiceAction,
+    BlocklistAction, CertAction, EpochAction, HostsAction, PartyAction, RelayAction, RosterAction,
+    ServiceAction,
 };
 
 #[derive(Parser)]
@@ -152,10 +153,12 @@ enum Commands {
         #[command(subcommand)]
         action: PartyAction,
     },
-    /// Run a zero-knowledge WebSocket blind relay server keyed by 32-byte NodeID
+    /// Run a zero-knowledge WebSocket blind relay server, or publish a signed relay list
     Relay {
         #[arg(short, long, default_value = "0.0.0.0:51878")]
         listen: String,
+        #[command(subcommand)]
+        action: Option<RelayAction>,
     },
     /// Rotate or apply the network secret (epoch key rotation)
     Epoch {
@@ -239,7 +242,19 @@ async fn main() {
             config,
         } => commands::cmd_share(target, port, config).await,
         Commands::Party { action } => commands::cmd_party(action).await,
-        Commands::Relay { listen } => commands::runtime::cmd_relay(listen).await,
+        Commands::Relay { listen, action } => match action {
+            Some(RelayAction::Publish {
+                admin_key,
+                config,
+                relay_urls,
+                retire,
+                seq,
+            }) => {
+                commands::runtime::cmd_relay_publish(admin_key, config, relay_urls, retire, seq)
+                    .await
+            }
+            None => commands::runtime::cmd_relay(listen).await,
+        },
         Commands::Epoch { action } => commands::admin::cmd_epoch(action),
         Commands::Blocklist { action } => commands::admin::cmd_blocklist(action),
         Commands::Cert { action } => commands::admin::cmd_cert(action),

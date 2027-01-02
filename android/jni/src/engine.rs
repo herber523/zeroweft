@@ -201,6 +201,7 @@ pub fn start(state_json: &str, cache_dir: &Path, tun_fd: i32) -> Result<String, 
             };
             let mut cfg = TunnelConfig::new(identity, vec![admin_peer]);
             cfg.admin_pubkey = Some(admin_id);
+            cfg.network_secret = Some(*secret);
             cfg.node_cert = Some(cert);
             cfg.delegation = Some(delegation);
             cfg.enable_stun = true;

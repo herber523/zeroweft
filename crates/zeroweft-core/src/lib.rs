@@ -37,9 +37,9 @@ pub use enroll::{
 pub use epoch::{EpochError, SignedEpochKey, EPOCH_GOSSIP_MAGIC, SIGNED_EPOCH_KEY_LEN};
 pub use reassembler::ChunkReassembler;
 pub use relay_list::{
-    open_relay_list, seal_relay_list, validate_and_dedup_relay_urls, SignedRelayList,
-    MAX_RELAY_URLS, MAX_SEALED_RELAY_LIST_LEN, RELAY_LIST_AEAD_CONTEXT, RELAY_LIST_DOMAIN,
-    RELAY_LIST_MAGIC,
+    open_relay_list, open_relay_list_at, seal_relay_list, validate_and_dedup_relay_urls,
+    SignedRelayList, MAX_RELAY_LIST_FUTURE_SKEW_SECS, MAX_RELAY_URLS, MAX_SEALED_RELAY_LIST_LEN,
+    RELAY_LIST_AEAD_CONTEXT, RELAY_LIST_DOMAIN, RELAY_LIST_MAGIC,
 };
 pub use replay::ReplayWindow;
 pub use roster::{

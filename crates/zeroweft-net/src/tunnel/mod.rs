@@ -148,6 +148,12 @@ pub(super) enum MaintEvent {
         client: Option<RelayClient>,
         url: String,
     },
+    RelayListPublished {
+        ok: bool,
+        seq: u64,
+        relay_urls: Vec<String>,
+        err: Option<String>,
+    },
     RelayListFound {
         blobs: Vec<Vec<u8>>,
     },
@@ -431,6 +437,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) relay_cache_path: Option<PathBuf>,
     pub(super) network_secret: Option<[u8; 32]>,
     pub(super) last_relay_list_publish: Option<Instant>,
+    pub(super) relay_list_publish_retry_at: Option<Instant>,
+    pub(super) relay_list_publish_in_flight: bool,
+    pub(super) relay_list_initial_lookup_done: bool,
     pub(super) last_relay_list_lookup: Option<Instant>,
     pub(super) relay_list_lookup_in_flight: bool,
     pub(super) last_relay_reconnect: Option<Instant>,
@@ -611,13 +620,16 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             std::mem::take(&mut config.relay_urls),
         );
         let mut relay_list_seq = 0u64;
-        if let Some(ref cache_path) = config.relay_cache_path {
-            if let Some(cached) = crate::cache::RelayListCache::load(cache_path) {
+        if let (Some(ref cache_path), Some(admin_id), Some(secret)) = (
+            &config.relay_cache_path,
+            config.admin_pubkey,
+            config.network_secret,
+        ) {
+            let expected_scope = crate::cache::relay_cache_scope_id(&admin_id, &secret);
+            if let Some(cached) = crate::cache::RelayListCache::load(cache_path, &expected_scope) {
                 if cached.seq > 0 {
                     relay_list_seq = cached.seq;
-                    let is_member = config
-                        .admin_pubkey
-                        .is_some_and(|admin| admin != config.identity.node_id());
+                    let is_member = admin_id != config.identity.node_id();
                     if is_member {
                         relay_urls = cached.relay_urls;
                     }
@@ -690,6 +702,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             relay_cache_path: config.relay_cache_path,
             network_secret: config.network_secret,
             last_relay_list_publish: None,
+            relay_list_publish_retry_at: None,
+            relay_list_publish_in_flight: false,
+            relay_list_initial_lookup_done: relay_list_seq > 0,
             last_relay_list_lookup: None,
             relay_list_lookup_in_flight: false,
             last_relay_reconnect: None,
@@ -1107,7 +1122,13 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             for offset in 0..self.relay_urls.len() {
                 let idx = (start_idx + offset) % self.relay_urls.len();
                 let url = self.relay_urls[idx].clone();
-                if let Ok(client) = RelayClient::connect(&url, &self.identity).await {
+                if let Ok(client) = maintenance::connect_relay_with_timeout(
+                    &url,
+                    &self.identity,
+                    maintenance::RELAY_CONNECT_TIMEOUT,
+                )
+                .await
+                {
                     self.relay = Some(client);
                     self.active_relay_url = Some(url);
                     self.relay_index = (idx + 1) % self.relay_urls.len();
@@ -2454,10 +2475,13 @@ mod tests {
             assert_eq!(t.relay_urls, vec!["wss://persisted.example.com"]);
         }
 
-        // 3. Admin restart with high cached seq stays strictly monotonic.
-        let future_seq = crate::util::unix_now_secs() + 3600;
+        // 3. Admin restart with cached seq uses monotonic counter (seq + 1),
+        //    decoupled from wall clock, and only advances after publish succeeds.
+        let scope_id = crate::cache::relay_cache_scope_id(&admin.node_id(), &secret);
+        let initial_seq = 5u64;
         crate::cache::RelayListCache {
-            seq: future_seq,
+            scope_id: scope_id.clone(),
+            seq: initial_seq,
             relay_urls: vec!["wss://admin.example.com".to_string()],
         }
         .save(&cache_path)
@@ -2471,14 +2495,137 @@ mod tests {
             cfg.relay_urls = vec!["wss://admin.example.com".to_string()];
             cfg.relay_cache_path = Some(cache_path.clone());
             let mut t = Tunnel::new(tun, sock, cfg);
-            assert_eq!(t.relay_list_seq, future_seq);
+            assert_eq!(t.relay_list_seq, initial_seq);
+
+            // Empty relay_urls must NOT auto-publish from `zw up`.
+            let saved_urls = std::mem::take(&mut t.relay_urls);
             t.maybe_sync_relay_list(Instant::now(), true);
-            assert_eq!(t.relay_list_seq, future_seq + 1);
-            let saved = crate::cache::RelayListCache::load(&cache_path).unwrap();
-            assert_eq!(saved.seq, future_seq + 1);
+            assert!(!t.relay_list_publish_in_flight);
+            assert_eq!(t.relay_list_seq, initial_seq);
+            t.relay_urls = saved_urls;
+
+            // Non-empty publish does not advance seq until backend reports Ok.
+            t.maybe_sync_relay_list(Instant::now(), true);
+            assert!(t.relay_list_publish_in_flight);
+            assert_eq!(t.relay_list_seq, initial_seq);
+
+            // Total backend failure leaves seq unchanged, does not set last_relay_list_publish
+            // to the full 15m window, and schedules a short retry backoff.
+            t.handle_maint_event(MaintEvent::RelayListPublished {
+                ok: false,
+                seq: initial_seq + 1,
+                relay_urls: vec!["wss://admin.example.com".to_string()],
+                err: Some("all backends failed".to_string()),
+            })
+            .await;
+            assert!(!t.relay_list_publish_in_flight);
+            assert_eq!(t.relay_list_seq, initial_seq);
+            assert!(t.last_relay_list_publish.is_none());
+            assert!(t.relay_list_publish_retry_at.is_some());
+
+            // Non-forced sync during backoff window does not retry yet.
+            t.maybe_sync_relay_list(Instant::now(), false);
+            assert!(!t.relay_list_publish_in_flight);
+
+            // Backend success advances and persists monotonic seq + 1, sets
+            // last_relay_list_publish, and clears retry backoff.
+            t.handle_maint_event(MaintEvent::RelayListPublished {
+                ok: true,
+                seq: initial_seq + 1,
+                relay_urls: vec!["wss://admin.example.com".to_string()],
+                err: None,
+            })
+            .await;
+            assert_eq!(t.relay_list_seq, initial_seq + 1);
+            assert!(t.last_relay_list_publish.is_some());
+            assert!(t.relay_list_publish_retry_at.is_none());
+            let saved = crate::cache::RelayListCache::load(&cache_path, &scope_id).unwrap();
+            assert_eq!(saved.seq, initial_seq + 1);
+        }
+
+        // 3b. Fresh admin with no cached seq performs an initial lookup before publishing
+        //     so it cannot regress below a higher live seq on DHT/Nostr.
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _h) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(admin.clone(), Vec::new());
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.network_secret = Some(secret);
+            cfg.relay_urls = vec!["wss://admin.example.com".to_string()];
+            let mut t = Tunnel::new(tun, sock, cfg);
+            assert_eq!(t.relay_list_seq, 0);
+            assert!(!t.relay_list_initial_lookup_done);
+
+            t.maybe_sync_relay_list(Instant::now(), true);
+            assert!(!t.relay_list_publish_in_flight);
+            assert!(t.relay_list_lookup_in_flight);
+
+            let live_list = zeroweft_core::SignedRelayList::sign(
+                &admin,
+                1_760_000_000,
+                crate::util::unix_now_secs(),
+                vec!["wss://old.example.com".to_string()],
+            )
+            .unwrap();
+            t.handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&live_list, &secret).unwrap()],
+            })
+            .await;
+            assert!(t.relay_list_initial_lookup_done);
+            assert_eq!(t.relay_list_seq, 1_760_000_000);
+            // Admin keeps its own configured relay_urls.
+            assert_eq!(t.relay_urls, vec!["wss://admin.example.com".to_string()]);
+        }
+
+        // 4. Future issued_at beyond +300s is rejected by member acceptance.
+        {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun, _h) = MockTun::pair(4);
+            let mut cfg = TunnelConfig::new(Identity::generate(&mut OsRng), Vec::new());
+            cfg.admin_pubkey = Some(admin.node_id());
+            cfg.network_secret = Some(secret);
+            let mut t = Tunnel::new(tun, sock, cfg);
+            let future_issued_at =
+                crate::util::unix_now_secs() + zeroweft_core::MAX_RELAY_LIST_FUTURE_SKEW_SECS + 60;
+            let future_list = zeroweft_core::SignedRelayList::sign(
+                &admin,
+                999,
+                future_issued_at,
+                vec!["wss://future.example.com".to_string()],
+            )
+            .unwrap();
+            t.handle_maint_event(MaintEvent::RelayListFound {
+                blobs: vec![zeroweft_core::seal_relay_list(&future_list, &secret).unwrap()],
+            })
+            .await;
+            assert_eq!(t.relay_list_seq, 0);
+            assert!(t.relay_urls.is_empty());
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connect_relay_with_timeout_times_out_on_blackhole() {
+        // Bind a TCP listener that accepts nothing (or holds the socket open without WS reply).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            // Intentionally never respond to WebSocket upgrade.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let id = Identity::generate(&mut OsRng);
+        let url = format!("ws://{addr}");
+        let start = Instant::now();
+        let res =
+            maintenance::connect_relay_with_timeout(&url, &id, Duration::from_millis(120)).await;
+        match res {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+            Ok(_) => panic!("expected blackhole relay connect to time out"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[cfg(unix)]

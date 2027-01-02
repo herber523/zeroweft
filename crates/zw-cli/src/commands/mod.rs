@@ -21,6 +21,27 @@ pub(crate) use zeroweft_core::{
 pub(crate) const ENROLL_TTL_SECS: u16 = 900;
 
 #[derive(Subcommand)]
+pub enum RelayAction {
+    /// Sign, seal, and publish a ZWRL1 relay list using an offline admin private key
+    Publish {
+        /// Path to file containing the admin Ed25519 private key (or `-` for stdin)
+        #[arg(long)]
+        admin_key: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Relay WebSocket URL(s) to publish (may be repeated; max 4)
+        #[arg(long = "relay-url")]
+        relay_urls: Vec<String>,
+        /// Explicitly publish an empty relay list (count = 0) to retire all relays
+        #[arg(long)]
+        retire: bool,
+        /// Explicit sequence number (>= 1); defaults to max(local_cache_seq, discovered_seq) + 1
+        #[arg(long)]
+        seq: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum PartyAction {
     /// Generate a short-lived party enrollment URI and forward local LAN UDP beacons unicast
     Host {
