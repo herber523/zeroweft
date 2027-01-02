@@ -373,7 +373,18 @@ Offset  Size      Field
 126     1         name_len (<= 32)
 127     name_len  UTF-8 name
 off     64        admin_sig (Ed25519 over "zeroweft-v1-enroll-delegation" || DelegationCert fields)
+off+64  2         relay_url_len (u16 BE, optional trailer)
+off+66  var       relay_url (UTF-8 `ws://`/`wss://`, <= 512 B, optional trailer)
 ```
+
+The optional relay trailer carries the admin's blind-relay URL (the same
+value as the admin's `[discovery] relay_url`) so an enrolling node — in
+particular a phone behind CGNAT — gets a relay fallback from the invite
+itself instead of needing manual config. It is not covered by `admin_sig`
+(it is a reachability hint, not an authorization; the relay itself is
+blind and authenticated per §7). Blobs without the trailer decode with no
+relay URL; decoders predating the trailer reject blobs that carry it, so
+issuers only attach it when a relay is configured.
 
 The embedded `network_secret` is the current epoch key (§6, §10): the URI is
 a bearer credential for both the 15-minute delegation window *and* discovery

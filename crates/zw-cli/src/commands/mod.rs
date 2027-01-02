@@ -284,6 +284,7 @@ pub async fn cmd_party(action: PartyAction) -> Result<(), String> {
                 cfg.discovery.network_epoch,
                 &enroll_identity.ed25519_secret_bytes(),
                 &delegation,
+                cfg.discovery.relay_url.as_deref(),
             )?;
             println!("party invite ({name}, ttl={}s): {uri}", ttl_secs);
             let peer_ips: Vec<std::net::Ipv4Addr> = parse_peers(&cfg.peer)?

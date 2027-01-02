@@ -10,7 +10,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use zeroweft_core::{
     decode_enroll_uri, derive_node_ipv4, derive_node_ipv6, derive_x25519_public_from_ed25519,
-    DelegationCert, Identity, NodeCert, ENROLL_URI_PREFIX, MAX_DELEGATED_CERT_LIFETIME_SECS,
+    validate_relay_url, DelegationCert, Identity, NodeCert, ENROLL_URI_PREFIX,
+    MAX_DELEGATED_CERT_LIFETIME_SECS,
 };
 use zeroweft_net::{
     bind_dual_stack, DhtDiscovery, MultiDiscovery, NostrDiscovery, PeerSpec, Tunnel,
@@ -38,6 +39,11 @@ struct State {
     name: String,
     node_cert: String,
     delegation: String,
+    /// Blind-relay URL from the enrollment invite (admin's
+    /// `[discovery] relay_url`). `None` for invites issued before the
+    /// relay trailer existed; then only direct/peer-relay paths work.
+    #[serde(default)]
+    relay_url: Option<String>,
 }
 
 fn parse_state(state_json: &str) -> Result<State, String> {
@@ -95,6 +101,7 @@ pub fn enroll(uri: &str) -> Result<String, String> {
         name: decoded.delegation.name.clone(),
         node_cert: hex::encode(cert.encode()),
         delegation: hex::encode(decoded.delegation.encode()),
+        relay_url: decoded.relay_url.clone(),
     };
     // The caller (app layer) Keystore-wraps and persists this; it contains
     // the identity secret and network secret.
@@ -111,6 +118,7 @@ pub fn local_info(state_json: &str) -> Result<String, String> {
         "node_id": hex::encode(identity.node_id()),
         "ipv4": derive_node_ipv4(&identity.node_id()).to_string(),
         "ipv6": derive_node_ipv6(&identity.node_id()).to_string(),
+        "relay_url": state.relay_url,
     })
     .to_string())
 }
@@ -167,6 +175,10 @@ pub fn start(state_json: &str, cache_dir: &Path, tun_fd: i32) -> Result<String, 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (status_tx, status_rx) =
         std::sync::mpsc::channel::<Arc<RwLock<Option<TunnelStatusSnapshot>>>>();
+    if let Some(url) = &state.relay_url {
+        validate_relay_url(url)?;
+    }
+    let relay_url = state.relay_url.clone();
     let epoch = state.epoch;
     let cache_dir = cache_dir.to_path_buf();
     let join = std::thread::spawn(move || {
@@ -198,6 +210,10 @@ pub fn start(state_json: &str, cache_dir: &Path, tun_fd: i32) -> Result<String, 
             cfg.endpoint_cache_path = Some(cache_dir.join("endpoint-cache.json"));
             cfg.dns_enabled = true;
             cfg.enable_peer_relay = true;
+            // Blind-relay fallback from the invite: without it a phone on
+            // CGNAT/UDP-blocked networks has no path at all (peer relay
+            // needs an existing session first).
+            cfg.relay_url = relay_url;
             // Mobile power profile: slower keepalive/discovery than desktop.
             cfg.keepalive_interval = std::time::Duration::from_secs(25);
             cfg.discovery_interval = std::time::Duration::from_secs(60);

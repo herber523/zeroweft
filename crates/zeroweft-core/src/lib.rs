@@ -29,7 +29,10 @@ pub use crypto::{
     verify_mac1, verify_mac2, CookieGuard, Identity, NodeId, PeerConfig, RxSessionHandle,
     SessionKeys, TxSessionHandle,
 };
-pub use enroll::{decode_enroll_uri, encode_enroll_uri, DecodedEnroll, ENROLL_URI_PREFIX};
+pub use enroll::{
+    decode_enroll_uri, encode_enroll_uri, validate_relay_url, DecodedEnroll, ENROLL_URI_PREFIX,
+    MAX_RELAY_URL_LEN,
+};
 pub use epoch::{EpochError, SignedEpochKey, EPOCH_GOSSIP_MAGIC, SIGNED_EPOCH_KEY_LEN};
 pub use reassembler::ChunkReassembler;
 pub use replay::ReplayWindow;
