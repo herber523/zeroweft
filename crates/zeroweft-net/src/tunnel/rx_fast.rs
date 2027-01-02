@@ -25,12 +25,16 @@ use zeroweft_tun::{extract_src_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 
 use crate::acl::{allow_packet, AclRule};
 
-use super::TUN_TX_POOL_CAP;
 #[cfg(not(target_os = "linux"))]
 use super::{normalize_addr, IO_BATCH_SIZE, UDP_BUF_SIZE};
+use super::{TUN_BUF_SIZE, TUN_TX_POOL_CAP};
 
 /// Capacity of the fast-path RX -> main-loop fallback channel (control, roaming, unknown index).
 pub(super) const SLOW_RX_CHANNEL_CAP: usize = 1024;
+
+/// Slots reserved exclusively for non-`0x02` control/handshake/cookie/keepalive/gossip packets
+/// so a spoofed `0x02` flood cannot starve control traffic.
+const SLOW_RX_CONTROL_RESERVE: usize = 128;
 
 /// Minimum interval (ms) between rate-limited slow-path RX drop warnings.
 const SLOW_RX_WARN_INTERVAL_MS: u64 = 5_000;
@@ -94,6 +98,11 @@ pub(super) async fn run_rx_loop<T: AsyncTun + 'static>(args: RxLoopArgs<T>) {
     } = args;
 
     let use_batch_tun = tun.supports_batch_io();
+    let target_buf_cap = if use_batch_tun {
+        TUN_GRO_BUF_CAP
+    } else {
+        TUN_BUF_SIZE
+    };
     let mut tun_tx_scratch: Vec<Vec<u8>> = Vec::with_capacity(TUN_TX_POOL_CAP);
     let mut tun_tx_pool: Vec<Vec<u8>> = Vec::with_capacity(TUN_TX_POOL_CAP);
     let mut last_drop_warn_ms: Option<u64> = None;
@@ -123,6 +132,7 @@ pub(super) async fn run_rx_loop<T: AsyncTun + 'static>(args: RxLoopArgs<T>) {
                     let mut ctx = DecryptCtx {
                         table: &table,
                         now_ms,
+                        target_buf_cap,
                         pool: &mut tun_tx_pool,
                         out: &mut tun_tx_scratch,
                         slow_rx: &slow_rx,
@@ -168,6 +178,7 @@ pub(super) async fn run_rx_loop<T: AsyncTun + 'static>(args: RxLoopArgs<T>) {
                     let mut ctx = DecryptCtx {
                         table: &table,
                         now_ms,
+                        target_buf_cap,
                         pool: &mut tun_tx_pool,
                         out: &mut tun_tx_scratch,
                         slow_rx: &slow_rx,
@@ -290,6 +301,7 @@ fn is_fatal_tun_error(e: &io::Error) -> bool {
 struct DecryptCtx<'a> {
     table: &'a RxFastTable,
     now_ms: u64,
+    target_buf_cap: usize,
     pool: &'a mut Vec<Vec<u8>>,
     out: &'a mut Vec<Vec<u8>>,
     slow_rx: &'a mpsc::Sender<(SocketAddr, Vec<u8>)>,
@@ -308,6 +320,7 @@ impl DecryptCtx<'_> {
                 self.slow_rx_drops,
                 src,
                 pkt,
+                false,
                 self.last_drop_warn_ms,
                 self.now_ms,
             );
@@ -322,6 +335,7 @@ impl DecryptCtx<'_> {
                 self.slow_rx_drops,
                 src,
                 pkt,
+                true,
                 self.last_drop_warn_ms,
                 self.now_ms,
             );
@@ -333,6 +347,7 @@ impl DecryptCtx<'_> {
                 self.slow_rx_drops,
                 src,
                 pkt,
+                true,
                 self.last_drop_warn_ms,
                 self.now_ms,
             );
@@ -342,9 +357,10 @@ impl DecryptCtx<'_> {
         let mut framed = self
             .pool
             .pop()
-            .unwrap_or_else(|| Vec::with_capacity(TUN_GRO_BUF_CAP));
-        if framed.capacity() < TUN_GRO_BUF_CAP {
-            framed.reserve(TUN_GRO_BUF_CAP - framed.capacity());
+            .unwrap_or_else(|| Vec::with_capacity(self.target_buf_cap));
+        framed.clear();
+        if framed.capacity() < self.target_buf_cap {
+            framed.reserve(self.target_buf_cap - framed.len());
         }
         if !entry
             .rx
@@ -386,20 +402,30 @@ fn enqueue_slow_rx(
     drops: &AtomicU64,
     src: SocketAddr,
     pkt: &[u8],
+    is_data_fallback: bool,
     last_warn_ms: &mut Option<u64>,
     now_ms: u64,
 ) {
-    if slow_rx.try_send((src, pkt.to_vec())).is_err() {
-        let total = drops.fetch_add(1, Ordering::Relaxed) + 1;
-        let should_warn =
-            last_warn_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= SLOW_RX_WARN_INTERVAL_MS);
-        if should_warn {
-            *last_warn_ms = Some(now_ms);
-            tracing::warn!(
-                total_drops = total,
-                "slow-path RX channel full; dropping packet"
-            );
-        }
+    if is_data_fallback && slow_rx.capacity() <= SLOW_RX_CONTROL_RESERVE {
+        record_slow_rx_drop(drops, last_warn_ms, now_ms);
+        return;
+    }
+    match slow_rx.try_reserve() {
+        Ok(permit) => permit.send((src, pkt.to_vec())),
+        Err(_) => record_slow_rx_drop(drops, last_warn_ms, now_ms),
+    }
+}
+
+fn record_slow_rx_drop(drops: &AtomicU64, last_warn_ms: &mut Option<u64>, now_ms: u64) {
+    let total = drops.fetch_add(1, Ordering::Relaxed) + 1;
+    let should_warn =
+        last_warn_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= SLOW_RX_WARN_INTERVAL_MS);
+    if should_warn {
+        *last_warn_ms = Some(now_ms);
+        tracing::warn!(
+            total_drops = total,
+            "slow-path RX channel full; dropping packet"
+        );
     }
 }
 
@@ -485,6 +511,7 @@ mod tests {
         let mut ctx = DecryptCtx {
             table: &table,
             now_ms: 99,
+            target_buf_cap: TUN_GRO_BUF_CAP,
             pool: &mut pool,
             out: &mut out,
             slow_rx: &slow_tx,
@@ -536,7 +563,7 @@ mod tests {
         let mut unknown = data.clone();
         unknown[1..5].copy_from_slice(&0xdead_beef_u32.to_be_bytes());
 
-        let (slow_tx, mut slow_rx) = mpsc::channel(8);
+        let (slow_tx, mut slow_rx) = mpsc::channel(SLOW_RX_CONTROL_RESERVE + 8);
         let drops = AtomicU64::new(0);
         let mut pool = Vec::new();
         let mut out = Vec::new();
@@ -544,6 +571,7 @@ mod tests {
         let mut ctx = DecryptCtx {
             table: &table,
             now_ms: 10,
+            target_buf_cap: TUN_GRO_BUF_CAP,
             pool: &mut pool,
             out: &mut out,
             slow_rx: &slow_tx,
@@ -569,22 +597,51 @@ mod tests {
     }
 
     #[test]
-    fn slow_rx_channel_flood_counts_drops() {
-        let (tx, mut rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2);
+    fn slow_rx_reserves_headroom_for_control_packets() {
+        let cap = SLOW_RX_CONTROL_RESERVE + 4;
+        let (tx, mut rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(cap);
         let drops = AtomicU64::new(0);
         let mut last_warn = None;
         let src: SocketAddr = "127.0.0.1:51877".parse().unwrap();
-        let pkt = vec![PacketType::Keepalive as u8; 16];
+        let spoofed_data = vec![PacketType::DataFrame as u8; 32];
+        let control_pkt = vec![PacketType::Keepalive as u8; 16];
 
-        for i in 0..10u64 {
-            enqueue_slow_rx(&tx, &drops, src, &pkt, &mut last_warn, i);
+        // Flood with spoofed 0x02 fallback packets: only 4 should enter, leaving 128 reserved.
+        for i in 0..200u64 {
+            enqueue_slow_rx(&tx, &drops, src, &spoofed_data, true, &mut last_warn, i);
         }
+        assert_eq!(drops.load(Ordering::Relaxed), 196);
+        assert_eq!(tx.capacity(), SLOW_RX_CONTROL_RESERVE);
 
-        let mut received = 0usize;
-        while rx.try_recv().is_ok() {
-            received += 1;
+        // All 128 reserved control slots must still accept non-0x02 packets without starvation.
+        for i in 0..SLOW_RX_CONTROL_RESERVE as u64 {
+            enqueue_slow_rx(
+                &tx,
+                &drops,
+                src,
+                &control_pkt,
+                false,
+                &mut last_warn,
+                200 + i,
+            );
         }
-        assert_eq!(received, 2);
-        assert_eq!(drops.load(Ordering::Relaxed), 8);
+        assert_eq!(drops.load(Ordering::Relaxed), 196);
+        assert_eq!(tx.capacity(), 0);
+
+        // Next control packet when truly full is dropped and counted without allocating.
+        enqueue_slow_rx(&tx, &drops, src, &control_pkt, false, &mut last_warn, 400);
+        assert_eq!(drops.load(Ordering::Relaxed), 197);
+
+        let mut received_data = 0usize;
+        let mut received_ctrl = 0usize;
+        while let Ok((_, pkt)) = rx.try_recv() {
+            if pkt[0] == PacketType::DataFrame as u8 {
+                received_data += 1;
+            } else {
+                received_ctrl += 1;
+            }
+        }
+        assert_eq!(received_data, 4);
+        assert_eq!(received_ctrl, SLOW_RX_CONTROL_RESERVE);
     }
 }

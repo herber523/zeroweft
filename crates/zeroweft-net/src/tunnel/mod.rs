@@ -918,7 +918,6 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             err_tx: rx_err_tx,
         }));
         let mut slow_tx_closed = false;
-        let mut slow_rx_closed = false;
         let mut tx_err_done = false;
         let mut rx_err_done = false;
         let mut maint_rx_closed = false;
@@ -1015,7 +1014,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         }
                     }
                 }
-                maybe_slow_rx = slow_rx_rx.recv(), if !slow_rx_closed => {
+                maybe_slow_rx = slow_rx_rx.recv() => {
                     match maybe_slow_rx {
                         Some((src, pkt)) => {
                             if use_batch_tun {
@@ -1034,7 +1033,13 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                             }
                         }
                         None => {
-                            slow_rx_closed = true;
+                            let _ = tx_stop_tx.send(());
+                            let _ = tx_task.await;
+                            let _ = rx_task.await;
+                            let err = rx_err_rx
+                                .try_recv()
+                                .unwrap_or_else(|_| io::Error::other("rx_fast task exited unexpectedly"));
+                            return Err(err);
                         }
                     }
                 }
@@ -1340,7 +1345,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             .unwrap_or_else(|| Vec::with_capacity(TUN_GRO_BUF_CAP));
         framed.clear();
         if framed.capacity() < TUN_GRO_BUF_CAP {
-            framed.reserve(TUN_GRO_BUF_CAP);
+            framed.reserve(TUN_GRO_BUF_CAP - framed.len());
         }
         framed.resize(TUN_HEADROOM, 0);
         framed.extend_from_slice(plaintext);
