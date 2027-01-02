@@ -186,6 +186,12 @@ pub struct TunnelConfig {
     pub cookie_load_threshold: usize,
     pub accept_routes: bool,
     pub allow_loopback_candidates: bool,
+    /// Enable the built-in Split-DNS (`*.zw.internal`) UDP responder.
+    pub dns_enabled: bool,
+    /// Override Split-DNS listen address (defaults to `<local_virtual_ipv4>:53`).
+    pub dns_listen: Option<SocketAddr>,
+    /// Optional hostname aliases for `.zw.internal` (merged with roster peer names).
+    pub dns_names: HashMap<NodeId, String>,
 }
 
 impl TunnelConfig {
@@ -220,6 +226,9 @@ impl TunnelConfig {
             cookie_load_threshold: DEFAULT_COOKIE_LOAD_THRESHOLD,
             accept_routes: false,
             allow_loopback_candidates: false,
+            dns_enabled: false,
+            dns_listen: None,
+            dns_names: HashMap::new(),
         }
     }
 }
@@ -335,6 +344,11 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) socket_is_ipv6: bool,
     tx_fast_tx: tokio::sync::watch::Sender<Arc<tx_fast::TxFastTable>>,
     rx_fast_tx: tokio::sync::watch::Sender<Arc<rx_fast::RxFastTable>>,
+    dns_tx: tokio::sync::watch::Sender<Arc<crate::dns::DnsTable>>,
+    dns_enabled: bool,
+    dns_listen: Option<SocketAddr>,
+    dns_names: HashMap<NodeId, String>,
+    dns_iface_name: Option<String>,
     slow_tx_drops: Arc<std::sync::atomic::AtomicU64>,
     slow_rx_drops: Arc<std::sync::atomic::AtomicU64>,
     pub(super) peers: PeerTable,
@@ -542,6 +556,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             tokio::sync::watch::channel(Arc::new(tx_fast::TxFastTable::default()));
         let (rx_fast_tx, _) =
             tokio::sync::watch::channel(Arc::new(rx_fast::RxFastTable::default()));
+        let (dns_tx, _) = tokio::sync::watch::channel(Arc::new(crate::dns::DnsTable::default()));
         let slow_tx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let slow_rx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
@@ -553,6 +568,11 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             socket_is_ipv6,
             tx_fast_tx,
             rx_fast_tx,
+            dns_tx,
+            dns_enabled: config.dns_enabled,
+            dns_listen: config.dns_listen,
+            dns_names: config.dns_names,
+            dns_iface_name: None,
             slow_tx_drops,
             slow_rx_drops,
             peers,
@@ -652,6 +672,12 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             manager.sync(&desired);
         }
         self.route_manager = Some(manager);
+    }
+
+    /// Attaches the OS TUN interface name for best-effort Split-DNS registration.
+    /// Never called by unit tests using `MockTun`.
+    pub fn attach_dns_interface(&mut self, iface_name: String) {
+        self.dns_iface_name = Some(iface_name);
     }
 
     pub fn is_peer_established(&self, node_id: &NodeId) -> bool {
@@ -878,6 +904,58 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let _ = self
             .rx_fast_tx
             .send(Arc::new(rx_fast::RxFastTable::from_entries(rx_entries)));
+        self.rebuild_dns_table();
+    }
+
+    /// Rebuilds and publishes the immutable `.zw.internal` DNS snapshot via `watch`.
+    /// Local node claims its alias first, and peers are processed in sorted `NodeId`
+    /// order using `insert_if_absent` so a peer can never hijack self or flip-flop
+    /// on name collisions across rebuilds.
+    pub(super) fn rebuild_dns_table(&self) {
+        let mut table = crate::dns::DnsTable::new();
+        let self_id = self.identity.node_id();
+        if let Some(name) = self.dns_names.get(&self_id) {
+            table.insert_if_absent(
+                name,
+                zeroweft_core::derive_node_ipv4(&self_id),
+                zeroweft_core::derive_node_ipv6(&self_id),
+            );
+        }
+        let mut peer_ids = self.peers.peer_ids();
+        peer_ids.sort_unstable();
+        for node_id in peer_ids {
+            if self.is_revoked(&node_id) {
+                continue;
+            }
+            let Some(peer) = self.peers.get(&node_id) else {
+                continue;
+            };
+            let Some(name) = peer
+                .name
+                .as_deref()
+                .or_else(|| self.dns_names.get(&node_id).map(String::as_str))
+            else {
+                continue;
+            };
+            let ipv4 = peer
+                .allowed_ips
+                .iter()
+                .find_map(|net| match net {
+                    ipnet::IpNet::V4(v4) if v4.prefix_len() == 32 => Some(v4.addr()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| zeroweft_core::derive_node_ipv4(&node_id));
+            let ipv6 = peer
+                .allowed_ips
+                .iter()
+                .find_map(|net| match net {
+                    ipnet::IpNet::V6(v6) if v6.prefix_len() == 128 => Some(v6.addr()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| zeroweft_core::derive_node_ipv6(&node_id));
+            table.insert_if_absent(name, ipv4, ipv6);
+        }
+        self.dns_tx.send_replace(Arc::new(table));
     }
 
     /// Runs the tunnel event loop until `shutdown` resolves.
@@ -950,6 +1028,35 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         #[cfg(unix)]
         let mut ipc_retry_at: Option<Instant> = None;
 
+        // Best-effort built-in Split-DNS (`*.zw.internal`) responder.
+        // Never fails tunnel startup if bind fails (e.g. EACCES / EADDRINUSE).
+        let mut dns_guard: Option<crate::dns::SplitDnsGuard> = if self.dns_enabled {
+            let listen_addr = self.dns_listen.unwrap_or_else(|| {
+                SocketAddr::new(
+                    IpAddr::V4(zeroweft_core::derive_node_ipv4(&self.identity.node_id())),
+                    crate::dns::DEFAULT_DNS_PORT,
+                )
+            });
+            match crate::dns::spawn_split_dns(
+                listen_addr,
+                self.dns_tx.subscribe(),
+                self.dns_iface_name.as_deref(),
+            )
+            .await
+            {
+                Ok(guard) => {
+                    tracing::info!(listen = %guard.local_addr, "split-dns listening for *.zw.internal");
+                    Some(guard)
+                }
+                Err(e) => {
+                    tracing::warn!(listen = %listen_addr, error = %e, "split-dns bind failed; continuing without built-in DNS");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Kick off initial publish/lookup/handshakes.
         self.run_maintenance().await;
 
@@ -960,6 +1067,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     let _ = rx_stop_tx.send(());
                     let _ = tx_task.await;
                     let _ = rx_task.await;
+                    if let Some(guard) = dns_guard.take() {
+                        guard.shutdown().await;
+                    }
                     if let Some(ref lease) = self.upnp_lease {
                         delete_port_mapping(lease, DEFAULT_UPNP_TIMEOUT).await;
                     }
@@ -2200,5 +2310,109 @@ mod tests {
         tunnel.flush_tun_tx().await;
         assert_eq!(tunnel.tun_tx_pool.len(), TUN_TX_POOL_CAP);
         assert!(tunnel.tun_tx_scratch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebuild_dns_table_protects_self_and_is_deterministic_on_collision() {
+        let local = Identity::generate(&mut OsRng);
+        let peer_a = Identity::generate(&mut OsRng);
+        let peer_b = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, _handle) = MockTun::pair(4);
+
+        let mut cfg = TunnelConfig::new(
+            local.clone(),
+            vec![
+                PeerSpec {
+                    node_id: peer_a.node_id(),
+                    x25519_public: peer_a.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(zeroweft_core::derive_node_ipv4(
+                        &peer_a.node_id(),
+                    )))],
+                    endpoint: None,
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+                PeerSpec {
+                    node_id: peer_b.node_id(),
+                    x25519_public: peer_b.x25519_public(),
+                    allowed_ips: vec![IpNet::from(IpAddr::V4(zeroweft_core::derive_node_ipv4(
+                        &peer_b.node_id(),
+                    )))],
+                    endpoint: None,
+                    allowed_subnets: Vec::new(),
+                    acl_rules: Vec::new(),
+                },
+            ],
+        );
+        // Peer A attempts to claim local node's sanitized name ("my-host").
+        cfg.dns_names.insert(local.node_id(), "My-Host".to_string());
+        cfg.dns_names
+            .insert(peer_a.node_id(), "---my-host---".to_string());
+        cfg.dns_names.insert(peer_b.node_id(), "shared".to_string());
+        // Add a second alias collision between peer_a and peer_b via peer.name:
+        let tunnel = Tunnel::new(tun, sock, cfg);
+        tunnel.rebuild_dns_table();
+        let table = tunnel.dns_tx.borrow().clone();
+        assert_eq!(
+            table.get("my-host"),
+            Some((
+                zeroweft_core::derive_node_ipv4(&local.node_id()),
+                zeroweft_core::derive_node_ipv6(&local.node_id()),
+            )),
+            "remote peer must never hijack local node's .zw.internal name"
+        );
+
+        // Two peers sharing the same sanitized name must deterministically pick the smallest NodeId.
+        let mut expected_winner = peer_a.node_id();
+        if peer_b.node_id() < expected_winner {
+            expected_winner = peer_b.node_id();
+        }
+        let tunnel2 = {
+            let sock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (tun2, _h2) = MockTun::pair(4);
+            let mut cfg2 = TunnelConfig::new(
+                local.clone(),
+                vec![
+                    PeerSpec {
+                        node_id: peer_b.node_id(),
+                        x25519_public: peer_b.x25519_public(),
+                        allowed_ips: vec![IpNet::from(IpAddr::V4(
+                            zeroweft_core::derive_node_ipv4(&peer_b.node_id()),
+                        ))],
+                        endpoint: None,
+                        allowed_subnets: Vec::new(),
+                        acl_rules: Vec::new(),
+                    },
+                    PeerSpec {
+                        node_id: peer_a.node_id(),
+                        x25519_public: peer_a.x25519_public(),
+                        allowed_ips: vec![IpNet::from(IpAddr::V4(
+                            zeroweft_core::derive_node_ipv4(&peer_a.node_id()),
+                        ))],
+                        endpoint: None,
+                        allowed_subnets: Vec::new(),
+                        acl_rules: Vec::new(),
+                    },
+                ],
+            );
+            cfg2.dns_names
+                .insert(peer_a.node_id(), "Shared".to_string());
+            cfg2.dns_names
+                .insert(peer_b.node_id(), "shared".to_string());
+            Tunnel::new(tun2, sock2, cfg2)
+        };
+        tunnel2.rebuild_dns_table();
+        let table2 = tunnel2.dns_tx.borrow().clone();
+        assert_eq!(
+            table2.get("shared"),
+            Some((
+                zeroweft_core::derive_node_ipv4(&expected_winner),
+                zeroweft_core::derive_node_ipv6(&expected_winner),
+            ))
+        );
+        // Rebuilding again yields the exact same result.
+        tunnel2.rebuild_dns_table();
+        assert_eq!(table2.get("shared"), tunnel2.dns_tx.borrow().get("shared"));
     }
 }

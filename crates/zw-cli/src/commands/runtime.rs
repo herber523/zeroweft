@@ -117,6 +117,7 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
     }
     let roster = load_roster_bundle(&cfg.discovery)?;
 
+    let self_node_id = identity.node_id();
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
     tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
@@ -143,6 +144,23 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
     tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;
     tunnel_cfg.relay_peers = parse_relay_peers(&cfg.peer)?;
     tunnel_cfg.accept_routes = cfg.interface.accept_routes;
+    tunnel_cfg.dns_enabled = cfg.interface.dns.unwrap_or(true);
+    tunnel_cfg.dns_listen = cfg.interface.dns_listen;
+    tunnel_cfg.dns_names = cfg
+        .peer
+        .iter()
+        .filter_map(|p| {
+            let name = p.name.as_ref()?;
+            let id = crate::config::decode_key32(&p.public_key, "peer.public_key").ok()?;
+            Some((id, name.clone()))
+        })
+        .collect();
+    if let Some(ref iface_name) = cfg.interface.name {
+        tunnel_cfg
+            .dns_names
+            .entry(self_node_id)
+            .or_insert_with(|| iface_name.clone());
+    }
 
     let network_secret = parse_network_secret(&cfg.discovery)?;
     let network_epoch = cfg.discovery.network_epoch;
@@ -180,8 +198,12 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
     if !multi.is_empty() {
         tunnel_cfg.enable_stun = true;
         let accept_routes = tunnel_cfg.accept_routes;
+        let dns_enabled = tunnel_cfg.dns_enabled;
         let mut tunnel = Tunnel::with_discovery(tun, socket, tunnel_cfg, multi);
         tunnel.note_current_network_epoch(network_epoch);
+        if dns_enabled {
+            tunnel.attach_dns_interface(tun_name.clone());
+        }
         if accept_routes {
             tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
         }
@@ -191,8 +213,12 @@ pub async fn cmd_up(config: Option<PathBuf>, event_log: Option<PathBuf>) -> Resu
             .map_err(|e| format!("tunnel exited with error: {e}"))?;
     } else {
         let accept_routes = tunnel_cfg.accept_routes;
+        let dns_enabled = tunnel_cfg.dns_enabled;
         let mut tunnel = Tunnel::new(tun, socket, tunnel_cfg);
         tunnel.note_current_network_epoch(network_epoch);
+        if dns_enabled {
+            tunnel.attach_dns_interface(tun_name.clone());
+        }
         if accept_routes {
             tunnel.attach_route_manager(zeroweft_net::RouteManager::new(tun_name));
         }
@@ -450,6 +476,20 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
     if let Some(ref cfg) = cfg_opt {
         for line in doctor_security_lines(cfg, zeroweft_net::unix_now_secs()) {
             println!("{line}");
+        }
+        let dns_enabled = cfg.interface.dns.unwrap_or(true);
+        if dns_enabled {
+            match cfg.interface.dns_listen {
+                Some(addr) if !is_safe_dns_listen_ip(addr.ip()) => {
+                    println!(
+                        "[warn] dns: dns_listen {addr} binds a non-loopback, non-mesh-virtual IP; peer names/IPs may be enumerable from the LAN"
+                    );
+                }
+                Some(addr) => println!("[ok] split-dns: enabled (listen {addr})"),
+                None => println!("[ok] split-dns: enabled (default <virtual_ipv4>:53)"),
+            }
+        } else {
+            println!("[info] split-dns: disabled");
         }
     }
 
@@ -769,6 +809,18 @@ fn classify_nat_heuristic(addrs: &[SocketAddr]) -> NatHeuristic {
     }
 }
 
+fn is_safe_dns_listen_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let cgnat: ipnet::Ipv4Net = "100.64.0.0/10".parse().expect("valid CIDR");
+    let mesh_v6: ipnet::Ipv6Net = "fd7a:115c:a1e0::/48".parse().expect("valid CIDR");
+    match ip {
+        std::net::IpAddr::V4(v4) => cgnat.contains(&v4),
+        std::net::IpAddr::V6(v6) => mesh_v6.contains(&v6),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +920,18 @@ mod tests {
             NatHeuristic::InconclusiveSingle
         );
         assert_eq!(classify_nat_heuristic(&[]), NatHeuristic::NoResponse);
+    }
+
+    #[test]
+    fn is_safe_dns_listen_ip_allows_loopback_and_mesh_virtual_only() {
+        for safe in ["127.0.0.1", "::1", "100.64.0.1", "fd7a:115c:a1e0::1"] {
+            assert!(is_safe_dns_listen_ip(safe.parse().unwrap()), "{safe}");
+        }
+        for exposed in ["0.0.0.0", "::", "192.168.1.10", "10.0.0.5", "fd00::1"] {
+            assert!(
+                !is_safe_dns_listen_ip(exposed.parse().unwrap()),
+                "{exposed}"
+            );
+        }
     }
 }
