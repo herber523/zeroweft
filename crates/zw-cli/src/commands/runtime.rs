@@ -480,6 +480,11 @@ pub async fn cmd_doctor(config: Option<PathBuf>) -> Result<(), String> {
         let dns_enabled = cfg.interface.dns.unwrap_or(true);
         if dns_enabled {
             match cfg.interface.dns_listen {
+                Some(addr) if !is_safe_dns_listen_ip(addr.ip()) => {
+                    println!(
+                        "[warn] dns: dns_listen {addr} binds a non-loopback, non-mesh-virtual IP; peer names/IPs may be enumerable from the LAN"
+                    );
+                }
                 Some(addr) => println!("[ok] split-dns: enabled (listen {addr})"),
                 None => println!("[ok] split-dns: enabled (default <virtual_ipv4>:53)"),
             }
@@ -804,6 +809,18 @@ fn classify_nat_heuristic(addrs: &[SocketAddr]) -> NatHeuristic {
     }
 }
 
+fn is_safe_dns_listen_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let cgnat: ipnet::Ipv4Net = "100.64.0.0/10".parse().expect("valid CIDR");
+    let mesh_v6: ipnet::Ipv6Net = "fd7a:115c:a1e0::/48".parse().expect("valid CIDR");
+    match ip {
+        std::net::IpAddr::V4(v4) => cgnat.contains(&v4),
+        std::net::IpAddr::V6(v6) => mesh_v6.contains(&v6),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,5 +920,18 @@ mod tests {
             NatHeuristic::InconclusiveSingle
         );
         assert_eq!(classify_nat_heuristic(&[]), NatHeuristic::NoResponse);
+    }
+
+    #[test]
+    fn is_safe_dns_listen_ip_allows_loopback_and_mesh_virtual_only() {
+        for safe in ["127.0.0.1", "::1", "100.64.0.1", "fd7a:115c:a1e0::1"] {
+            assert!(is_safe_dns_listen_ip(safe.parse().unwrap()), "{safe}");
+        }
+        for exposed in ["0.0.0.0", "::", "192.168.1.10", "10.0.0.5", "fd00::1"] {
+            assert!(
+                !is_safe_dns_listen_ip(exposed.parse().unwrap()),
+                "{exposed}"
+            );
+        }
     }
 }

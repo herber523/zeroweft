@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub const BEGIN_MARKER: &str = "# BEGIN ZEROWEFT";
 pub const END_MARKER: &str = "# END ZEROWEFT";
-pub const INTERNAL_DOMAIN: &str = "zw.internal";
-const MAX_LABEL_LEN: usize = 63;
+pub use zeroweft_net::dns::{sanitize_dns_label as sanitize_host_label, INTERNAL_DOMAIN};
 
 /// A single peer mapping inside the managed `.zw.internal` hosts block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,27 +30,6 @@ pub fn default_hosts_path() -> PathBuf {
     #[cfg(not(windows))]
     {
         PathBuf::from("/etc/hosts")
-    }
-}
-
-/// Sanitizes a peer alias into a strict DNS label containing only `[a-z0-9-]`.
-/// Returns `None` if no valid characters remain.
-pub fn sanitize_host_label(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_LABEL_LEN));
-    for ch in raw.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' {
-            out.push(lower);
-        }
-        if out.len() >= MAX_LABEL_LEN {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
     }
 }
 
