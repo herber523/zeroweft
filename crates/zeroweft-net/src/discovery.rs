@@ -13,7 +13,7 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use mainline::{Dht, MutableItem, SigningKey};
 use rand_core::OsRng;
-use zeroweft_core::{verify_bytes, Identity, NodeId};
+use zeroweft_core::{verify_bytes, Identity, NodeId, MAX_SEALED_RELAY_LIST_LEN};
 
 /// Current binary format version for [`PeerAnnouncement`].
 pub const ANNOUNCEMENT_VERSION: u8 = 1;
@@ -40,6 +40,7 @@ pub const ANNOUNCEMENT_FLAG_CAN_RELAY: u8 = 0x01;
 
 const ANNOUNCE_DOMAIN: &[u8] = b"zeroweft-v1-announce";
 const DHT_SALT: &[u8] = b"zeroweft-v1";
+const RELAY_LIST_DHT_SALT: &[u8] = b"zwrl1";
 const ADDR_FAMILY_V4: u8 = 4;
 const ADDR_FAMILY_V6: u8 = 6;
 const ENVELOPE_MAGIC: [u8; 2] = [0x5A, 0x57];
@@ -165,6 +166,16 @@ pub fn open_announcement(raw: &[u8], network_secret: &[u8; 32]) -> io::Result<Pe
 pub fn blinded_d_tag(network_secret: &[u8; 32], node_id: &NodeId) -> String {
     let hash = blake3::keyed_hash(network_secret, node_id);
     hex::encode(&hash.as_bytes()[..16])
+}
+
+/// Computes the 32-hex blinded Nostr `d` tag for an admin-signed `ZWRL1` relay list:
+/// `hex(BLAKE3("zwrl1" || admin_id || network_secret)[0..16])`.
+pub fn relay_list_d_tag(admin_id: &NodeId, network_secret: &[u8; 32]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(RELAY_LIST_DHT_SALT);
+    h.update(admin_id);
+    h.update(network_secret);
+    hex::encode(&h.finalize().as_bytes()[..16])
 }
 
 fn encode_for_network(
@@ -387,6 +398,24 @@ pub trait Discovery: Send + Sync {
         &self,
         node_id: &NodeId,
     ) -> impl Future<Output = io::Result<Option<PeerAnnouncement>>> + Send;
+
+    /// Publishes an admin-signed, AEAD-sealed `ZWRL1` relay list (default no-op).
+    fn publish_relay_list(
+        &self,
+        _identity: &Identity,
+        _sealed: &[u8],
+        _seq: u64,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Returns all candidate sealed `ZWRL1` relay list blobs for `admin_id` (default empty).
+    fn lookup_relay_list(
+        &self,
+        _admin_id: &NodeId,
+    ) -> impl Future<Output = io::Result<Vec<Vec<u8>>>> + Send {
+        async { Ok(Vec::new()) }
+    }
 }
 
 /// No-op discovery backend used when discovery is disabled.
@@ -411,11 +440,22 @@ impl Discovery for NoDiscovery {
 #[derive(Debug, Default, Clone)]
 pub struct MockDiscovery {
     records: Arc<Mutex<HashMap<NodeId, PeerAnnouncement>>>,
+    relay_lists: Arc<Mutex<HashMap<NodeId, Vec<Vec<u8>>>>>,
 }
 
 impl MockDiscovery {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Injects a raw candidate blob (valid, stale, or forged) for `admin_id`.
+    pub fn inject_relay_list(&self, admin_id: NodeId, blob: Vec<u8>) {
+        self.relay_lists
+            .lock()
+            .unwrap()
+            .entry(admin_id)
+            .or_default()
+            .push(blob);
     }
 }
 
@@ -452,6 +492,32 @@ impl Discovery for MockDiscovery {
         } else {
             Ok(None)
         }
+    }
+
+    async fn publish_relay_list(
+        &self,
+        identity: &Identity,
+        sealed: &[u8],
+        _seq: u64,
+    ) -> io::Result<()> {
+        if sealed.len() > MAX_SEALED_RELAY_LIST_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed relay list exceeds MAX_SEALED_RELAY_LIST_LEN",
+            ));
+        }
+        self.inject_relay_list(identity.node_id(), sealed.to_vec());
+        Ok(())
+    }
+
+    async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
+        Ok(self
+            .relay_lists
+            .lock()
+            .unwrap()
+            .get(admin_id)
+            .cloned()
+            .unwrap_or_default())
     }
 }
 
@@ -549,6 +615,47 @@ impl Discovery for DhtDiscovery {
         match tokio::time::timeout(self.timeout, job).await {
             Ok(Ok(res)) => Ok(res),
             _ => Ok(None),
+        }
+    }
+
+    async fn publish_relay_list(
+        &self,
+        identity: &Identity,
+        sealed: &[u8],
+        seq: u64,
+    ) -> io::Result<()> {
+        if sealed.len() > MAX_SEALED_RELAY_LIST_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed relay list exceeds MAX_SEALED_RELAY_LIST_LEN",
+            ));
+        }
+        let secret = identity.ed25519_secret_bytes();
+        let encoded = sealed.to_vec();
+        let dht = self.dht.clone();
+
+        let job = tokio::task::spawn_blocking(move || {
+            let signing_key = SigningKey::from_bytes(&secret);
+            let item =
+                MutableItem::new(signing_key, &encoded, seq as i64, Some(RELAY_LIST_DHT_SALT));
+            let _ = dht.put_mutable(item, None);
+        });
+        let _ = tokio::time::timeout(self.timeout, job).await;
+        Ok(())
+    }
+
+    async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
+        let target_key = *admin_id;
+        let dht = self.dht.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            dht.get_mutable(&target_key, Some(RELAY_LIST_DHT_SALT), None)
+                .map(|item| item.value().to_vec())
+                .filter(|b| b.len() <= MAX_SEALED_RELAY_LIST_LEN)
+                .collect::<Vec<_>>()
+        });
+        match tokio::time::timeout(self.timeout, job).await {
+            Ok(Ok(items)) => Ok(items),
+            _ => Ok(Vec::new()),
         }
     }
 }
@@ -757,6 +864,123 @@ async fn lookup_one_relay(
     tokio::time::timeout(timeout, fut).await.ok().flatten()
 }
 
+/// Derives a deterministic secp256k1 BIP-340 signing key for NIP-33 kind-30078
+/// `ZWRL1` relay-list publishing so subsequent admin publishes replace prior
+/// events in-place on Nostr relays (preventing accumulation / eclipsing).
+pub fn derive_nostr_relay_list_key(identity: &Identity) -> io::Result<k256::schnorr::SigningKey> {
+    let secret = zeroize::Zeroizing::new(identity.ed25519_secret_bytes());
+    for counter in 0u8..=u8::MAX {
+        let mut h = blake3::Hasher::new_derive_key("zeroweft-v1-nostr-relay-sk");
+        h.update(&*secret);
+        h.update(&[counter]);
+        let candidate = zeroize::Zeroizing::new(*h.finalize().as_bytes());
+        if let Ok(key) = k256::schnorr::SigningKey::from_bytes(&*candidate) {
+            return Ok(key);
+        }
+    }
+    Err(io::Error::other(
+        "failed to derive deterministic Nostr signing key",
+    ))
+}
+
+fn build_nostr_relay_list_event(
+    identity: &Identity,
+    sealed: &[u8],
+    seq: u64,
+    network_secret: &[u8; 32],
+) -> io::Result<Value> {
+    let admin_id = identity.node_id();
+    let content = BASE64.encode(sealed);
+    let d_tag = relay_list_d_tag(&admin_id, network_secret);
+    let tags = json!([["d", d_tag], ["t", d_tag]]);
+
+    let signing_key = derive_nostr_relay_list_key(identity)?;
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let serialized = json!([0, pubkey_hex, seq, NOSTR_KIND_APP_DATA, tags, content]);
+    let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
+    let id_hex = hex::encode(id_bytes);
+    let aux_rand = crate::util::random_bytes::<32>();
+    let sig = signing_key
+        .sign_raw(&id_bytes, &aux_rand)
+        .map_err(|_| io::Error::other("nostr BIP-340 Schnorr signing failed"))?;
+    let sig_hex = hex::encode(sig.to_bytes());
+
+    Ok(json!({
+        "id": id_hex,
+        "pubkey": pubkey_hex,
+        "created_at": seq,
+        "kind": NOSTR_KIND_APP_DATA,
+        "tags": tags,
+        "content": content,
+        "sig": sig_hex,
+    }))
+}
+
+async fn lookup_relay_list_one_relay(
+    relay_url: String,
+    admin_id: NodeId,
+    network_secret: [u8; 32],
+    timeout: Duration,
+) -> Vec<Vec<u8>> {
+    let fut = async move {
+        let mut out = Vec::new();
+        let Ok((mut ws, _)) = connect_async(&relay_url).await else {
+            return out;
+        };
+        let sub_id = format!("zwrl-{}", short_node_id(&admin_id));
+        let d_tag = relay_list_d_tag(&admin_id, &network_secret);
+        let req = json!([
+            "REQ",
+            sub_id,
+            {
+                "kinds": [NOSTR_KIND_APP_DATA],
+                "#d": [d_tag],
+                "limit": 20
+            }
+        ]);
+        if ws
+            .send(Message::Text(req.to_string().into()))
+            .await
+            .is_err()
+        {
+            return out;
+        }
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(arr) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match arr.get(0).and_then(Value::as_str) {
+                Some("EVENT") => {
+                    let Some(content_b64) = arr
+                        .get(2)
+                        .and_then(|e| e.get("content"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if let Ok(raw) = BASE64.decode(content_b64) {
+                        if raw.len() <= MAX_SEALED_RELAY_LIST_LEN {
+                            out.push(raw);
+                        }
+                    }
+                }
+                Some("EOSE") => break,
+                _ => {}
+            }
+        }
+        let close = json!(["CLOSE", sub_id]);
+        let _ = ws.send(Message::Text(close.to_string().into())).await;
+        out
+    };
+    tokio::time::timeout(timeout, fut).await.unwrap_or_default()
+}
+
 impl Discovery for NostrDiscovery {
     async fn publish(
         &self,
@@ -798,7 +1022,54 @@ impl Discovery for NostrDiscovery {
             .max_by_key(|ann| ann.timestamp);
         Ok(newest)
     }
+
+    async fn publish_relay_list(
+        &self,
+        identity: &Identity,
+        sealed: &[u8],
+        seq: u64,
+    ) -> io::Result<()> {
+        let Some(ref secret) = self.network_secret else {
+            return Ok(());
+        };
+        if self.relays.is_empty() {
+            return Ok(());
+        }
+        if sealed.len() > MAX_SEALED_RELAY_LIST_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed relay list exceeds MAX_SEALED_RELAY_LIST_LEN",
+            ));
+        }
+        let event = build_nostr_relay_list_event(identity, sealed, seq, secret)?;
+        let msg = json!(["EVENT", event]).to_string();
+        let futs = self
+            .relays
+            .iter()
+            .cloned()
+            .map(|url| publish_one_relay(url, msg.clone(), self.timeout));
+        join_all(futs).await;
+        Ok(())
+    }
+
+    async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
+        let Some(secret) = self.network_secret else {
+            return Ok(Vec::new());
+        };
+        if self.relays.is_empty() {
+            return Ok(Vec::new());
+        }
+        let futs = self
+            .relays
+            .iter()
+            .cloned()
+            .map(|url| lookup_relay_list_one_relay(url, *admin_id, secret, self.timeout));
+        let results = join_all(futs).await;
+        Ok(results.into_iter().flatten().collect())
+    }
 }
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Internal boxed adapter enabling [`MultiDiscovery`] to compose heterogeneous
 /// [`Discovery`] backends without changing the public trait signature.
@@ -807,12 +1078,24 @@ trait BoxedDiscovery: Send + Sync {
         &'a self,
         identity: &'a Identity,
         announcement: &'a PeerAnnouncement,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+    ) -> BoxFuture<'a, io::Result<()>>;
 
     fn lookup_boxed<'a>(
         &'a self,
         node_id: &'a NodeId,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Option<PeerAnnouncement>>> + Send + 'a>>;
+    ) -> BoxFuture<'a, io::Result<Option<PeerAnnouncement>>>;
+
+    fn publish_relay_list_boxed<'a>(
+        &'a self,
+        identity: &'a Identity,
+        sealed: &'a [u8],
+        seq: u64,
+    ) -> BoxFuture<'a, io::Result<()>>;
+
+    fn lookup_relay_list_boxed<'a>(
+        &'a self,
+        admin_id: &'a NodeId,
+    ) -> BoxFuture<'a, io::Result<Vec<Vec<u8>>>>;
 }
 
 impl<D: Discovery> BoxedDiscovery for D {
@@ -820,16 +1103,31 @@ impl<D: Discovery> BoxedDiscovery for D {
         &'a self,
         identity: &'a Identity,
         announcement: &'a PeerAnnouncement,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+    ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(self.publish(identity, announcement))
     }
 
     fn lookup_boxed<'a>(
         &'a self,
         node_id: &'a NodeId,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Option<PeerAnnouncement>>> + Send + 'a>>
-    {
+    ) -> BoxFuture<'a, io::Result<Option<PeerAnnouncement>>> {
         Box::pin(self.lookup(node_id))
+    }
+
+    fn publish_relay_list_boxed<'a>(
+        &'a self,
+        identity: &'a Identity,
+        sealed: &'a [u8],
+        seq: u64,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(self.publish_relay_list(identity, sealed, seq))
+    }
+
+    fn lookup_relay_list_boxed<'a>(
+        &'a self,
+        admin_id: &'a NodeId,
+    ) -> BoxFuture<'a, io::Result<Vec<Vec<u8>>>> {
+        Box::pin(self.lookup_relay_list(admin_id))
     }
 }
 
@@ -887,5 +1185,32 @@ impl Discovery for MultiDiscovery {
             .filter(|ann| ann.verify(node_id))
             .max_by_key(|ann| ann.timestamp);
         Ok(newest)
+    }
+
+    async fn publish_relay_list(
+        &self,
+        identity: &Identity,
+        sealed: &[u8],
+        seq: u64,
+    ) -> io::Result<()> {
+        let futs = self
+            .backends
+            .iter()
+            .map(|b| b.publish_relay_list_boxed(identity, sealed, seq));
+        join_all(futs).await;
+        Ok(())
+    }
+
+    async fn lookup_relay_list(&self, admin_id: &NodeId) -> io::Result<Vec<Vec<u8>>> {
+        let futs = self
+            .backends
+            .iter()
+            .map(|b| b.lookup_relay_list_boxed(admin_id));
+        let results = join_all(futs).await;
+        Ok(results
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect())
     }
 }

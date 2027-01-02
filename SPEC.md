@@ -541,3 +541,32 @@ Offset  Size  Field
   `0.0.0.0/1` and `128.0.0.0/1`. Any partial routes, NAT rules, or
   `net.ipv4.ip_forward` changes (only when changed from `0`) are rolled back
   on failure and cleaned up on `Drop`.
+
+## 12. `ZWRL1` Admin-Signed, AEAD-Encrypted Relay List Discovery
+
+To support multi-relay failover and zero-config relay updates without leaking
+private relay addresses to public discovery infrastructure, the admin MAY
+publish a `SignedRelayList` over both Mainline DHT (BEP-44 mutable item) and
+Nostr (kind `30078` replaceable event):
+
+```text
+Inner plaintext:
+  b"ZWRL1" (5 B) || seq (u64 BE) || issued_at (u64 BE) || count (u8, 0..=4)
+  || (url_len: u16 BE || url_utf8)* || admin_sig (64 B Ed25519)
+
+Outer sealed envelope (<= 950 B):
+  b"ZWRL1" (5 B) || nonce (12 B) || ChaCha20Poly1305(key, nonce, aad=b"ZWRL1", inner)
+```
+
+- **AEAD key:** `BLAKE3_derive_key("zeroweft-v1-relay-list-aead", network_secret)`.
+- **Signature payload:** `b"zeroweft-v1-relay-list" || seq || issued_at || count || (len || url)*`.
+- **Dual-transport keys:**
+  - *Mainline DHT:* admin Ed25519 public key with dedicated salt `b"zwrl1"`.
+  - *Nostr (TCP/443 fallback):* kind `30078` replaceable event with blinded
+    `d`/`t` tag `hex(BLAKE3(b"zwrl1" || admin_id || network_secret)[0..16])`.
+- **Fail-closed & anti-rollback:** Receivers reject payloads `> 950 B`, invalid
+  URLs (non-`ws://`/`wss://`, whitespace/control chars), bad AEAD tags, or
+  invalid `admin_sig` against `admin_pubkey`. Only strictly newer `seq` values
+  (`seq > current_seq`) replace the active `relay_urls` list. A mesh member
+  holding `network_secret` can decrypt the list but cannot forge one without
+  the admin's Ed25519 private key.

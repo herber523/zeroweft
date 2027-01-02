@@ -23,6 +23,10 @@ use super::{
 const RELAY_STUN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+const RELAY_LIST_PUBLISH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const RELAY_LIST_LOOKUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Minimum cooldown between disconnect-triggered `lookup_relay_list` calls.
+pub(super) const RELAY_LIST_LOOKUP_COOLDOWN: Duration = Duration::from_secs(60);
 /// Minimum interval between path-recovery attempts for a suspect direct path.
 const PATH_RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -197,11 +201,96 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         });
     }
 
+    pub(super) fn next_relay_url(&mut self) -> Option<String> {
+        if self.relay_urls.is_empty() {
+            return None;
+        }
+        let idx = self.relay_index % self.relay_urls.len();
+        let url = self.relay_urls[idx].clone();
+        self.relay_index = (idx + 1) % self.relay_urls.len();
+        Some(url)
+    }
+
+    pub(super) fn maybe_sync_relay_list(&mut self, now: Instant, force: bool) {
+        let (Some(admin_id), Some(secret)) = (self.admin_pubkey, self.network_secret) else {
+            return;
+        };
+        if admin_id == self.identity.node_id() {
+            // Admin auto-publish: sign, seal, and publish current relay_urls
+            // (including empty `count = 0` so admin can retire/disable relays).
+            let due = force
+                || self
+                    .last_relay_list_publish
+                    .is_none_or(|t| now.duration_since(t) >= RELAY_LIST_PUBLISH_INTERVAL);
+            if !due {
+                return;
+            }
+            let now_secs = crate::util::unix_now_secs();
+            let seq = now_secs.max(self.relay_list_seq.saturating_add(1));
+            let Ok(list) = zeroweft_core::SignedRelayList::sign(
+                &self.identity,
+                seq,
+                now_secs,
+                self.relay_urls.clone(),
+            ) else {
+                return;
+            };
+            let Ok(sealed) = zeroweft_core::seal_relay_list(&list, &secret) else {
+                return;
+            };
+            self.relay_list_seq = seq;
+            self.last_relay_list_publish = Some(now);
+            if let Some(ref cache_path) = self.relay_cache_path {
+                let cache = crate::cache::RelayListCache {
+                    seq,
+                    relay_urls: self.relay_urls.clone(),
+                };
+                if let Err(e) = cache.save(cache_path) {
+                    tracing::warn!(path = %cache_path.display(), error = %e, "failed to persist admin relay list cache");
+                }
+            }
+            let discovery = self.discovery.clone();
+            let identity = self.identity.clone();
+            tokio::spawn(async move {
+                let _ = discovery.publish_relay_list(&identity, &sealed, seq).await;
+            });
+        } else {
+            // Member auto-discover: fetch candidate ZWRL1 blobs from discovery backends.
+            // Disconnect-triggered lookups (`force = true`) remain rate-limited by
+            // `RELAY_LIST_LOOKUP_COOLDOWN` to prevent lookup storms during total outages.
+            if self.relay_list_lookup_in_flight {
+                return;
+            }
+            let min_interval = if force {
+                RELAY_LIST_LOOKUP_COOLDOWN
+            } else {
+                RELAY_LIST_LOOKUP_INTERVAL
+            };
+            let due = self
+                .last_relay_list_lookup
+                .is_none_or(|t| now.duration_since(t) >= min_interval);
+            if !due {
+                return;
+            }
+            self.relay_list_lookup_in_flight = true;
+            self.last_relay_list_lookup = Some(now);
+            let discovery = self.discovery.clone();
+            let tx = self.maint_tx.clone();
+            tokio::spawn(async move {
+                let blobs = discovery
+                    .lookup_relay_list(&admin_id)
+                    .await
+                    .unwrap_or_default();
+                let _ = tx.send(MaintEvent::RelayListFound { blobs }).await;
+            });
+        }
+    }
+
     pub(super) fn spawn_relay_connect(&mut self, now: Instant) {
         if self.relay_connect_in_flight {
             return;
         }
-        let Some(url) = self.relay_url.clone() else {
+        let Some(url) = self.next_relay_url() else {
             return;
         };
         self.relay_connect_in_flight = true;
@@ -222,6 +311,54 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     if self.relay.is_none() {
                         tracing::info!(relay = %url, "reconnected to blind relay");
                         self.relay = Some(c);
+                        self.active_relay_url = Some(url);
+                    }
+                } else {
+                    self.active_relay_url = None;
+                    // On relay failure, also opportunistically refresh discovered relay list.
+                    self.maybe_sync_relay_list(Instant::now(), true);
+                }
+            }
+            MaintEvent::RelayListFound { blobs } => {
+                self.relay_list_lookup_in_flight = false;
+                let (Some(admin_id), Some(secret)) = (self.admin_pubkey, self.network_secret)
+                else {
+                    return;
+                };
+                if admin_id == self.identity.node_id() {
+                    return;
+                }
+                let best = blobs
+                    .iter()
+                    .filter_map(|b| zeroweft_core::open_relay_list(b, &secret, &admin_id).ok())
+                    .filter(|list| list.seq > self.relay_list_seq)
+                    .max_by_key(|list| list.seq);
+                if let Some(list) = best {
+                    tracing::info!(
+                        seq = list.seq,
+                        count = list.relay_urls.len(),
+                        "applied signed ZWRL1 relay list update"
+                    );
+                    let active_removed = self
+                        .active_relay_url
+                        .as_ref()
+                        .is_some_and(|u| !list.relay_urls.contains(u));
+                    self.relay_list_seq = list.seq;
+                    self.relay_urls = list.relay_urls.clone();
+                    self.relay_index = 0;
+                    if let Some(ref cache_path) = self.relay_cache_path {
+                        let cache = crate::cache::RelayListCache {
+                            seq: list.seq,
+                            relay_urls: list.relay_urls,
+                        };
+                        if let Err(e) = cache.save(cache_path) {
+                            tracing::warn!(path = %cache_path.display(), error = %e, "failed to persist relay list cache");
+                        }
+                    }
+                    if active_removed {
+                        self.relay = None;
+                        self.active_relay_url = None;
+                        self.last_relay_reconnect = None;
                     }
                 }
             }
@@ -334,6 +471,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         self.relay_control_rates.retain(|_, (window_start, _)| {
             now.duration_since(*window_start) < Duration::from_secs(10)
         });
+
+        // Periodic ZWRL1 relay-list publish (admin) or discovery lookup (member).
+        self.maybe_sync_relay_list(now, false);
 
         // Reconnect dropped WebSocket relay after a 5s cooldown without blocking the loop.
         if self.relay.is_none()

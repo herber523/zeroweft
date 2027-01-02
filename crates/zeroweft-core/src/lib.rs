@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod enroll;
 pub mod epoch;
 pub mod reassembler;
+pub mod relay_list;
 pub mod replay;
 pub mod roster;
 pub mod session;
@@ -35,6 +36,11 @@ pub use enroll::{
 };
 pub use epoch::{EpochError, SignedEpochKey, EPOCH_GOSSIP_MAGIC, SIGNED_EPOCH_KEY_LEN};
 pub use reassembler::ChunkReassembler;
+pub use relay_list::{
+    open_relay_list, seal_relay_list, validate_and_dedup_relay_urls, SignedRelayList,
+    MAX_RELAY_URLS, MAX_SEALED_RELAY_LIST_LEN, RELAY_LIST_AEAD_CONTEXT, RELAY_LIST_DOMAIN,
+    RELAY_LIST_MAGIC,
+};
 pub use replay::ReplayWindow;
 pub use roster::{
     encode_roster_meta_gossip, encode_roster_page_gossip, RosterBuilder, RosterEntry, RosterError,

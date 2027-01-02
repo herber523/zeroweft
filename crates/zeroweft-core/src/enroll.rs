@@ -31,13 +31,23 @@ pub struct DecodedEnroll {
 pub const MAX_RELAY_URL_LEN: usize = 512;
 
 /// Validates a blind-relay URL from an enrollment blob or config: WebSocket
-/// scheme only, bounded length, no whitespace/control characters.
+/// scheme only, non-empty host, bounded length, no whitespace/control characters.
 pub fn validate_relay_url(url: &str) -> Result<(), String> {
     if url.len() > MAX_RELAY_URL_LEN {
         return Err("relay URL too long".to_string());
     }
-    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
-        return Err("relay URL must start with ws:// or wss://".to_string());
+    let rest = url
+        .strip_prefix("ws://")
+        .or_else(|| url.strip_prefix("wss://"))
+        .ok_or_else(|| "relay URL must start with ws:// or wss://".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("relay URL must include a non-empty host".to_string());
     }
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("relay URL contains whitespace or control characters".to_string());
@@ -194,8 +204,13 @@ mod tests {
     #[test]
     fn invalid_relay_url_rejected() {
         assert!(validate_relay_url("https://relay.example.com").is_err());
+        assert!(validate_relay_url("ws://").is_err());
+        assert!(validate_relay_url("wss://").is_err());
+        assert!(validate_relay_url("wss:///path").is_err());
+        assert!(validate_relay_url("wss://:51878").is_err());
         assert!(validate_relay_url("ws://relay example.com").is_err());
         assert!(validate_relay_url(&format!("ws://{}", "a".repeat(600))).is_err());
         assert!(validate_relay_url("ws://10.0.2.2:51878").is_ok());
+        assert!(validate_relay_url("wss://[::1]:51878").is_ok());
     }
 }

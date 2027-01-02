@@ -193,6 +193,7 @@ pub async fn cmd_up(
     let self_node_id = identity.node_id();
     let mut tunnel_cfg = TunnelConfig::new(identity, peers);
     tunnel_cfg.endpoint_cache_path = Some(cache_path);
+    tunnel_cfg.relay_cache_path = Some(config_path.with_file_name("relay_list.json"));
     tunnel_cfg.ipc_socket_path = Some(ipc_socket_path(&config_path));
     tunnel_cfg.event_log_path = event_log;
     tunnel_cfg.admin_pubkey = admin_pubkey;
@@ -213,7 +214,11 @@ pub async fn cmd_up(
     tunnel_cfg.node_cert = node_cert;
     tunnel_cfg.delegation = delegation;
     tunnel_cfg.roster = roster;
-    tunnel_cfg.relay_url = cfg.discovery.relay_url.clone();
+    let network_secret = parse_network_secret(&cfg.discovery)?;
+    let effective_relays = cfg.discovery.effective_relay_urls();
+    tunnel_cfg.relay_url = effective_relays.first().cloned();
+    tunnel_cfg.relay_urls = effective_relays.clone();
+    tunnel_cfg.network_secret = network_secret;
     tunnel_cfg.enable_peer_relay = cfg.discovery.enable_peer_relay;
     tunnel_cfg.relay_peers = parse_relay_peers(&cfg.peer)?;
     tunnel_cfg.accept_routes = cfg.interface.accept_routes;
@@ -249,10 +254,9 @@ pub async fn cmd_up(
         .then(|| zeroweft_net::ExitNodeManager::new(tun_name.clone()));
     if let Some(ref mut mgr) = exit_mgr {
         if exit_node.is_some() {
-            let aux_pins = resolve_aux_pin_ips(
-                cfg.discovery.relay_url.as_deref(),
-                &cfg.discovery.nostr_relays,
-            );
+            let mut pin_urls = effective_relays.clone();
+            pin_urls.extend(cfg.discovery.nostr_relays.iter().cloned());
+            let aux_pins = resolve_aux_pin_ips(None, &pin_urls);
             println!(
                 "exit-node: client mode active (IPv4-only; Linux fwmark={:#x} table={} aux_pins={})",
                 zeroweft_net::EXIT_NODE_FWMARK,
@@ -269,7 +273,6 @@ pub async fn cmd_up(
         }
     }
 
-    let network_secret = parse_network_secret(&cfg.discovery)?;
     let network_epoch = cfg.discovery.network_epoch;
     let mut multi = MultiDiscovery::new();
     if cfg.discovery.dht {

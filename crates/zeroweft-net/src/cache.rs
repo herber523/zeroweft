@@ -368,6 +368,75 @@ impl EndpointCache {
     }
 }
 
+/// Persisted `(seq, relay_urls)` state for `ZWRL1` relay-list anti-rollback
+/// and fast relay reconnect across restarts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RelayListCache {
+    pub seq: u64,
+    pub relay_urls: Vec<String>,
+}
+
+impl RelayListCache {
+    /// Loads and validates a cached relay list from `path`.
+    /// Returns `None` if missing, unreadable, corrupt, or invalid (logging a warning on corruption).
+    pub fn load(path: &Path) -> Option<Self> {
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "failed to read relay list cache");
+                return None;
+            }
+        };
+        let parsed: Self = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring corrupt relay list cache");
+                return None;
+            }
+        };
+        if parsed.relay_urls.len() > zeroweft_core::MAX_RELAY_URLS {
+            tracing::warn!(
+                path = %path.display(),
+                count = parsed.relay_urls.len(),
+                "ignoring relay list cache exceeding MAX_RELAY_URLS"
+            );
+            return None;
+        }
+        if parsed
+            .relay_urls
+            .iter()
+            .any(|u| zeroweft_core::validate_relay_url(u).is_err())
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "ignoring relay list cache containing invalid URL"
+            );
+            return None;
+        }
+        Some(parsed)
+    }
+
+    /// Atomically writes the relay list cache to `path` with `0600` permissions on Unix.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let body =
+            serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(tmp, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +530,44 @@ mod tests {
         let local = EnrollClaim::local([1; 16], claimant.node_id());
         assert!(!local.verify_at(now));
         assert!(local.encode_gossip().is_none());
+    }
+
+    #[test]
+    fn relay_list_cache_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!("zw-relay-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("relay_list.json");
+
+        let cache = RelayListCache {
+            seq: 42,
+            relay_urls: vec![
+                "wss://r1.example.com:51878".to_string(),
+                "wss://r2.example.com:51878".to_string(),
+            ],
+        };
+        cache.save(&path).unwrap();
+        assert_eq!(RelayListCache::load(&path), Some(cache));
+
+        // Invalid URL rejected.
+        fs::write(
+            &path,
+            r#"{"seq":50,"relay_urls":["https://bad.example.com"]}"#,
+        )
+        .unwrap();
+        assert!(RelayListCache::load(&path).is_none());
+
+        // Over MAX_RELAY_URLS rejected.
+        fs::write(
+            &path,
+            r#"{"seq":50,"relay_urls":["wss://a","wss://b","wss://c","wss://d","wss://e"]}"#,
+        )
+        .unwrap();
+        assert!(RelayListCache::load(&path).is_none());
+
+        // Corrupt JSON rejected gracefully.
+        fs::write(&path, "{not json").unwrap();
+        assert!(RelayListCache::load(&path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
