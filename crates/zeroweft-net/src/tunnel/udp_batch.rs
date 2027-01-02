@@ -4,9 +4,11 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 
+use nix::cmsg_space;
 use nix::errno::Errno;
 use nix::sys::socket::{
-    recvmmsg, sendmmsg, sendmsg, ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage,
+    recvmmsg, recvmsg, sendmmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags,
+    MultiHeaders, SockaddrStorage,
 };
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -19,10 +21,37 @@ pub(super) const UDP_BATCH_SIZE: usize = 64;
 /// Maximum per-segment UDP payload eligible for Linux `UDP_SEGMENT` (UDP GSO).
 const MAX_GSO_SEGMENT_LEN: usize = 1472;
 
-/// Maximum total concatenated UDP GSO datagram payload size.
+/// Maximum total concatenated UDP GSO/GRO datagram payload size.
 const MAX_GSO_TOTAL_BYTES: usize = 65_535;
 
-/// Reusable pre-allocated state for Linux `recvmmsg` / `sendmmsg` / `UDP_SEGMENT` batch I/O.
+/// Receive buffer size for a single coalesced Linux `UDP_GRO` super-datagram.
+const MAX_GRO_RX_BYTES: usize = 65_536;
+
+/// Splits a coalesced UDP GRO payload into `(start, end)` segment byte ranges.
+/// When `gso_size` is `Some(sz)` with `0 < sz < total_len`, emits contiguous `sz`-byte
+/// ranges (trailing range may be shorter). Otherwise emits one `(0, total_len)` range.
+fn for_each_gro_segment(
+    total_len: usize,
+    gso_size: Option<usize>,
+    mut f: impl FnMut(usize, usize),
+) {
+    if total_len == 0 {
+        return;
+    }
+    match gso_size {
+        Some(sz) if sz > 0 && sz < total_len => {
+            let mut off = 0usize;
+            while off < total_len {
+                let end = off.saturating_add(sz).min(total_len);
+                f(off, end);
+                off = end;
+            }
+        }
+        _ => f(0, total_len),
+    }
+}
+
+/// Reusable pre-allocated state for Linux `recvmmsg` / `sendmmsg` / `UDP_SEGMENT` / `UDP_GRO` I/O.
 ///
 /// `MultiHeaders` contains raw pointers and is `!Send`, so headers are
 /// allocated per synchronous `try_io` call rather than stored on `Tunnel`.
@@ -32,6 +61,8 @@ pub(super) struct UdpBatchIo {
     gso_disabled: bool,
     pub(super) rx_bufs: Vec<Vec<u8>>,
     pub(super) rx_meta: Vec<(usize, usize, SocketAddr)>,
+    pub(super) gro_rx_buf: Vec<u8>,
+    gro_cmsg: Vec<u8>,
 }
 
 fn _assert_send<T: Send>() {}
@@ -47,7 +78,52 @@ impl UdpBatchIo {
                 .map(|_| vec![0u8; UDP_BUF_SIZE])
                 .collect(),
             rx_meta: Vec::with_capacity(UDP_BATCH_SIZE),
+            gro_rx_buf: vec![0u8; MAX_GRO_RX_BYTES],
+            gro_cmsg: vec![0u8; cmsg_space!(i32).max(64)],
         }
+    }
+
+    /// Receives one possibly coalesced `UDP_GRO` super-datagram via non-blocking `recvmsg`.
+    ///
+    /// Populates `self.rx_meta` with `(start_offset, len, normalized_src)` indexing
+    /// `self.gro_rx_buf`. Non-coalesced packets (no `UdpGroSegments` cmsg) emit a single entry.
+    pub(super) fn recv_gro(&mut self, socket: &UdpSocket) -> io::Result<usize> {
+        self.rx_meta.clear();
+        let fd = socket.as_raw_fd();
+        let gro_rx_buf = &mut self.gro_rx_buf;
+        let gro_cmsg = &mut self.gro_cmsg;
+        let rx_meta = &mut self.rx_meta;
+
+        socket.try_io(Interest::READABLE, || {
+            let mut iovs = [IoSliceMut::new(gro_rx_buf.as_mut_slice())];
+            let msg = recvmsg::<SockaddrStorage>(
+                fd,
+                &mut iovs,
+                Some(gro_cmsg.as_mut_slice()),
+                MsgFlags::MSG_DONTWAIT,
+            )
+            .map_err(io::Error::from)?;
+            let bytes = msg.bytes;
+            let Some(ref storage) = msg.address else {
+                return Ok(0);
+            };
+            let Some(addr) = storage_to_socket_addr(storage) else {
+                return Ok(0);
+            };
+            let src = normalize_addr(addr);
+            let mut gso_size: Option<usize> = None;
+            for cmsg in msg.cmsgs().map_err(io::Error::from)? {
+                if let ControlMessageOwned::UdpGroSegments(sz) = cmsg {
+                    if sz > 0 {
+                        gso_size = Some(sz as usize);
+                    }
+                }
+            }
+            for_each_gro_segment(bytes, gso_size, |start, end| {
+                rx_meta.push((start, end - start, src));
+            });
+            Ok(rx_meta.len())
+        })
     }
 
     /// Receives up to `UDP_BATCH_SIZE` datagrams in a single non-blocking `recvmmsg` syscall.
@@ -243,5 +319,29 @@ fn storage_to_socket_addr(storage: &SockaddrStorage) -> Option<SocketAddr> {
         Some(SocketAddr::from(*v4))
     } else {
         storage.as_sockaddr_in6().map(|v6| SocketAddr::from(*v6))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::for_each_gro_segment;
+
+    #[test]
+    fn gro_segment_splitting_handles_coalesced_and_single() {
+        let mut segs = Vec::new();
+        for_each_gro_segment(3000, Some(1280), |s, e| segs.push((s, e)));
+        assert_eq!(segs, vec![(0, 1280), (1280, 2560), (2560, 3000)]);
+
+        segs.clear();
+        for_each_gro_segment(900, None, |s, e| segs.push((s, e)));
+        assert_eq!(segs, vec![(0, 900)]);
+
+        segs.clear();
+        for_each_gro_segment(900, Some(1280), |s, e| segs.push((s, e)));
+        assert_eq!(segs, vec![(0, 900)]);
+
+        segs.clear();
+        for_each_gro_segment(0, Some(1280), |s, e| segs.push((s, e)));
+        assert!(segs.is_empty());
     }
 }

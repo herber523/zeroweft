@@ -26,8 +26,8 @@ use zeroweft_tun::{extract_src_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 use crate::acl::{allow_packet, AclRule};
 
 #[cfg(not(target_os = "linux"))]
-use super::{normalize_addr, IO_BATCH_SIZE, UDP_BUF_SIZE};
-use super::{TUN_BUF_SIZE, TUN_TX_POOL_CAP};
+use super::{normalize_addr, UDP_BUF_SIZE};
+use super::{IO_BATCH_SIZE, TUN_BUF_SIZE, TUN_TX_POOL_CAP};
 
 /// Capacity of the fast-path RX -> main-loop fallback channel (control, roaming, unknown index).
 pub(super) const SLOW_RX_CHANNEL_CAP: usize = 1024;
@@ -109,6 +109,8 @@ pub(super) async fn run_rx_loop<T: AsyncTun + 'static>(args: RxLoopArgs<T>) {
 
     #[cfg(target_os = "linux")]
     let mut udp_batch = super::udp_batch::UdpBatchIo::new();
+    #[cfg(target_os = "linux")]
+    let use_udp_gro = super::udp_gro_enabled(&socket);
     #[cfg(not(target_os = "linux"))]
     let mut udp_buf = vec![0u8; UDP_BUF_SIZE];
 
@@ -124,43 +126,88 @@ pub(super) async fn run_rx_loop<T: AsyncTun + 'static>(args: RxLoopArgs<T>) {
                 let _ = err_tx.send(e);
                 return;
             }
-            match udp_batch.recv_batch(&socket) {
-                Ok(0) => continue,
-                Ok(_) => {
-                    let table = table_rx.borrow().clone();
-                    let now_ms = started_at.elapsed().as_millis() as u64;
-                    let mut ctx = DecryptCtx {
-                        table: &table,
-                        now_ms,
-                        target_buf_cap,
-                        pool: &mut tun_tx_pool,
-                        out: &mut tun_tx_scratch,
-                        slow_rx: &slow_rx,
-                        slow_rx_drops: &slow_rx_drops,
-                        last_drop_warn_ms: &mut last_drop_warn_ms,
-                    };
-                    let meta = std::mem::take(&mut udp_batch.rx_meta);
-                    let bufs = std::mem::take(&mut udp_batch.rx_bufs);
-                    for (idx, len, src) in meta.iter() {
-                        ctx.process_one(&bufs[*idx][..*len], *src);
+            if use_udp_gro {
+                let table = table_rx.borrow().clone();
+                let now_ms = started_at.elapsed().as_millis() as u64;
+                let mut ctx = DecryptCtx {
+                    table: &table,
+                    now_ms,
+                    target_buf_cap,
+                    pool: &mut tun_tx_pool,
+                    out: &mut tun_tx_scratch,
+                    slow_rx: &slow_rx,
+                    slow_rx_drops: &slow_rx_drops,
+                    last_drop_warn_ms: &mut last_drop_warn_ms,
+                };
+                for _ in 0..IO_BATCH_SIZE {
+                    match udp_batch.recv_gro(&socket) {
+                        Ok(0) => continue,
+                        Ok(_) => {
+                            let meta = std::mem::take(&mut udp_batch.rx_meta);
+                            let buf = std::mem::take(&mut udp_batch.gro_rx_buf);
+                            for (off, len, src) in meta.iter() {
+                                if let Some(pkt) = buf.get(*off..off.saturating_add(*len)) {
+                                    ctx.process_one(pkt, *src);
+                                }
+                            }
+                            udp_batch.rx_meta = meta;
+                            udp_batch.gro_rx_buf = buf;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "udp recvmsg(GRO) failed; stopping rx task");
+                            let _ = err_tx.send(e);
+                            return;
+                        }
                     }
-                    udp_batch.rx_meta = meta;
-                    udp_batch.rx_bufs = bufs;
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "udp recvmmsg failed; stopping rx task");
-                    let _ = err_tx.send(e);
-                    return;
+            } else {
+                match udp_batch.recv_batch(&socket) {
+                    Ok(0) => continue,
+                    Ok(_) => {
+                        let table = table_rx.borrow().clone();
+                        let now_ms = started_at.elapsed().as_millis() as u64;
+                        let mut ctx = DecryptCtx {
+                            table: &table,
+                            now_ms,
+                            target_buf_cap,
+                            pool: &mut tun_tx_pool,
+                            out: &mut tun_tx_scratch,
+                            slow_rx: &slow_rx,
+                            slow_rx_drops: &slow_rx_drops,
+                            last_drop_warn_ms: &mut last_drop_warn_ms,
+                        };
+                        let meta = std::mem::take(&mut udp_batch.rx_meta);
+                        let bufs = std::mem::take(&mut udp_batch.rx_bufs);
+                        for (idx, len, src) in meta.iter() {
+                            ctx.process_one(&bufs[*idx][..*len], *src);
+                        }
+                        udp_batch.rx_meta = meta;
+                        udp_batch.rx_bufs = bufs;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "udp recvmmsg failed; stopping rx task");
+                        let _ = err_tx.send(e);
+                        return;
+                    }
                 }
             }
         }

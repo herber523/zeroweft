@@ -227,6 +227,36 @@ impl TunnelConfig {
 /// Best-effort UDP socket receive/send buffer size to absorb TCP bursts.
 const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
+/// Parses the `ZW_UDP_GRO` env value; enabled by default unless explicitly set
+/// to `0`, `false`, `no`, or `off`.
+pub fn parse_udp_gro_flag(val: Option<&str>) -> bool {
+    val.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Returns `true` unless `ZW_UDP_GRO=0` (or `false`/`no`/`off`) disables Linux `UDP_GRO`.
+pub fn udp_gro_requested_from_env() -> bool {
+    parse_udp_gro_flag(std::env::var("ZW_UDP_GRO").ok().as_deref())
+}
+
+/// Returns whether Linux `UDP_GRO` receive coalescing is active on `socket`.
+pub fn udp_gro_enabled(socket: &UdpSocket) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        nix::sys::socket::getsockopt(socket, nix::sys::socket::sockopt::UdpGroSegment)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        false
+    }
+}
+
 fn configure_udp_socket(socket: &Socket) {
     let _ = socket.set_reuse_address(true);
     #[cfg(target_os = "linux")]
@@ -239,6 +269,9 @@ fn configure_udp_socket(socket: &Socket) {
         }
         if setsockopt(socket, sockopt::SndBufForce, &UDP_SOCKET_BUF_BYTES).is_err() {
             let _ = socket.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+        }
+        if udp_gro_requested_from_env() {
+            let _ = setsockopt(socket, sockopt::UdpGroSegment, &true);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2200,5 +2233,16 @@ mod tests {
         tunnel.flush_tun_tx().await;
         assert_eq!(tunnel.tun_tx_pool.len(), TUN_TX_POOL_CAP);
         assert!(tunnel.tun_tx_scratch.is_empty());
+    }
+
+    #[test]
+    fn parse_udp_gro_flag_defaults_on_and_respects_disable() {
+        assert!(parse_udp_gro_flag(None));
+        assert!(parse_udp_gro_flag(Some("1")));
+        assert!(parse_udp_gro_flag(Some("true")));
+        assert!(!parse_udp_gro_flag(Some("0")));
+        assert!(!parse_udp_gro_flag(Some(" false ")));
+        assert!(!parse_udp_gro_flag(Some("off")));
+        assert!(!parse_udp_gro_flag(Some("NO")));
     }
 }
