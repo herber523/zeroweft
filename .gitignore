@@ -1,2 +1,4 @@
 /target
 fuzz/target/
+android/jni/target/
+android/app/lib/
