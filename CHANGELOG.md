@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.7.0 — 2027-01-02
+
+1 Gbps milestone in 100% safe Rust: Linux TUN GRO reusable buffer pool, pure
+`recvmmsg`, and dedicated concurrent RX fast path (**`1,003.9 Mbps` TCP** —
+`5.52×` vs `v0.4.1`, `54.4%` of kernel WireGuard `1,845.8 Mbps` on the same
+VM, **`0.34 ms` Avg RTT**, **`~8.4 MB` RSS**, under `#![forbid(unsafe_code)]`
+with zero wire-format changes).
+
+### Performance (Linux)
+- **Linux TUN GRO 64 KiB reusable buffer pool** (`TUN_GRO_BUF_CAP`): fixed
+  `0%` GRO coalescing caused by `InsufficientCap`, cutting receiver `write()`
+  syscalls by **`81.3%`** and lifting TCP throughput from **`433.3 → 658.5 Mbps`**.
+- **Pure Linux `recvmmsg` + dedicated concurrent RX fast path (`rx_fast.rs`)**:
+  - Replaced `socket.recv_from()` + `udp_batch.recv_batch()` with
+    `socket.readable().await` + `udp_batch.recv_batch`, eliminating the 1:1
+    `recvfrom` syscall so packet 0 lands in the same GRO batch.
+  - Added symmetric `rx_fast.rs` task with wait-free
+    `watch<Arc<RxFastTable>>` keyed by `receiver_index: u32`, shared
+    `Arc<Mutex<ReplayWindow>>` (no double-accept across fast/slow paths),
+    fail-closed in-place AEAD decryption directly into recycled
+    `TUN_GRO_BUF_CAP` buffers, exact inbound source-IP + ACL enforcement, and
+    atomic `fast_last_rx_ms` / `rx_bytes` / `rx_packets` tracking.
+  - Hardened `slow_rx` fallback with zero-alloc `try_reserve()` and a
+    128-slot control-packet reserve against spoofed `0x02` floods, plus clean
+    `rx_fast` exit/error propagation and `recvmmsg` `Ok(0)` readiness clearing.
+  - Lifted TCP throughput from **`658.5 → 1,003.9 Mbps`**.
+
+### Measured Linux netns benchmark (Debian 12, 2 vCPU, MTU 1280)
+- TCP throughput: **`1,003.9 Mbps`** (`54.4%` of kernel WireGuard's `1,845.8 Mbps`, **`5.52×`** vs `v0.4.1`'s `182.0 Mbps`)
+- Avg RTT: **`0.34 ms`** (vs kernel WireGuard `0.20 ms`)
+- UDP 1280 B goodput: **`~440 Mbps`** (`1,231.4 Mbps` @ `64.3%` loss — `79%` of kernel WireGuard's `~555 Mbps`)
+- Small-packet UDP PPS: `64 B` → **`50,799 rx pps`** (`26.01 Mbps` goodput, `0.017 ms` jitter — `10×` lower than `v0.6.0`); `256 B` → **`49,161 rx pps`** (`100.68 Mbps` goodput, `0.028 ms` jitter)
+- Relay-path TCP steady state (`zw relay` WebSocket): **`109.35 / 108.43 Mbps`**, zero `slow_tx_drops` warnings
+- Startup RSS: **`8,412 KB`** (`~8.4 MB`)
+
 ## v0.6.0 — 2027-01-02
 
 Multi-core TX/RX data plane, Linux `UDP_SEGMENT` (UDP GSO), and blind-audit
