@@ -1,6 +1,8 @@
 use rand_core::OsRng;
 use zeroweft_core::crypto::HybridSecrets;
-use zeroweft_core::{CookieGuard, Identity, SessionKeys, SUITE_X25519_MLKEM768_ED25519};
+use zeroweft_core::{
+    CookieGuard, Identity, SessionKeys, SignedEpochKey, SUITE_X25519_MLKEM768_ED25519,
+};
 
 #[test]
 fn debug_output_redacts_all_secret_material() {
@@ -46,4 +48,13 @@ fn debug_output_redacts_all_secret_material() {
     assert!(keys_dbg.contains("<redacted>"));
     assert!(keys_dbg.contains("send_key"));
     assert!(keys_dbg.contains("recv_key"));
+
+    let admin = Identity::generate(&mut OsRng);
+    let epoch_key = SignedEpochKey::sign(&admin, 2, [0x77u8; 32], 1_700_000_000);
+    let epoch_dbg = format!("{epoch_key:?}");
+    assert!(epoch_dbg.contains("<redacted>"));
+    assert!(
+        !epoch_dbg.contains("119, 119, 119"),
+        "SignedEpochKey leaked secret key bytes"
+    );
 }

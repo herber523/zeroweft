@@ -199,21 +199,27 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             }
         }
 
-        let Some(node_id) = self.resolve_handshake_peer(&raw, Some(src)) else {
+        let Some((node_id, preverified_outcome)) = self.resolve_handshake_peer(&raw, Some(src))
+        else {
             return;
         };
         if self.is_revoked(&node_id) {
             return;
         }
 
-        let Some(peer) = self.peers.get_mut(&node_id) else {
-            return;
+        let outcome = match preverified_outcome {
+            Some(outcome) => outcome,
+            None => {
+                let Some(peer) = self.peers.get_mut(&node_id) else {
+                    return;
+                };
+                peer.engine.handle_reassembled_handshake_at(
+                    &raw,
+                    Some(crate::util::unix_now_nanos()),
+                    &mut OsRng,
+                )
+            }
         };
-        let outcome = peer.engine.handle_reassembled_handshake_at(
-            &raw,
-            Some(crate::util::unix_now_nanos()),
-            &mut OsRng,
-        );
         self.apply_outcome(node_id, src, now, outcome).await;
     }
 
@@ -269,7 +275,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         &mut self,
         raw: &[u8],
         src: Option<SocketAddr>,
-    ) -> Option<NodeId> {
+    ) -> Option<(NodeId, Option<zeroweft_core::ReceiveOutcome>)> {
         // Relay-path handshakes reach here without `handle_handshake_chunk`;
         // apply the same stale-blocklist refusal before dynamic admission.
         if self.refuse_for_stale_blocklist(raw, Instant::now()) {
@@ -279,7 +285,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             Some(HS_MSG_INIT) if raw.len() >= 38 => {
                 let node_id: NodeId = raw[6..38].try_into().ok()?;
                 if self.peers.get(&node_id).is_some() {
-                    return Some(node_id);
+                    return Some((node_id, None));
                 }
                 // Unknown peer: admit only with a fresh verified NodeCert.
                 let fresh = self.pending_certs.get(&node_id).is_some_and(|(_, _, t)| {
@@ -316,6 +322,11 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         return None;
                     }
                     if self.peers.add_dynamic(node_id, src) {
+                        // Reuse the verified SessionEngine and outcome instead of running
+                        // ML-KEM-768 encapsulation a second time.
+                        if let Some(peer) = self.peers.get_mut(&node_id) {
+                            peer.engine = probe;
+                        }
                         if let Some(id) = delegation_id {
                             // Local-only record: the claimant is the peer and
                             // we do not hold its private key, so we cannot
@@ -332,14 +343,16 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                                 serde_json::json!({"peer": short_node_id(&node_id)}),
                             );
                         }
-                        return Some(node_id);
+                        return Some((node_id, Some(probe_out)));
                     }
                 }
                 None
             }
             Some(HS_MSG_RESP) if raw.len() >= 9 => {
                 let receiver_index = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]);
-                self.peers.node_id_by_index(receiver_index)
+                self.peers
+                    .node_id_by_index(receiver_index)
+                    .map(|id| (id, None))
             }
             _ => None,
         }

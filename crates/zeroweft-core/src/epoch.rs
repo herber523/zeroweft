@@ -13,6 +13,7 @@
 //! config and restart before discovery uses the new secret/epoch.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::{Identity, NodeId};
 use crate::CoreError;
@@ -58,11 +59,12 @@ impl std::error::Error for EpochError {}
 /// `key` is secret material: it must only be distributed to current members
 /// (never to revoked/removed peers) over a private channel, or in-band over
 /// established encrypted sessions to non-revoked peers.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SignedEpochKey {
     pub epoch: u32,
     pub key: [u8; 32],
     pub issued_at: u64,
+    #[zeroize(skip)]
     pub admin_sig: [u8; 64],
 }
 

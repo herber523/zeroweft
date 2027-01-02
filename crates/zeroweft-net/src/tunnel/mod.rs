@@ -1339,7 +1339,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let path = self.endpoint_cache_path.clone()?;
         let cache = self.endpoint_cache.clone();
         Some(tokio::task::spawn_blocking(move || {
-            let _ = cache.save(&path);
+            if let Err(e) = cache.save(&path) {
+                tracing::warn!(path = %path.display(), error = %e, "endpoint cache save failed");
+            }
         }))
     }
 
@@ -1450,9 +1452,16 @@ async fn accept_ipc(
 #[cfg(unix)]
 async fn write_ipc_snapshot(mut stream: tokio::net::UnixStream, snap: &TunnelStatusSnapshot) {
     use tokio::io::AsyncWriteExt;
-    if let Ok(mut json) = serde_json::to_vec(snap) {
-        json.push(b'\n');
-        let _ = stream.write_all(&json).await;
+    match serde_json::to_vec(snap) {
+        Ok(mut json) => {
+            json.push(b'\n');
+            if let Err(e) = stream.write_all(&json).await {
+                tracing::warn!(error = %e, "IPC snapshot write failed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "IPC snapshot serialization failed");
+        }
     }
 }
 

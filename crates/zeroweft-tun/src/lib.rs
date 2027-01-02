@@ -76,8 +76,16 @@ pub trait AsyncTun: Send + Sync {
         offset: usize,
     ) -> impl Future<Output = io::Result<usize>> + Send {
         async move {
-            let n = self.read_packet(&mut bufs[0][offset..]).await?;
-            sizes[0] = n;
+            let Some(first) = bufs.first_mut().and_then(|b| b.get_mut(offset..)) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid batch buffer or offset",
+                ));
+            };
+            let n = self.read_packet(first).await?;
+            if let Some(slot) = sizes.first_mut() {
+                *slot = n.min(first.len());
+            }
             Ok(1)
         }
     }
@@ -90,8 +98,16 @@ pub trait AsyncTun: Send + Sync {
         sizes: &mut [usize],
         offset: usize,
     ) -> io::Result<usize> {
-        let n = self.try_read_packet(&mut bufs[0][offset..])?;
-        sizes[0] = n;
+        let Some(first) = bufs.first_mut().and_then(|b| b.get_mut(offset..)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid batch buffer or offset",
+            ));
+        };
+        let n = self.try_read_packet(first)?;
+        if let Some(slot) = sizes.first_mut() {
+            *slot = n.min(first.len());
+        }
         Ok(1)
     }
 
@@ -252,6 +268,12 @@ impl AsyncTun for RealTun {
     async fn write_packet(&self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         if self.offload_enabled {
+            if !has_valid_l3_header(buf) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed L3 packet header rejected before GRO",
+                ));
+            }
             let mut framed = vec![0u8; TUN_HEADROOM + buf.len()];
             framed[TUN_HEADROOM..].copy_from_slice(buf);
             let mut gro = self.gro_table.lock().await;
@@ -304,9 +326,11 @@ impl AsyncTun for RealTun {
         sizes: &mut [usize],
         offset: usize,
     ) -> io::Result<usize> {
-        self.device
+        let count = self
+            .device
             .recv_multiple(raw_buf, bufs, sizes, offset)
-            .await
+            .await?;
+        Ok(clamp_packet_sizes(bufs, sizes, count, offset))
     }
 
     #[cfg(target_os = "linux")]
@@ -317,14 +341,61 @@ impl AsyncTun for RealTun {
         sizes: &mut [usize],
         offset: usize,
     ) -> io::Result<usize> {
-        self.device.try_recv_multiple(raw_buf, bufs, sizes, offset)
+        let count = self
+            .device
+            .try_recv_multiple(raw_buf, bufs, sizes, offset)?;
+        Ok(clamp_packet_sizes(bufs, sizes, count, offset))
     }
 
     #[cfg(target_os = "linux")]
     async fn write_packets(&self, bufs: &mut [Vec<u8>], offset: usize) -> io::Result<usize> {
+        // Validate L3 header lengths (IPv4 IHL >= 5, IPv6 >= 40) before passing to GROTable.
+        let mut valid_count = 0usize;
+        for i in 0..bufs.len() {
+            let ok = bufs[i].get(offset..).is_some_and(has_valid_l3_header);
+            if ok {
+                if i != valid_count {
+                    bufs.swap(i, valid_count);
+                }
+                valid_count += 1;
+            }
+        }
+        if valid_count == 0 {
+            return Ok(0);
+        }
         let mut gro = self.gro_table.lock().await;
-        self.device.send_multiple(&mut gro, bufs, offset).await
+        self.device
+            .send_multiple(&mut gro, &mut bufs[..valid_count], offset)
+            .await
     }
+}
+
+/// Validates that `pkt` has a complete, non-truncated IPv4 (`IHL >= 5`) or IPv6
+/// (`>= 40` bytes) header before handing it to Linux `GROTable`.
+pub fn has_valid_l3_header(pkt: &[u8]) -> bool {
+    let Some(&first) = pkt.first() else {
+        return false;
+    };
+    match first >> 4 {
+        4 => {
+            let ihl = usize::from(first & 0x0f);
+            ihl >= 5 && pkt.len() >= ihl * 4
+        }
+        6 => pkt.len() >= 40,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_packet_sizes(bufs: &[Vec<u8>], sizes: &mut [usize], count: usize, offset: usize) -> usize {
+    let safe_count = count.min(bufs.len()).min(sizes.len());
+    for (buf, size) in bufs.iter().zip(sizes.iter_mut()).take(safe_count) {
+        let max_len = buf.len().saturating_sub(offset);
+        if *size > max_len {
+            *size = max_len;
+        }
+    }
+    safe_count
 }
 
 /// Channel-backed in-memory TUN device for rootless integration testing.
@@ -452,5 +523,34 @@ pub fn extract_dst_ip(packet: &[u8]) -> Option<IpAddr> {
             Some(IpAddr::V6(Ipv6Addr::from(octets)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l3_header_validation_rejects_short_ipv4_ihl() {
+        assert!(!has_valid_l3_header(&[]));
+        // IPv4 with IHL = 4 (< 5, invalid)
+        let mut bad_ihl = [0u8; 20];
+        bad_ihl[0] = 0x44;
+        assert!(!has_valid_l3_header(&bad_ihl));
+        // IPv4 with IHL = 6 (24 bytes) but only 20 bytes present
+        let mut truncated_opts = [0u8; 20];
+        truncated_opts[0] = 0x46;
+        assert!(!has_valid_l3_header(&truncated_opts));
+        // Valid minimal IPv4 (IHL = 5, 20 bytes)
+        let mut valid_v4 = [0u8; 20];
+        valid_v4[0] = 0x45;
+        assert!(has_valid_l3_header(&valid_v4));
+        // IPv6 truncated vs valid
+        let mut short_v6 = [0u8; 39];
+        short_v6[0] = 0x60;
+        assert!(!has_valid_l3_header(&short_v6));
+        let mut valid_v6 = [0u8; 40];
+        valid_v6[0] = 0x60;
+        assert!(has_valid_l3_header(&valid_v6));
     }
 }
