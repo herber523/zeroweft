@@ -1,5 +1,47 @@
 # Changelog
 
+## v0.6.0 — 2027-01-02
+
+Multi-core TX/RX data plane, Linux `UDP_SEGMENT` (UDP GSO), and blind-audit
+hardening (**`433.3 Mbps` TCP** — `+60%` vs `v0.5.0`, **`2.38×`** vs `v0.4.1` —
+and **`~401 Mbps` UDP goodput**, `76%` of kernel WireGuard, under 100%
+`#![forbid(unsafe_code)]` with zero wire-format changes).
+
+### Performance (Linux)
+- **Dedicated concurrent TX fast-path task** (`tx_fast.rs`): runs
+  `TUN read/GSO -> route -> encrypt -> UDP send` concurrently with UDP RX and
+  control plane across CPU cores using shared `Arc<AtomicU64>` nonces, wait-free
+  `tokio::sync::watch<Arc<TxFastTable>>` snapshots (rebuilt only on state
+  changes), a 1024-entry slow-path fallback channel with batch draining and
+  `slow_tx_drops` counter/warnings, TUN read error propagation via oneshot, and
+  per-peer `fast_last_tx_ms` for NAT mapping recovery and keepalives.
+- **Safe Linux `UDP_SEGMENT` (UDP GSO) coalescing**: uses `nix 0.32`
+  `ControlMessage::UdpGsoSegments` to send uniform same-destination bursts in a
+  single `sendmsg` syscall, automatically disabling GSO and falling back to
+  `sendmmsg` on `EINVAL`/`EIO`/`EOPNOTSUPP`/`EMSGSIZE`/`ENOBUFS`.
+
+### Measured Linux netns benchmark (Debian 12, 2 vCPU, MTU 1280)
+- TCP throughput: **`433.3 Mbps`** (`+60%` vs `v0.5.0`'s `270.2 Mbps`, **`2.38×`** vs `v0.4.1`'s `182.0 Mbps`)
+- UDP goodput: **`~401 Mbps`** (`1514.3 Mbps`, `73.5%` loss — `76%` of kernel WireGuard's `~526 Mbps`)
+- Latency / memory: `0.62 ms` avg RTT, `8488 KB` (`~8.3 MB`) RSS
+
+### Security & reliability hardening (Issue #47 + PR #46 review)
+- Fail-closed `MAX_SESSION_MESSAGES = 2^32` nonce ceiling (SPEC §4) in both
+  `SessionKeys` and `TxSessionHandle` (never wraps or reuses nonces).
+- `SignedEpochKey` now derives `Zeroize` + `ZeroizeOnDrop` with redaction
+  verified in `secret_redaction.rs`; compile-time `ZeroizeOnDrop` assertion on
+  `ChaCha20Poly1305`.
+- Reused the verified `SessionEngine` and `ReceiveOutcome` on dynamic
+  `NodeCert` admission (eliminating double ML-KEM-768 encapsulation).
+- Validated IPv4 `IHL >= 5` and IPv6 `>= 40` byte headers before Linux
+  `GROTable` coalescing (`has_valid_l3_header` + unit test).
+- Guarded `RealTun::try_read_packet` to strip `virtio_net_hdr` when offload is
+  enabled and clamped/bounds-checked `AsyncTun` / `RealTun` batch slice lengths.
+- Handled `EINTR` (`ErrorKind::Interrupted`) on UDP receive loops without
+  terminating the tunnel, guarded `slow_tx_rx` / `maint_rx` against `None`
+  busy-spinning, and logged errors across TUN write, `EndpointCache::save`,
+  `relay.send`, IPC snapshot write, and partial `sendmmsg` paths.
+
 ## v0.5.0 — 2027-01-01
 
 Linux data-path batching and offload release (**+48.5% TCP** and **+36% UDP
