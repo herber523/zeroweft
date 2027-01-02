@@ -67,12 +67,19 @@ impl UdpBatchIo {
                 .collect();
             let results = recvmmsg(fd, &mut rx_headers, &mut iovs, MsgFlags::MSG_DONTWAIT, None)
                 .map_err(io::Error::from)?;
+            let mut raw_count = 0usize;
             for (i, msg) in results.enumerate() {
+                raw_count += 1;
                 if let Some(ref storage) = msg.address {
                     if let Some(addr) = storage_to_socket_addr(storage) {
                         rx_meta.push((i, msg.bytes, normalize_addr(addr)));
                     }
                 }
+            }
+            if raw_count == 0 {
+                // Ensure `try_io` clears tokio's readiness bit so callers waiting on
+                // `socket.readable().await` never busy-spin on an empty `Ok(0)` return.
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
             Ok(rx_meta.len())
         })

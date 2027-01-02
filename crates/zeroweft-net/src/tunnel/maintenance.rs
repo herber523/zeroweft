@@ -374,7 +374,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 continue;
             }
             let is_stale = self.peers.get(&node_id).is_some_and(|p| {
-                p.last_authenticated_rx
+                p.effective_last_rx(started_at)
                     .is_some_and(|t| now.duration_since(t) > self.stale_peer_timeout)
             });
             if is_stale {
@@ -405,7 +405,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 direct_path_suspect(
                     p.engine.is_established(),
                     p.endpoint.is_some(),
-                    p.last_authenticated_rx,
+                    p.effective_last_rx(started_at),
                     p.effective_last_tx(self.started_at),
                     now,
                     suspect_after,

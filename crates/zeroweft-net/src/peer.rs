@@ -59,6 +59,10 @@ pub struct PeerEntry {
     pub fast_tx_packets: Arc<AtomicU64>,
     /// Monotonic milliseconds since tunnel start + 1 (`0` = no fast-path TX yet).
     pub fast_last_tx_ms: Arc<AtomicU64>,
+    pub fast_rx_bytes: Arc<AtomicU64>,
+    pub fast_rx_packets: Arc<AtomicU64>,
+    /// Monotonic milliseconds since tunnel start + 1 (`0` = no fast-path RX yet).
+    pub fast_last_rx_ms: Arc<AtomicU64>,
     pub prev_tx_bytes: u64,
     pub prev_rx_bytes: u64,
     pub tx_bps: u64,
@@ -103,6 +107,30 @@ impl PeerEntry {
         }
     }
 
+    pub fn total_rx_bytes(&self) -> u64 {
+        self.rx_bytes
+            .saturating_add(self.fast_rx_bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn total_rx_packets(&self) -> u64 {
+        self.rx_packets
+            .saturating_add(self.fast_rx_packets.load(Ordering::Relaxed))
+    }
+
+    /// Returns the most recent authenticated RX instant across both slow-path and fast-path receives.
+    pub fn effective_last_rx(&self, started_at: Instant) -> Option<Instant> {
+        let raw = self.fast_last_rx_ms.load(Ordering::Relaxed);
+        let fast = if raw == 0 {
+            None
+        } else {
+            Some(started_at + Duration::from_millis(raw - 1))
+        };
+        match (self.last_authenticated_rx, fast) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn record_tx(&mut self, bytes: usize) {
         self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
         self.tx_packets = self.tx_packets.saturating_add(1);
@@ -115,20 +143,21 @@ impl PeerEntry {
 
     pub fn sample_rates(&mut self, now: Instant) {
         let tx_now = self.total_tx_bytes();
+        let rx_now = self.total_rx_bytes();
         let Some(prev) = self.last_rate_sample else {
             self.last_rate_sample = Some(now);
             self.prev_tx_bytes = tx_now;
-            self.prev_rx_bytes = self.rx_bytes;
+            self.prev_rx_bytes = rx_now;
             return;
         };
         let elapsed = now.duration_since(prev).as_secs_f64();
         if elapsed >= 0.5 {
             let dtx = tx_now.saturating_sub(self.prev_tx_bytes) as f64;
-            let drx = self.rx_bytes.saturating_sub(self.prev_rx_bytes) as f64;
+            let drx = rx_now.saturating_sub(self.prev_rx_bytes) as f64;
             self.tx_bps = (dtx / elapsed) as u64;
             self.rx_bps = (drx / elapsed) as u64;
             self.prev_tx_bytes = tx_now;
-            self.prev_rx_bytes = self.rx_bytes;
+            self.prev_rx_bytes = rx_now;
             self.last_rate_sample = Some(now);
         }
     }
@@ -205,6 +234,9 @@ impl PeerTable {
                     fast_tx_bytes: Arc::new(AtomicU64::new(0)),
                     fast_tx_packets: Arc::new(AtomicU64::new(0)),
                     fast_last_tx_ms: Arc::new(AtomicU64::new(0)),
+                    fast_rx_bytes: Arc::new(AtomicU64::new(0)),
+                    fast_rx_packets: Arc::new(AtomicU64::new(0)),
+                    fast_last_rx_ms: Arc::new(AtomicU64::new(0)),
                     prev_tx_bytes: 0,
                     prev_rx_bytes: 0,
                     tx_bps: 0,
@@ -348,6 +380,9 @@ impl PeerTable {
                     fast_tx_bytes: Arc::new(AtomicU64::new(0)),
                     fast_tx_packets: Arc::new(AtomicU64::new(0)),
                     fast_last_tx_ms: Arc::new(AtomicU64::new(0)),
+                    fast_rx_bytes: Arc::new(AtomicU64::new(0)),
+                    fast_rx_packets: Arc::new(AtomicU64::new(0)),
+                    fast_last_rx_ms: Arc::new(AtomicU64::new(0)),
                     prev_tx_bytes: 0,
                     prev_rx_bytes: 0,
                     tx_bps: 0,
@@ -500,6 +535,8 @@ impl PeerTable {
             entry.candidate_endpoints.clear();
             entry.established_at = None;
             entry.last_authenticated_rx = None;
+            entry.fast_last_rx_ms.store(0, Ordering::Relaxed);
+            entry.fast_last_tx_ms.store(0, Ordering::Relaxed);
             entry.last_handshake_attempt = None;
             entry.last_discovery_lookup = None;
             entry.lookup_failures = 0;

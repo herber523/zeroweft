@@ -25,8 +25,8 @@ pub use cert::{
 pub use crypto::{
     compute_mac1, compute_mac2, derive_node_ipv4, derive_node_ipv6,
     derive_x25519_public_from_ed25519, derive_x25519_secret_from_ed25519, verify_bytes,
-    verify_mac1, verify_mac2, CookieGuard, Identity, NodeId, PeerConfig, SessionKeys,
-    TxSessionHandle,
+    verify_mac1, verify_mac2, CookieGuard, Identity, NodeId, PeerConfig, RxSessionHandle,
+    SessionKeys, TxSessionHandle,
 };
 pub use epoch::{EpochError, SignedEpochKey, EPOCH_GOSSIP_MAGIC, SIGNED_EPOCH_KEY_LEN};
 pub use reassembler::ChunkReassembler;

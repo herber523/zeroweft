@@ -35,10 +35,19 @@ Measured on `zeroweft-test-vm` (Debian 12, kernel `6.1.0-59-cloud-amd64`, 2 vCPU
 | `zeroweft v0.4.1` | 0.46 ms | 182.0 Mbps | 1100.5 Mbps (87.3% loss, ~140 Mbps goodput) | 4760 KB |
 | `zeroweft v0.4.2` | 0.51 ms | 190.3 Mbps (+4.6%) | 1636.8 Mbps (91.6% loss, ~138 Mbps goodput) | 4848 KB |
 | `zeroweft v0.5.0` | 0.58 ms | 270.2 Mbps (+48.5%) | 1345.8 Mbps (85.8% loss, ~191 Mbps goodput) | 8348 KB |
-| `zeroweft v0.6.0 (TX ∥ RX + UDP_SEGMENT GSO)` | 0.62 ms | **433.3 Mbps (+60% vs v0.5.0, 2.38× vs v0.4.1)** | 1514.3 Mbps (73.5% loss, **~401 Mbps goodput**) | 8488 KB |
-| `WireGuard (kernel)` | 0.32 ms | 1677.9 Mbps | 581.5 Mbps (9.6% loss, ~526 Mbps goodput) | kernel |
+| `zeroweft v0.6.0 (TX ∥ RX + UDP_SEGMENT GSO)` | 0.62 ms | 433.3 Mbps (+60% vs v0.5.0, 2.38× vs v0.4.1) | 1514.3 Mbps (73.5% loss, ~401 Mbps goodput) | 8488 KB |
+| `zeroweft v0.7.0 (GRO pool + pure recvmmsg + rx_fast)` | **0.34 ms** | **1,003.9 Mbps (54.4% of WG, 5.52× vs v0.4.1)** | 1,231.4 Mbps (64.3% loss, **~440 Mbps goodput**) | **8412 KB** |
+| `WireGuard (kernel)` | 0.20 ms | 1,845.8 Mbps | ~555 Mbps goodput | kernel |
 
-> **Analysis:** Combining a dedicated concurrent TX fast-path task (`TX ∥ RX` across CPU cores with `Arc<AtomicU64>` nonces and wait-free `watch<Arc<TxFastTable>>` snapshots) with safe Linux `UDP_SEGMENT` (UDP GSO) lifted userspace PQ TCP throughput from `270.2 -> 433.3 Mbps` (**+60% vs `v0.5.0`**, **2.38× vs `v0.4.1`**, **2.92× vs initial `148.2 Mbps`**) and UDP goodput from `~191 -> ~401 Mbps` (**76% of kernel WireGuard's `~526 Mbps`**), all under `#![forbid(unsafe_code)]` with zero wire-format changes.
+### v0.7.0 Small-Packet UDP PPS & Relay Steady State
+
+| Test | Throughput / Rate | Jitter / Notes |
+| --- | ---: | --- |
+| UDP 64 B | **50,799 rx pps** (`26.01 Mbps` goodput) | `0.017 ms` jitter (`10×` lower than `v0.6.0`) |
+| UDP 256 B | **49,161 rx pps** (`100.68 Mbps` goodput) | `0.028 ms` jitter |
+| Relay-path TCP (`zw relay` WebSocket) | **109.35 / 108.43 Mbps** | `0` `slow_tx_drops` warnings |
+
+> **Analysis:** Combining the 64 KiB reusable Linux TUN GRO buffer pool (`TUN_GRO_BUF_CAP`, fixing `InsufficientCap` 0% coalescing and cutting receiver `write()` syscalls by `81.3%`, `433.3 -> 658.5 Mbps`), pure `recvmmsg` (eliminating the 1:1 `recvfrom` syscall), and the dedicated concurrent `rx_fast.rs` task (`watch<Arc<RxFastTable>>`, shared `Arc<Mutex<ReplayWindow>>`, zero-copy in-place AEAD decryption) lifted userspace PQ TCP throughput to **`1,003.9 Mbps`** (**54.4%** of kernel WireGuard's `1,845.8 Mbps`, consistent `53.8%` ratio under steady-state burst-drained CPU, **`5.52×`** vs `v0.4.1`) with **`0.34 ms` avg RTT** and **`~440 Mbps` UDP goodput** (**79%** of kernel WireGuard's `~555 Mbps`), all under `#![forbid(unsafe_code)]` with zero wire-format changes.
 
 Reproduce on any Linux host with `iproute2`, `iputils-ping`, `iperf3`, and (optionally) `wireguard-tools`:
 

@@ -8,14 +8,14 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
-## Real-World Performance (v0.6.0)
+## Real-World Performance (v0.7.0)
 
 Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
 
-- **Memory:** `~8.3 MB RSS` (`8488 KB`, including concurrent TX fast-path, GSO/GRO & `recvmmsg`/`sendmmsg` batch buffers)
-- **Latency:** `0.62 ms` avg RTT vs `0.32 ms` kernel WireGuard (`+0.30 ms` userspace overhead)
-- **Throughput (honest gap):** `433.3 Mbps` TCP (`zeroweft v0.6.0`, **+60%** vs `v0.5.0`, **2.38×** vs `v0.4.1`, with concurrent TX/RX + safe Linux `UDP_SEGMENT` GSO) vs `1,677.9 Mbps` kernel WireGuard (`~3.9×` gap; all pure safe Rust under `#![forbid(unsafe_code)]`)
-- **UDP goodput:** `~401 Mbps` (`v0.6.0`, **76%** of kernel WireGuard's `~526 Mbps`)
+- **Memory:** `~8.4 MB RSS` (`8,412 KB`, including concurrent TX/RX fast-paths, 64 KiB GRO buffer pool & `recvmmsg`/`sendmmsg` batch buffers)
+- **Latency:** `0.34 ms` avg RTT vs `0.20 ms` kernel WireGuard (`+0.14 ms` userspace overhead)
+- **Throughput:** **`1,003.9 Mbps` (~1 Gbps) TCP** (`zeroweft v0.7.0`, **`5.5×`** vs `v0.4.1`, **`54.4%`** of kernel WireGuard's `1,845.8 Mbps` on the same VM; 100% safe Rust under `#![forbid(unsafe_code)]`)
+- **UDP goodput:** `~440 Mbps` (`v0.7.0`, **79%** of kernel WireGuard's `~555 Mbps`); `64 B` PPS `50,799 rx pps` @ `0.017 ms` jitter
 - **Mobile CGNAT hole punch:** direct `⇄` on first attempt, `30.0 ms` avg RTT, `0.0%` packet loss
 
 ## Architecture

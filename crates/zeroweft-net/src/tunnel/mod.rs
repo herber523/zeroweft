@@ -5,6 +5,7 @@ mod gossip;
 mod handshake;
 mod maintenance;
 mod relay_io;
+mod rx_fast;
 mod tx_fast;
 #[cfg(target_os = "linux")]
 mod udp_batch;
@@ -28,7 +29,7 @@ use zeroweft_core::{
     RosterGossipReassembler, RosterMeta, RosterPage, RosterVerifier, SignedBlocklist,
     SignedEpochKey,
 };
-use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun, TUN_HEADROOM};
+use zeroweft_tun::{extract_dst_ip, extract_src_ip, AsyncTun, TUN_GRO_BUF_CAP, TUN_HEADROOM};
 
 use crate::acl::allow_packet;
 use crate::cache::{EndpointCache, EnrollClaim};
@@ -124,6 +125,8 @@ const TUN_BUF_SIZE: usize = 2048;
 /// Maximum packets drained from TUN or UDP per `tokio::select!` wakeup to amortize
 /// polling overhead without starving maintenance, IPC, or shutdown.
 const IO_BATCH_SIZE: usize = 32;
+/// Maximum reusable GRO-sized inbound TUN buffers retained in `tun_tx_pool`.
+const TUN_TX_POOL_CAP: usize = 64;
 pub(super) const MAINT_CHANNEL_CAP: usize = 64;
 pub(super) const STUN_PROBE_TTL: Duration = Duration::from_secs(5);
 pub(super) const MAX_PENDING_STUN: usize = 16;
@@ -331,7 +334,9 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     pub(super) socket: Arc<UdpSocket>,
     pub(super) socket_is_ipv6: bool,
     tx_fast_tx: tokio::sync::watch::Sender<Arc<tx_fast::TxFastTable>>,
+    rx_fast_tx: tokio::sync::watch::Sender<Arc<rx_fast::RxFastTable>>,
     slow_tx_drops: Arc<std::sync::atomic::AtomicU64>,
+    slow_rx_drops: Arc<std::sync::atomic::AtomicU64>,
     pub(super) peers: PeerTable,
     pub(super) discovery: Arc<D>,
     pub(super) maint_tx: mpsc::Sender<MaintEvent>,
@@ -408,11 +413,11 @@ pub struct Tunnel<T: AsyncTun, D: Discovery = NoDiscovery> {
     /// When `true`, inbound decrypted packets are queued in `tun_tx_scratch` for
     /// a single GRO-coalesced `write_packets` flush after draining a UDP burst.
     defer_tun_writes: bool,
-    /// Reusable inbound L3 packet batch buffer (each entry has `TUN_HEADROOM` leading bytes).
+    /// Reusable inbound L3 packet batch buffer (each entry has `TUN_HEADROOM` leading bytes
+    /// and `TUN_GRO_BUF_CAP` capacity so `tun-rs` GRO can coalesce in-place).
     tun_tx_scratch: Vec<Vec<u8>>,
-    /// Pre-allocated Linux `recvmmsg` / `sendmmsg` batch I/O state for UDP RX.
-    #[cfg(target_os = "linux")]
-    udp_batch: udp_batch::UdpBatchIo,
+    /// Bounded pool of recycled `TUN_GRO_BUF_CAP` buffers backing `tun_tx_scratch`.
+    tun_tx_pool: Vec<Vec<u8>>,
     started_at: Instant,
     pub(super) keepalive_interval: Duration,
     pub(super) rekey_interval: Duration,
@@ -535,7 +540,10 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         let socket_is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
         let (tx_fast_tx, _) =
             tokio::sync::watch::channel(Arc::new(tx_fast::TxFastTable::default()));
+        let (rx_fast_tx, _) =
+            tokio::sync::watch::channel(Arc::new(rx_fast::RxFastTable::default()));
         let slow_tx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let slow_rx_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (maint_tx, maint_rx) = mpsc::channel(MAINT_CHANNEL_CAP);
 
         Self {
@@ -544,7 +552,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             socket,
             socket_is_ipv6,
             tx_fast_tx,
+            rx_fast_tx,
             slow_tx_drops,
+            slow_rx_drops,
             peers,
             discovery: Arc::new(discovery),
             maint_tx,
@@ -612,8 +622,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             relay_scratch: Vec::new(),
             defer_tun_writes: false,
             tun_tx_scratch: Vec::new(),
-            #[cfg(target_os = "linux")]
-            udp_batch: udp_batch::UdpBatchIo::new(),
+            tun_tx_pool: Vec::with_capacity(TUN_TX_POOL_CAP),
             started_at: Instant::now(),
             keepalive_interval: config.keepalive_interval,
             rekey_interval: config.rekey_interval,
@@ -783,9 +792,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 allowed_ips: peer.allowed_ips.iter().map(ToString::to_string).collect(),
                 path,
                 tx_bytes: peer.total_tx_bytes(),
-                rx_bytes: peer.rx_bytes,
+                rx_bytes: peer.total_rx_bytes(),
                 tx_packets: peer.total_tx_packets(),
-                rx_packets: peer.rx_packets,
+                rx_packets: peer.total_rx_packets(),
                 tx_bps: peer.tx_bps,
                 rx_bps: peer.rx_bps,
                 rtt_ms: peer.rtt_ms,
@@ -793,7 +802,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                     .established_at
                     .map(|t| now.duration_since(t).as_secs()),
                 last_rx_age_secs: peer
-                    .last_authenticated_rx
+                    .effective_last_rx(self.started_at)
                     .map(|t| now.duration_since(t).as_secs()),
                 revoked: self.is_revoked(&node_id),
             });
@@ -816,10 +825,18 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Rebuilds and publishes an immutable fast-path TX table snapshot via `watch`.
+    /// Returns the total number of inbound packets dropped because the slow-path
+    /// RX channel was full.
+    pub fn slow_rx_drops(&self) -> u64 {
+        self.slow_rx_drops
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Rebuilds and publishes immutable fast-path TX and RX table snapshots via `watch`.
     /// Called only on control-plane state changes (handshake, rekey, endpoint change, revoke, roster sync).
     pub(super) fn rebuild_tx_fast_table(&self) {
-        let mut entries = Vec::new();
+        let mut tx_entries = Vec::new();
+        let mut rx_entries = HashMap::new();
         for node_id in self.peers.peer_ids() {
             if self.is_revoked(&node_id) {
                 continue;
@@ -827,32 +844,50 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             let Some(peer) = self.peers.get(&node_id) else {
                 continue;
             };
-            let (Some(endpoint), Some(tx)) = (peer.endpoint, peer.engine.tx_handle()) else {
+            let Some(endpoint) = peer.endpoint else {
                 continue;
             };
-            entries.push(tx_fast::TxFastEntry {
-                allowed_ips: peer.allowed_ips.clone(),
-                endpoint,
-                tx,
-                tx_bytes: Arc::clone(&peer.fast_tx_bytes),
-                tx_packets: Arc::clone(&peer.fast_tx_packets),
-                last_tx_ms: Arc::clone(&peer.fast_last_tx_ms),
-            });
+            if let Some(tx) = peer.engine.tx_handle() {
+                tx_entries.push(tx_fast::TxFastEntry {
+                    allowed_ips: peer.allowed_ips.clone(),
+                    endpoint,
+                    tx,
+                    tx_bytes: Arc::clone(&peer.fast_tx_bytes),
+                    tx_packets: Arc::clone(&peer.fast_tx_packets),
+                    last_tx_ms: Arc::clone(&peer.fast_last_tx_ms),
+                });
+            }
+            for rx in peer.engine.rx_handles() {
+                rx_entries.insert(
+                    rx.local_index,
+                    rx_fast::RxFastEntry {
+                        expected_endpoint: endpoint,
+                        allowed_ips: peer.allowed_ips.clone(),
+                        acl_rules: peer.acl_rules.clone(),
+                        rx,
+                        rx_bytes: Arc::clone(&peer.fast_rx_bytes),
+                        rx_packets: Arc::clone(&peer.fast_rx_packets),
+                        last_rx_ms: Arc::clone(&peer.fast_last_rx_ms),
+                    },
+                );
+            }
         }
         let _ = self
             .tx_fast_tx
-            .send(Arc::new(tx_fast::TxFastTable::from_entries(entries)));
+            .send(Arc::new(tx_fast::TxFastTable::from_entries(tx_entries)));
+        let _ = self
+            .rx_fast_tx
+            .send(Arc::new(rx_fast::RxFastTable::from_entries(rx_entries)));
     }
 
     /// Runs the tunnel event loop until `shutdown` resolves.
     pub async fn run(&mut self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         tokio::pin!(shutdown);
-        let mut udp_buf = vec![0u8; UDP_BUF_SIZE];
         let use_batch_tun = self.tun.supports_batch_io();
         let mut tick = tokio::time::interval(self.tick_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Seed fast-path TX table and spawn the dedicated concurrent TX data-plane task.
+        // Seed fast-path TX/RX tables and spawn dedicated concurrent data-plane tasks.
         self.rebuild_tx_fast_table();
         let (slow_tx_tx, mut slow_tx_rx) = mpsc::channel::<Vec<u8>>(tx_fast::SLOW_TX_CHANNEL_CAP);
         let (tx_stop_tx, tx_stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -868,8 +903,23 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             stop: tx_stop_rx,
             err_tx: tx_err_tx,
         }));
+        let (slow_rx_tx, mut slow_rx_rx) =
+            mpsc::channel::<(SocketAddr, Vec<u8>)>(rx_fast::SLOW_RX_CHANNEL_CAP);
+        let (rx_stop_tx, rx_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (rx_err_tx, mut rx_err_rx) = tokio::sync::oneshot::channel::<io::Error>();
+        let rx_task = tokio::spawn(rx_fast::run_rx_loop(rx_fast::RxLoopArgs {
+            tun: Arc::clone(&self.tun),
+            socket: Arc::clone(&self.socket),
+            table_rx: self.rx_fast_tx.subscribe(),
+            slow_rx: slow_rx_tx,
+            slow_rx_drops: Arc::clone(&self.slow_rx_drops),
+            started_at: self.started_at,
+            stop: rx_stop_rx,
+            err_tx: rx_err_tx,
+        }));
         let mut slow_tx_closed = false;
         let mut tx_err_done = false;
+        let mut rx_err_done = false;
         let mut maint_rx_closed = false;
 
         // Auto-connect to blind relay if configured and not already attached.
@@ -907,7 +957,9 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             tokio::select! {
                 _ = &mut shutdown => {
                     let _ = tx_stop_tx.send(());
+                    let _ = rx_stop_tx.send(());
                     let _ = tx_task.await;
+                    let _ = rx_task.await;
                     if let Some(ref lease) = self.upnp_lease {
                         delete_port_mapping(lease, DEFAULT_UPNP_TIMEOUT).await;
                     }
@@ -923,11 +975,26 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 res = &mut tx_err_rx, if !tx_err_done => {
                     match res {
                         Ok(err) => {
+                            let _ = rx_stop_tx.send(());
                             let _ = tx_task.await;
+                            let _ = rx_task.await;
                             return Err(err);
                         }
                         Err(_) => {
                             tx_err_done = true;
+                        }
+                    }
+                }
+                res = &mut rx_err_rx, if !rx_err_done => {
+                    match res {
+                        Ok(err) => {
+                            let _ = tx_stop_tx.send(());
+                            let _ = tx_task.await;
+                            let _ = rx_task.await;
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            rx_err_done = true;
                         }
                     }
                 }
@@ -947,64 +1014,17 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                         }
                     }
                 }
-                res = self.socket.recv_from(&mut udp_buf) => {
-                    match res {
-                        Ok((n, src)) => {
+                maybe_slow_rx = slow_rx_rx.recv() => {
+                    match maybe_slow_rx {
+                        Some((src, pkt)) => {
                             if use_batch_tun {
                                 self.defer_tun_writes = true;
                             }
-                            let src = normalize_addr(src);
-                            self.handle_udp_packet(&udp_buf[..n], src).await;
-                            #[cfg(target_os = "linux")]
-                            {
-                                match self.udp_batch.recv_batch(&self.socket) {
-                                    Ok(_) => {
-                                        let meta = std::mem::take(&mut self.udp_batch.rx_meta);
-                                        let bufs = std::mem::take(&mut self.udp_batch.rx_bufs);
-                                        for (idx, len, src) in meta.iter() {
-                                            self.handle_udp_packet(&bufs[*idx][..*len], *src).await;
-                                        }
-                                        self.udp_batch.rx_meta = meta;
-                                        self.udp_batch.rx_bufs = bufs;
-                                    }
-                                    Err(e)
-                                        if matches!(
-                                            e.kind(),
-                                            io::ErrorKind::WouldBlock
-                                                | io::ErrorKind::ConnectionReset
-                                                | io::ErrorKind::Interrupted
-                                        ) => {}
-                                    Err(e) => {
-                                        self.defer_tun_writes = false;
-                                        self.flush_tun_tx().await;
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                            #[cfg(not(target_os = "linux"))]
+                            self.handle_udp_packet(&pkt, src).await;
                             for _ in 1..IO_BATCH_SIZE {
-                                match self.socket.try_recv_from(&mut udp_buf) {
-                                    Ok((n, src)) => {
-                                        let src = normalize_addr(src);
-                                        self.handle_udp_packet(&udp_buf[..n], src).await;
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                    // On Windows, ICMP Port Unreachable after probing a dead UDP port
-                                    // surfaces as WSAECONNRESET (10054). Ignore EINTR and continue draining.
-                                    Err(e)
-                                        if matches!(
-                                            e.kind(),
-                                            io::ErrorKind::ConnectionReset
-                                                | io::ErrorKind::Interrupted
-                                        ) =>
-                                    {
-                                        continue
-                                    }
-                                    Err(e) => {
-                                        self.defer_tun_writes = false;
-                                        self.flush_tun_tx().await;
-                                        return Err(e);
-                                    }
+                                match slow_rx_rx.try_recv() {
+                                    Ok((s, p)) => self.handle_udp_packet(&p, s).await,
+                                    Err(_) => break,
                                 }
                             }
                             if use_batch_tun {
@@ -1012,17 +1032,15 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                                 self.flush_tun_tx().await;
                             }
                         }
-                        // On Windows, ICMP Port Unreachable after probing a dead UDP port surfaces
-                        // as WSAECONNRESET (10054) on the next recv_from(). Ignore EINTR and continue.
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue
+                        None => {
+                            let _ = tx_stop_tx.send(());
+                            let _ = tx_task.await;
+                            let _ = rx_task.await;
+                            let err = rx_err_rx
+                                .try_recv()
+                                .unwrap_or_else(|_| io::Error::other("rx_fast task exited unexpectedly"));
+                            return Err(err);
                         }
-                        Err(e) => return Err(e),
                     }
                 }
                 maybe_relay = relay_io::recv_relay(&mut self.relay) => {
@@ -1281,10 +1299,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
                 });
                 if allowed {
                     if self.defer_tun_writes {
-                        let mut framed = Vec::with_capacity(TUN_HEADROOM + plaintext.len());
-                        framed.resize(TUN_HEADROOM, 0);
-                        framed.extend_from_slice(&plaintext);
-                        self.tun_tx_scratch.push(framed);
+                        self.queue_tun_tx(&plaintext);
                     } else if let Err(e) = self.tun.write_packet(&plaintext).await {
                         tracing::warn!(error = %e, "tun write_packet failed");
                     }
@@ -1323,6 +1338,20 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         }
     }
 
+    fn queue_tun_tx(&mut self, plaintext: &[u8]) {
+        let mut framed = self
+            .tun_tx_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(TUN_GRO_BUF_CAP));
+        framed.clear();
+        if framed.capacity() < TUN_GRO_BUF_CAP {
+            framed.reserve(TUN_GRO_BUF_CAP - framed.len());
+        }
+        framed.resize(TUN_HEADROOM, 0);
+        framed.extend_from_slice(plaintext);
+        self.tun_tx_scratch.push(framed);
+    }
+
     async fn flush_tun_tx(&mut self) {
         if self.tun_tx_scratch.is_empty() {
             return;
@@ -1331,7 +1360,12 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         if let Err(e) = self.tun.write_packets(&mut batch, TUN_HEADROOM).await {
             tracing::warn!(error = %e, count = batch.len(), "tun write_packets failed");
         }
-        batch.clear();
+        for mut buf in batch.drain(..) {
+            buf.clear();
+            if self.tun_tx_pool.len() < TUN_TX_POOL_CAP {
+                self.tun_tx_pool.push(buf);
+            }
+        }
         self.tun_tx_scratch = batch;
     }
 
@@ -2127,5 +2161,44 @@ mod tests {
             !tunnel_r.relay_rates.contains_key(&id_a.node_id()),
             "forged 0x06 PeerRelay packet must be dropped before quota accounting"
         );
+    }
+
+    #[tokio::test]
+    async fn tun_tx_pool_preallocates_gro_cap_and_recycles_bounded() {
+        let local = Identity::generate(&mut OsRng);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tun, mut handle) = MockTun::pair(TUN_TX_POOL_CAP + 32);
+        let mut tunnel = Tunnel::new(tun, sock, TunnelConfig::new(local, vec![]));
+
+        let pkt = vec![0x45u8; 40];
+        tunnel.queue_tun_tx(&pkt);
+        assert_eq!(tunnel.tun_tx_scratch.len(), 1);
+        assert!(tunnel.tun_tx_scratch[0].capacity() >= TUN_GRO_BUF_CAP);
+        assert_eq!(
+            &tunnel.tun_tx_scratch[0][..TUN_HEADROOM],
+            &[0u8; TUN_HEADROOM]
+        );
+        assert_eq!(&tunnel.tun_tx_scratch[0][TUN_HEADROOM..], &pkt[..]);
+        let ptr_first = tunnel.tun_tx_scratch[0].as_ptr();
+
+        tunnel.flush_tun_tx().await;
+        assert!(tunnel.tun_tx_scratch.is_empty());
+        assert_eq!(tunnel.tun_tx_pool.len(), 1);
+        assert!(tunnel.tun_tx_pool[0].capacity() >= TUN_GRO_BUF_CAP);
+        assert_eq!(handle.recv().await.as_deref(), Some(pkt.as_slice()));
+
+        // Re-queuing must reuse the exact same allocation pointer (zero realloc).
+        tunnel.queue_tun_tx(&pkt);
+        assert_eq!(tunnel.tun_tx_scratch[0].as_ptr(), ptr_first);
+        tunnel.flush_tun_tx().await;
+        let _ = handle.recv().await;
+
+        // Flooding beyond TUN_TX_POOL_CAP must keep the pool bounded.
+        for _ in 0..(TUN_TX_POOL_CAP + 10) {
+            tunnel.queue_tun_tx(&pkt);
+        }
+        tunnel.flush_tun_tx().await;
+        assert_eq!(tunnel.tun_tx_pool.len(), TUN_TX_POOL_CAP);
+        assert!(tunnel.tun_tx_scratch.is_empty());
     }
 }

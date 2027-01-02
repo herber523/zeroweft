@@ -134,7 +134,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
         // sender <-> self session BEFORE quota accounting, forwarding, or delivery.
         let now = Instant::now();
         let sender_authed = self.peers.get(&sender_id).is_some_and(|p| {
-            p.last_authenticated_rx
+            p.effective_last_rx(self.started_at)
                 .is_some_and(|t| now.duration_since(t) <= RELAY_SENDER_AUTH_MAX_AGE)
                 && p.engine.verify_peer_relay_tag(&peer_id, inner, &tag)
         });

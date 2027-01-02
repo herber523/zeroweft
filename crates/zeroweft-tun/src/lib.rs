@@ -21,6 +21,11 @@ pub const DEFAULT_MTU: u16 = 1280;
 /// `IFF_VNET_HDR` (`virtio_net_hdr`, 10 bytes) can be prepended in-place.
 pub const TUN_HEADROOM: usize = 16;
 
+/// Minimum buffer capacity required by `tun-rs` GRO (`coalesce_tcp_packets` /
+/// `coalesce_udp_packets`) to coalesce up to a 64 KB super-packet without
+/// returning `CoalesceResult::InsufficientCap`.
+pub const TUN_GRO_BUF_CAP: usize = 65_536 + 2 * TUN_HEADROOM;
+
 /// Buffer count for batched TUN reads/writes (`> 65535 / MTU` on Linux).
 pub const TUN_BATCH_SIZE: usize = 128;
 
