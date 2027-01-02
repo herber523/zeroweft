@@ -8,7 +8,7 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
-## Real-World Performance (v0.7.0 / v0.8.0)
+## Real-World Performance (v0.7.0 / v0.9.0)
 
 Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
 
@@ -213,6 +213,14 @@ Equivalent `[interface]` keys in `node.toml`: `advertise_exit_node = true` and `
 - **Fail-closed setup & loop prevention:** Linux uses `fwmark 0x5A570` / table `51877` with `table main suppress_prefixlength 0` and refuses to start if `SO_MARK`, gateway lookup, or route/NAT setup fails. macOS requires a static `endpoint` on the selected exit `[[peer]]` before installing `0.0.0.0/1` + `128.0.0.0/1`.
 - **Auxiliary pinning:** Configured `relay_url` and `nostr_relays` hosts are resolved once at startup and pinned as `/32` routes via the original gateway (DHT/STUN hosts are not pinned).
 - **Anti-pivot boundaries:** Exit servers only accept packets destined for their own mesh IP(s) or public IPv4 (blocking LAN, loopback, cloud metadata `169.254.169.254`, and other peers' CGNAT IPs); exit clients only accept exit-peer return traffic destined for their own mesh IP(s). See [SPEC.md](SPEC.md) §11 and [THREAT_MODEL.md](THREAT_MODEL.md).
+
+### Android Client (Preview)
+
+Preview Android client built on the embeddable Rust core (`zeroweft-core::enroll` + `Tunnel::status_handle()`), keeping all four core workspace crates `100% #![forbid(unsafe_code)]` while isolating `FdTun` and JNI FFI inside `android/jni` (`catch_unwind` + `OwnedFd`):
+
+- **Storage & VPN service:** Android Keystore AES-GCM atomic state wrapping, `VpnService` with `addDisallowedApplication` self-bypass, and Android 14 `specialUse` Foreground Service.
+- **UI & onboarding:** Live mesh view with 60s sparkline and QR / deep-link enrollment with explicit user confirmation.
+- **Status:** Verified on tinydroid; real-device NAT/Doze testing and automated APK release builds are upcoming. See [android/README.md](android/README.md) and [docs/android-spec.md](docs/android-spec.md).
 
 ## Upgrading
 
