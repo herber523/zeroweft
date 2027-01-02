@@ -8,7 +8,7 @@ Post-quantum L3 mesh VPN written in pure Rust (`zw` CLI) with no coordination se
 - Threat model & security policy: [SECURITY.md](SECURITY.md) | [THREAT_MODEL.md](THREAT_MODEL.md)
 - Measured benchmarks & reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md)
 
-## Real-World Performance (v0.7.0 / v0.9.1)
+## Real-World Performance (v0.7.0 / v0.9.2)
 
 Measured on Debian 12 (2 vCPU, MTU 1280, `iperf 3.12`) and live Taiwan mobile CGNAT ↔ GCP VM dogfooding — full methodology and caveats in [BENCHMARKS.md](BENCHMARKS.md):
 
@@ -213,6 +213,15 @@ Equivalent `[interface]` keys in `node.toml`: `advertise_exit_node = true` and `
 - **Fail-closed setup & loop prevention:** Linux uses `fwmark 0x5A570` / table `51877` with `table main suppress_prefixlength 0` and refuses to start if `SO_MARK`, gateway lookup, or route/NAT setup fails. macOS requires a static `endpoint` on the selected exit `[[peer]]` before installing `0.0.0.0/1` + `128.0.0.0/1`.
 - **Auxiliary pinning:** Configured `relay_url` and `nostr_relays` hosts are resolved once at startup and pinned as `/32` routes via the original gateway (DHT/STUN hosts are not pinned).
 - **Anti-pivot boundaries:** Exit servers only accept packets destined for their own mesh IP(s) or public IPv4 (blocking LAN, loopback, cloud metadata `169.254.169.254`, and other peers' CGNAT IPs); exit clients only accept exit-peer return traffic destined for their own mesh IP(s). See [SPEC.md](SPEC.md) §11 and [THREAT_MODEL.md](THREAT_MODEL.md).
+
+### Multi-Relay Failover & Signed Relay Discovery (`ZWRL1`)
+
+Configure up to 4 blind relays in `[discovery]` via `relay_urls = ["wss://r1...", "wss://r2..."]` (merged cleanly with legacy `relay_url` for full backwards compatibility):
+
+- **Automatic failover:** Drops or unreachable relays rotate round-robin across `relay_urls` with a 10s per-attempt connect timeout (rate-limited discovery refreshes enforce a 60s cooldown).
+- **Dual-transport `ZWRL1` discovery:** The admin signs (Ed25519), AEAD-seals (`network_secret`), and publishes the relay list over both Mainline DHT (BEP-44) and Nostr (`wss://` kind-30078 NIP-33 replaceable events); publishing `count = 0` retires all relays. `zw up` never auto-publishes an empty list, and fresh admins with no cached `seq` run an initial lookup before publishing.
+- **Offline admin publishing:** Use `zw relay publish --admin-key <path|-> [--relay-url <URL>...] [--retire] [--seq <u64>]` to sign and publish without keeping the admin private key on tunnel nodes (`--admin-key -` reads stdin up to 1024 bytes into `Zeroizing` memory). When `--seq` is omitted, it performs a best-effort pre-publish lookup and chooses `max(local_cache_seq, discovered_seq) + 1`. Publish failures surface as explicit errors with a 60s retry backoff on `zw up`.
+- **Scoped anti-rollback persistence:** `RelayListCache` (`relay_list.json`) is scoped by BLAKE3 `(admin_pubkey, network_secret)` and written atomically via unique temp files (`create_new`, Unix mode `0600`). See [SPEC.md](SPEC.md) §12.
 
 ### Android Client (Preview)
 

@@ -36,10 +36,11 @@
 - 快照欄位：本機 node_id/虛擬 IP、peer 列表（name、虛擬 IP、狀態 online/offline、路徑 direct/relay+via、延遲 ms、即時 ↑↓ bps、累計 bytes）、總速率、連線狀態。
 - 速率統計用既有 atomic counters，不新增熱路徑成本。
 
-### 3.4 Enroll
+### 3.4 Enroll & Relay Discovery (v0.9.2)
 - QR 掃描（CameraX）＋貼上 `zw://` 連結。
-- Blob 解析與 claim 在 Rust core，UI 只傳字串。
-- 加入後 identity 與 roster 持久化於 app 私有目錄，私鑰用 Android Keystore 包裹加密。
+- Blob 解析與 claim 在 Rust core，UI 只傳字串；`zw://e/` 邀請連結可攜帶管理員 blind-relay URL 尾端欄位，enroll 時持久化，讓 CGNAT 裝置開箱即具備中繼備援。
+- 加入後 identity、roster 與 BLAKE3 作用域的 `RelayListCache`（`relay_list.json`）持久化於 app 私有目錄，私鑰用 Android Keystore 包裹加密。
+- `android/jni/src/engine.rs` 將 `network_secret` 傳入 `TunnelConfig`，支援解密並套用管理員簽章的 `ZWRL1` 多 relay 清單（DHT/Nostr 雙通道、round-robin 容錯與 10s 連線逾時）。
 
 ### 3.5 電量
 - 手機版 keepalive / discovery 頻率獨立 config，與桌面分開。
