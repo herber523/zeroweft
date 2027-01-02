@@ -383,6 +383,25 @@ pub fn parse_linux_default_gateway(output: &str) -> Option<IpAddr> {
     None
 }
 
+/// Resolves the Linux default gateway required when `to_pin` is non-empty.
+/// Fails closed if pinning is requested but no default gateway can be parsed.
+pub fn resolve_linux_pin_gateway(
+    to_pin: &[IpAddr],
+    route_output: Option<&str>,
+) -> std::io::Result<Option<IpAddr>> {
+    if to_pin.is_empty() {
+        return Ok(None);
+    }
+    route_output
+        .and_then(parse_linux_default_gateway)
+        .map(Some)
+        .ok_or_else(|| {
+            std::io::Error::other(
+                "could not determine Linux default gateway for exit-node endpoint/relay pins",
+            )
+        })
+}
+
 /// Deduplicates `exit_endpoint` and auxiliary relay/discovery IPv4 addresses while preserving order.
 pub fn dedup_pinned_ipv4s(exit_endpoint: Option<IpAddr>, extra_pins: &[IpAddr]) -> Vec<IpAddr> {
     let mut out = Vec::new();
@@ -619,16 +638,16 @@ impl ExitNodeManager {
         #[cfg(target_os = "linux")]
         {
             let to_pin = dedup_pinned_ipv4s(exit_endpoint, aux_pins);
-            let original_gateway = if !to_pin.is_empty() {
+            let route_output = if !to_pin.is_empty() {
                 std::process::Command::new("ip")
                     .args(["-4", "route", "show", "default"])
                     .output()
                     .ok()
                     .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .and_then(|s| parse_linux_default_gateway(&s))
             } else {
                 None
             };
+            let original_gateway = resolve_linux_pin_gateway(&to_pin, route_output.as_deref())?;
             self.original_gateway = original_gateway;
             self.client_active = true;
             if let Some(gw) = original_gateway {
@@ -723,35 +742,6 @@ impl ExitNodeManager {
                 std::io::ErrorKind::Unsupported,
                 "automatic exit-node client routing is unsupported on this platform",
             ))
-        }
-    }
-
-    /// Adds a `/32` host pin for a roaming exit peer endpoint if not already pinned.
-    pub fn update_endpoint_pin(&mut self, new_endpoint: IpAddr) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            if !self.client_active
-                || !is_public_ipv4(new_endpoint)
-                || self.pinned_ips.contains(&new_endpoint)
-            {
-                return;
-            }
-            let Some(gw) = self.original_gateway else {
-                return;
-            };
-            #[cfg(target_os = "linux")]
-            let cmd = linux_host_pin_cmd(new_endpoint, gw, true);
-            #[cfg(target_os = "macos")]
-            let cmd = macos_host_pin_cmd(new_endpoint, gw, true);
-            if let Some((prog, args)) = cmd {
-                if run_command(prog, &args) {
-                    self.pinned_ips.push(new_endpoint);
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = new_endpoint;
         }
     }
 
@@ -1142,6 +1132,13 @@ mod tests {
             parse_linux_default_gateway("default via 192.168.1.1 dev eth0 proto dhcp\n"),
             Some(gw)
         );
+        assert_eq!(resolve_linux_pin_gateway(&[], None).unwrap(), None);
+        assert_eq!(
+            resolve_linux_pin_gateway(&pins, Some("default via 192.168.1.1 dev eth0\n")).unwrap(),
+            Some(gw)
+        );
+        assert!(resolve_linux_pin_gateway(&pins, Some("default dev ppp0\n")).is_err());
+        assert!(resolve_linux_pin_gateway(&pins, None).is_err());
     }
 
     #[test]
