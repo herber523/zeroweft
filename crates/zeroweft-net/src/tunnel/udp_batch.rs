@@ -4,8 +4,9 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 
+use nix::errno::Errno;
 use nix::sys::socket::{
-    recvmmsg, sendmmsg, ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage,
+    recvmmsg, sendmmsg, sendmsg, ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage,
 };
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -15,12 +16,20 @@ use super::{map_target_for_family, normalize_addr, UDP_BUF_SIZE};
 /// Maximum UDP datagrams received or transmitted per `recvmmsg` / `sendmmsg` syscall.
 pub(super) const UDP_BATCH_SIZE: usize = 64;
 
-/// Reusable pre-allocated state for Linux `recvmmsg` / `sendmmsg` batching.
+/// Maximum per-segment UDP payload eligible for Linux `UDP_SEGMENT` (UDP GSO).
+const MAX_GSO_SEGMENT_LEN: usize = 1472;
+
+/// Maximum total concatenated UDP GSO datagram payload size.
+const MAX_GSO_TOTAL_BYTES: usize = 65_535;
+
+/// Reusable pre-allocated state for Linux `recvmmsg` / `sendmmsg` / `UDP_SEGMENT` batch I/O.
 ///
 /// `MultiHeaders` contains raw pointers and is `!Send`, so headers are
 /// allocated per synchronous `try_io` call rather than stored on `Tunnel`.
 pub(super) struct UdpBatchIo {
     tx_addrs: Vec<Option<SockaddrStorage>>,
+    gso_buf: Vec<u8>,
+    gso_disabled: bool,
     pub(super) rx_bufs: Vec<Vec<u8>>,
     pub(super) rx_meta: Vec<(usize, usize, SocketAddr)>,
 }
@@ -32,6 +41,8 @@ impl UdpBatchIo {
     pub(super) fn new() -> Self {
         Self {
             tx_addrs: Vec::with_capacity(UDP_BATCH_SIZE),
+            gso_buf: Vec::with_capacity(MAX_GSO_TOTAL_BYTES),
+            gso_disabled: false,
             rx_bufs: (0..UDP_BATCH_SIZE)
                 .map(|_| vec![0u8; UDP_BUF_SIZE])
                 .collect(),
@@ -74,7 +85,7 @@ impl UdpBatchIo {
         &mut self,
         socket: &UdpSocket,
         is_ipv6: bool,
-        pending: &mut Vec<(SocketAddr, Vec<u8>)>,
+        pending: &mut [(SocketAddr, Vec<u8>)],
     ) -> io::Result<usize> {
         if pending.is_empty() {
             return Ok(0);
@@ -87,6 +98,50 @@ impl UdpBatchIo {
         while start < pending.len() {
             let end = (start + UDP_BATCH_SIZE).min(pending.len());
             let chunk = &pending[start..end];
+
+            // Fast path: coalesce same-destination uniform-size bursts into one UDP_SEGMENT sendmsg.
+            if !self.gso_disabled {
+                if let Some((target, seg_len)) = gso_segment_size(chunk) {
+                    self.gso_buf.clear();
+                    for (_, buf) in chunk {
+                        self.gso_buf.extend_from_slice(buf);
+                    }
+                    let mapped = SockaddrStorage::from(map_target_for_family(is_ipv6, target));
+                    let gso_buf = &self.gso_buf;
+                    let gso_res = socket.try_io(Interest::WRITABLE, || {
+                        let iov = [IoSlice::new(gso_buf.as_slice())];
+                        let cmsgs = [ControlMessage::UdpGsoSegments(&seg_len)];
+                        sendmsg(fd, &iov, &cmsgs, MsgFlags::MSG_DONTWAIT, Some(&mapped))
+                            .map_err(io::Error::from)
+                    });
+                    match gso_res {
+                        Ok(_) => {
+                            total_sent += chunk.len();
+                            start += chunk.len();
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e)
+                            if matches!(
+                                e.raw_os_error().map(Errno::from_raw),
+                                Some(
+                                    Errno::EINVAL
+                                        | Errno::EIO
+                                        | Errno::EOPNOTSUPP
+                                        | Errno::EMSGSIZE
+                                        | Errno::ENOBUFS
+                                )
+                            ) =>
+                        {
+                            self.gso_disabled = true;
+                        }
+                        Err(_) => {
+                            // Fall through to sendmmsg on transient GSO errors.
+                        }
+                    }
+                }
+            }
+
             self.tx_addrs.clear();
             for (target, _) in chunk {
                 let mapped = map_target_for_family(is_ipv6, *target);
@@ -118,21 +173,62 @@ impl UdpBatchIo {
             });
 
             match sent {
-                Ok(0) => break,
+                Ok(0) => {
+                    tracing::warn!(
+                        dropped = pending.len() - start,
+                        "udp sendmmsg returned 0; dropping unsent datagrams"
+                    );
+                    break;
+                }
                 Ok(n) => {
                     total_sent += n;
                     start += n;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    tracing::warn!(
+                        dropped = pending.len() - start,
+                        "udp sendmmsg hit WouldBlock; dropping unsent datagrams"
+                    );
+                    break;
+                }
                 Err(e) => {
-                    pending.clear();
                     return Err(e);
                 }
             }
         }
-        pending.clear();
         Ok(total_sent)
     }
+}
+
+fn gso_segment_size(chunk: &[(SocketAddr, Vec<u8>)]) -> Option<(SocketAddr, u16)> {
+    if chunk.len() < 2 {
+        return None;
+    }
+    let target = chunk[0].0;
+    let seg_len = chunk[0].1.len();
+    if seg_len == 0 || seg_len > MAX_GSO_SEGMENT_LEN {
+        return None;
+    }
+    let mut total = 0usize;
+    let last_idx = chunk.len() - 1;
+    for (i, (addr, buf)) in chunk.iter().enumerate() {
+        if *addr != target {
+            return None;
+        }
+        let len = buf.len();
+        if i < last_idx {
+            if len != seg_len {
+                return None;
+            }
+        } else if len == 0 || len > seg_len {
+            return None;
+        }
+        total += len;
+        if total > MAX_GSO_TOTAL_BYTES {
+            return None;
+        }
+    }
+    Some((target, seg_len as u16))
 }
 
 fn storage_to_socket_addr(storage: &SockaddrStorage) -> Option<SocketAddr> {

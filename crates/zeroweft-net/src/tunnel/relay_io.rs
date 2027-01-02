@@ -12,6 +12,7 @@ use zeroweft_tun::{extract_src_ip, AsyncTun};
 use crate::acl::allow_packet;
 use crate::discovery::Discovery;
 use crate::relay::RelayClient;
+use crate::util::short_node_id;
 
 use super::{send_udp, Tunnel, MAX_REASSEMBLERS, UDP_BUF_SIZE};
 
@@ -22,7 +23,7 @@ const MAX_RELAY_BYTES_PER_PEER_PER_SEC: u64 = 8 * 1024 * 1024;
 /// (spoofable UDP source) is not enough for a peer that went silent long ago.
 const RELAY_SENDER_AUTH_MAX_AGE: Duration = Duration::from_secs(180);
 
-impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
+impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
     pub(super) fn peer_relay_target(&self, node_id: &NodeId) -> Option<(NodeId, SocketAddr)> {
         let peer = self.peers.get(node_id)?;
         // Explicit configured relay_peer or dynamically learned relay_peer takes precedence.
@@ -79,7 +80,13 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
             return;
         }
         if let Some(ref relay) = self.relay {
-            let _ = relay.send(dst_node_id, pkt).await;
+            if let Err(e) = relay.send(dst_node_id, pkt).await {
+                tracing::warn!(
+                    peer = %short_node_id(&dst_node_id),
+                    error = %e,
+                    "relay send failed"
+                );
+            }
         }
     }
 
@@ -214,21 +221,27 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 let Some(raw) = reassembler.insert(chunk, now_ms) else {
                     return;
                 };
-                let Some(resolved) = self.resolve_handshake_peer(&raw, None) else {
+                let Some((resolved, preverified_outcome)) = self.resolve_handshake_peer(&raw, None)
+                else {
                     return;
                 };
                 if self.is_revoked(&resolved) {
                     return;
                 }
                 peer_id = resolved;
-                let Some(peer) = self.peers.get_mut(&peer_id) else {
-                    return;
-                };
-                peer.engine.handle_reassembled_handshake_at(
-                    &raw,
-                    Some(crate::util::unix_now_nanos()),
-                    &mut OsRng,
-                )
+                match preverified_outcome {
+                    Some(outcome) => outcome,
+                    None => {
+                        let Some(peer) = self.peers.get_mut(&peer_id) else {
+                            return;
+                        };
+                        peer.engine.handle_reassembled_handshake_at(
+                            &raw,
+                            Some(crate::util::unix_now_nanos()),
+                            &mut OsRng,
+                        )
+                    }
+                }
             }
             Some(PacketType::DataFrame)
             | Some(PacketType::Keepalive)
@@ -273,6 +286,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 }
             }
             self.peers.sync_peer_indices(peer_id);
+            self.rebuild_tx_fast_table();
         }
 
         for pkt in outcome.outbound {
@@ -286,7 +300,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                         && allow_packet(&p.acl_rules, &plaintext)
                 });
                 if allowed {
-                    let _ = self.tun.write_packet(&plaintext).await;
+                    if let Err(e) = self.tun.write_packet(&plaintext).await {
+                        tracing::warn!(error = %e, "tun write_packet failed (relay)");
+                    }
                 }
             }
             ReceiveEvent::BlocklistGossip(bytes) => {

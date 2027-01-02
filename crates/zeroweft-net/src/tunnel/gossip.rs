@@ -24,6 +24,7 @@ use zeroweft_tun::AsyncTun;
 
 use crate::cache::{EnrollClaim, ENROLL_CLAIM_MAGIC, MAX_ENROLL_CLAIMS};
 use crate::discovery::Discovery;
+use crate::util::short_node_id;
 
 use super::{send_udp, Tunnel};
 
@@ -41,7 +42,7 @@ const MAX_CLAIM_RATE_SENDERS: usize = 512;
 /// well inside the gossip acceptance age bound.
 const OWN_CLAIM_REFRESH_AGE_SECS: u64 = 86_400;
 
-impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
+impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
     /// Gossips the latest verified `SignedBlocklist` to all established non-revoked peers.
     pub async fn gossip_blocklist(&mut self) {
         let Some(ref list) = self.latest_blocklist.clone() else {
@@ -71,7 +72,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
         if let Some(ref relay) = self.relay {
             for (node_id, frame) in relay_out {
-                let _ = relay.send(node_id, &frame).await;
+                if let Err(e) = relay.send(node_id, &frame).await {
+                    tracing::warn!(peer = %short_node_id(&node_id), error = %e, "relay gossip send failed");
+                }
             }
         }
     }
@@ -108,7 +111,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
         if let Some(ref relay) = self.relay {
             for (node_id, frame) in relay_out {
-                let _ = relay.send(node_id, &frame).await;
+                if let Err(e) = relay.send(node_id, &frame).await {
+                    tracing::warn!(peer = %short_node_id(&node_id), error = %e, "relay gossip send failed");
+                }
             }
         }
     }
@@ -148,7 +153,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
         if let Some(ref relay) = self.relay {
             for (node_id, frame) in relay_out {
-                let _ = relay.send(node_id, &frame).await;
+                if let Err(e) = relay.send(node_id, &frame).await {
+                    tracing::warn!(peer = %short_node_id(&node_id), error = %e, "relay gossip send failed");
+                }
             }
         }
     }
@@ -251,6 +258,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                 // delegation someone else claimed first.
                 if self.admitted_delegations.get(&claim.claimant) == Some(&claim.delegation_id) {
                     self.peers.revoke_peer(claim.claimant);
+                    self.rebuild_tx_fast_table();
                 }
             }
         }
@@ -302,6 +310,7 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
                     None => false,
                 };
                 if accepted {
+                    self.rebuild_tx_fast_table();
                     if let Some(ref mut rm) = self.route_manager {
                         rm.sync(&self.peers.all_accepted_routes());
                     }
@@ -376,7 +385,9 @@ impl<T: AsyncTun, D: Discovery + 'static> Tunnel<T, D> {
         }
         if let Some(ref relay) = self.relay {
             for (peer_id, frame) in relay_out {
-                let _ = relay.send(peer_id, &frame).await;
+                if let Err(e) = relay.send(peer_id, &frame).await {
+                    tracing::warn!(peer = %short_node_id(&peer_id), error = %e, "relay gossip send failed");
+                }
             }
         }
     }

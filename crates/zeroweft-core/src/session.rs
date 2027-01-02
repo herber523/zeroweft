@@ -159,6 +159,11 @@ impl SessionEngine {
         self.pending.as_ref().map(|p| p.local_index)
     }
 
+    /// Returns a cloneable fast-path TX handle for the active session, if established.
+    pub fn tx_handle(&self) -> Option<crate::crypto::TxSessionHandle> {
+        self.current.as_ref().map(|s| s.keys.tx_handle())
+    }
+
     pub fn has_pending_handshake(&self) -> bool {
         self.pending.is_some()
     }

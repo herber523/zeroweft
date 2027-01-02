@@ -1,6 +1,8 @@
 //! Pure-Rust cryptographic primitives and BLAKE3 key schedule.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
@@ -334,6 +336,75 @@ impl core::fmt::Debug for HybridSecrets {
     }
 }
 
+/// Maximum number of frames encrypted under a single directional key (`2^32`,
+/// per SPEC §4). Valid counters are `0..MAX_SESSION_MESSAGES`; reaching this
+/// ceiling fails closed rather than wrapping or reusing a nonce.
+pub const MAX_SESSION_MESSAGES: u64 = 1u64 << 32;
+
+// Compile-time proof that `chacha20poly1305` zeroizes expanded key material on drop.
+const fn _assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+const _: () = _assert_zeroize_on_drop::<ChaCha20Poly1305>();
+
+fn reserve_send_counter(counter: &AtomicU64) -> Result<u64, CoreError> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= MAX_SESSION_MESSAGES {
+            return Err(CoreError::EncryptFailed);
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Ok(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Cloneable, lock-free TX encryption handle sharing the session's atomic
+/// nonce counter so concurrent fast-path and slow-path sends never reuse a nonce.
+///
+/// Key material inside `send_cipher` is zeroized on drop via `chacha20poly1305`'s
+/// `ZeroizeOnDrop` implementation (verified by compile-time assertion above).
+#[derive(Clone)]
+pub struct TxSessionHandle {
+    pub remote_index: u32,
+    send_cipher: ChaCha20Poly1305,
+    send_counter: Arc<AtomicU64>,
+}
+
+impl core::fmt::Debug for TxSessionHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TxSessionHandle")
+            .field("remote_index", &self.remote_index)
+            .field("send_cipher", &"<redacted>")
+            .field("send_counter", &self.send_counter.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl TxSessionHandle {
+    /// Encrypts an L3 plaintext payload into `out` as a wire `DataFrame`, reusing
+    /// `out`'s existing heap allocation.
+    pub fn encrypt_data_into(&self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), CoreError> {
+        let counter = reserve_send_counter(&self.send_counter)?;
+        let header = crate::wire::DataFrameHeader::encode(self.remote_index, counter);
+        let nonce = counter_nonce(counter);
+        out.clear();
+        out.reserve(header.len() + plaintext.len() + 16);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .send_cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &header, &mut out[header.len()..])
+            .map_err(|_| CoreError::EncryptFailed)?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+}
+
 /// Symmetric session keys derived from hybrid X25519 + ML-KEM-768 handshake.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
@@ -345,7 +416,8 @@ pub struct SessionKeys {
     send_cipher: ChaCha20Poly1305,
     #[zeroize(skip)]
     recv_cipher: ChaCha20Poly1305,
-    pub send_counter: u64,
+    #[zeroize(skip)]
+    pub send_counter: Arc<AtomicU64>,
 }
 
 impl core::fmt::Debug for SessionKeys {
@@ -355,7 +427,7 @@ impl core::fmt::Debug for SessionKeys {
             .field("remote_index", &self.remote_index)
             .field("send_key", &"<redacted>")
             .field("recv_key", &"<redacted>")
-            .field("send_counter", &self.send_counter)
+            .field("send_counter", &self.send_counter.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -400,7 +472,17 @@ impl SessionKeys {
             recv_key,
             send_cipher,
             recv_cipher,
-            send_counter: 0,
+            send_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns a cloneable fast-path TX encryption handle sharing this session's
+    /// atomic nonce counter.
+    pub fn tx_handle(&self) -> TxSessionHandle {
+        TxSessionHandle {
+            remote_index: self.remote_index,
+            send_cipher: self.send_cipher.clone(),
+            send_counter: Arc::clone(&self.send_counter),
         }
     }
 
@@ -417,10 +499,8 @@ impl SessionKeys {
             .ok()
     }
 
-    pub(crate) fn next_send_counter(&mut self) -> u64 {
-        let c = self.send_counter;
-        self.send_counter = self.send_counter.wrapping_add(1);
-        c
+    pub(crate) fn next_send_counter(&self) -> Result<u64, CoreError> {
+        reserve_send_counter(&self.send_counter)
     }
 
     pub(crate) fn encrypt_with_header(
@@ -428,7 +508,7 @@ impl SessionKeys {
         header_fn: impl FnOnce(u32, u64) -> [u8; 13],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
-        let counter = self.next_send_counter();
+        let counter = self.next_send_counter()?;
         let header = header_fn(self.remote_index, counter);
         let nonce = counter_nonce(counter);
         let mut out = Vec::with_capacity(header.len() + plaintext.len() + 16);
@@ -488,4 +568,50 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{DataFrameHeader, SUITE_X25519_MLKEM768_ED25519};
+
+    #[test]
+    fn send_counter_fails_closed_at_ceiling() {
+        let secrets = HybridSecrets {
+            x25519_ephemeral: [1u8; 32],
+            x25519_static: [2u8; 32],
+            mlkem_shared: [3u8; 32],
+        };
+        let mut keys = SessionKeys::derive(
+            SUITE_X25519_MLKEM768_ED25519,
+            true,
+            1,
+            2,
+            secrets,
+            b"init",
+            b"resp",
+        );
+        let tx = keys.tx_handle();
+        keys.send_counter
+            .store(MAX_SESSION_MESSAGES - 1, Ordering::Relaxed);
+
+        let mut buf = Vec::new();
+        assert!(tx.encrypt_data_into(b"last-ok", &mut buf).is_ok());
+        assert_eq!(
+            keys.send_counter.load(Ordering::Relaxed),
+            MAX_SESSION_MESSAGES
+        );
+        assert!(matches!(
+            tx.encrypt_data_into(b"over-limit", &mut buf),
+            Err(CoreError::EncryptFailed)
+        ));
+        assert!(matches!(
+            keys.encrypt_with_header(DataFrameHeader::encode, b"over-limit"),
+            Err(CoreError::EncryptFailed)
+        ));
+        assert_eq!(
+            keys.send_counter.load(Ordering::Relaxed),
+            MAX_SESSION_MESSAGES
+        );
+    }
 }
