@@ -1193,11 +1193,27 @@ impl Discovery for MultiDiscovery {
         sealed: &[u8],
         seq: u64,
     ) -> io::Result<()> {
+        if self.backends.is_empty() {
+            return Ok(());
+        }
         let futs = self
             .backends
             .iter()
             .map(|b| b.publish_relay_list_boxed(identity, sealed, seq));
-        join_all(futs).await;
+        let results = join_all(futs).await;
+        let mut succeeded = 0usize;
+        let mut last_err = None;
+        for res in results {
+            match res {
+                Ok(()) => succeeded += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if succeeded == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::other("all discovery backends failed to publish relay list")
+            }));
+        }
         Ok(())
     }
 
@@ -1212,5 +1228,67 @@ impl Discovery for MultiDiscovery {
             .filter_map(Result::ok)
             .flatten()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::OsRng;
+
+    #[derive(Clone, Copy)]
+    struct FailingRelayPublish;
+
+    impl Discovery for FailingRelayPublish {
+        async fn publish(
+            &self,
+            _identity: &Identity,
+            _announcement: &PeerAnnouncement,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn lookup(&self, _node_id: &NodeId) -> io::Result<Option<PeerAnnouncement>> {
+            Ok(None)
+        }
+
+        async fn publish_relay_list(
+            &self,
+            _identity: &Identity,
+            _sealed: &[u8],
+            _seq: u64,
+        ) -> io::Result<()> {
+            Err(io::Error::other("simulated backend failure"))
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_discovery_publish_relay_list_fails_when_all_backends_fail() {
+        let admin = Identity::generate(&mut OsRng);
+
+        // Empty MultiDiscovery is a no-op Ok(()).
+        let empty = MultiDiscovery::new();
+        assert!(empty
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_ok());
+
+        // Non-empty where every backend fails returns Err.
+        let all_fail = MultiDiscovery::new()
+            .with(FailingRelayPublish)
+            .with(FailingRelayPublish);
+        assert!(all_fail
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_err());
+
+        // If at least one backend succeeds, returns Ok(()).
+        let partial_ok = MultiDiscovery::new()
+            .with(FailingRelayPublish)
+            .with(MockDiscovery::new());
+        assert!(partial_ok
+            .publish_relay_list(&admin, b"ZWRL1test", 1)
+            .await
+            .is_ok());
     }
 }

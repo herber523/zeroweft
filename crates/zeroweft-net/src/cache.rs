@@ -368,18 +368,34 @@ impl EndpointCache {
     }
 }
 
-/// Persisted `(seq, relay_urls)` state for `ZWRL1` relay-list anti-rollback
+/// BLAKE3 `derive_key` context for scoping persisted `RelayListCache` files to
+/// `(admin_pubkey, network_secret)`.
+pub const RELAY_CACHE_SCOPE_CONTEXT: &str = "zeroweft-v1-relay-cache-scope";
+
+/// Computes a hex-encoded scope identifier binding a [`RelayListCache`] to a
+/// specific `(admin_pubkey, network_secret)` pair.
+pub fn relay_cache_scope_id(admin_pubkey: &NodeId, network_secret: &[u8; 32]) -> String {
+    let mut material = [0u8; 64];
+    material[..32].copy_from_slice(admin_pubkey);
+    material[32..].copy_from_slice(network_secret);
+    hex::encode(blake3::derive_key(RELAY_CACHE_SCOPE_CONTEXT, &material))
+}
+
+/// Persisted `(scope_id, seq, relay_urls)` state for `ZWRL1` relay-list anti-rollback
 /// and fast relay reconnect across restarts.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelayListCache {
+    pub scope_id: String,
     pub seq: u64,
     pub relay_urls: Vec<String>,
 }
 
 impl RelayListCache {
-    /// Loads and validates a cached relay list from `path`.
-    /// Returns `None` if missing, unreadable, corrupt, or invalid (logging a warning on corruption).
-    pub fn load(path: &Path) -> Option<Self> {
+    /// Loads and validates a cached relay list from `path`, requiring an exact
+    /// match with `expected_scope_id`.
+    /// Returns `None` if missing, unreadable, corrupt, wrong scope, or invalid
+    /// (logging a warning on corruption or scope mismatch).
+    pub fn load(path: &Path, expected_scope_id: &str) -> Option<Self> {
         let raw = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
@@ -395,6 +411,13 @@ impl RelayListCache {
                 return None;
             }
         };
+        if parsed.scope_id != expected_scope_id {
+            tracing::warn!(
+                path = %path.display(),
+                "ignoring relay list cache with mismatched scope_id"
+            );
+            return None;
+        }
         if parsed.relay_urls.len() > zeroweft_core::MAX_RELAY_URLS {
             tracing::warn!(
                 path = %path.display(),
@@ -538,7 +561,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("relay_list.json");
 
+        let admin = [0x11u8; 32];
+        let other_admin = [0x22u8; 32];
+        let secret = [0xaa; 32];
+        let other_secret = [0xbb; 32];
+        let scope = relay_cache_scope_id(&admin, &secret);
+        let wrong_admin_scope = relay_cache_scope_id(&other_admin, &secret);
+        let wrong_secret_scope = relay_cache_scope_id(&admin, &other_secret);
+
         let cache = RelayListCache {
+            scope_id: scope.clone(),
             seq: 42,
             relay_urls: vec![
                 "wss://r1.example.com:51878".to_string(),
@@ -546,27 +578,42 @@ mod tests {
             ],
         };
         cache.save(&path).unwrap();
-        assert_eq!(RelayListCache::load(&path), Some(cache));
+        assert_eq!(RelayListCache::load(&path, &scope), Some(cache));
+        // Mismatched admin_pubkey or network_secret scope rejected.
+        assert!(RelayListCache::load(&path, &wrong_admin_scope).is_none());
+        assert!(RelayListCache::load(&path, &wrong_secret_scope).is_none());
+
+        // Legacy unscoped cache file rejected.
+        fs::write(
+            &path,
+            r#"{"seq":50,"relay_urls":["wss://r1.example.com:51878"]}"#,
+        )
+        .unwrap();
+        assert!(RelayListCache::load(&path, &scope).is_none());
 
         // Invalid URL rejected.
         fs::write(
             &path,
-            r#"{"seq":50,"relay_urls":["https://bad.example.com"]}"#,
+            format!(
+                r#"{{"scope_id":"{scope}","seq":50,"relay_urls":["https://bad.example.com"]}}"#
+            ),
         )
         .unwrap();
-        assert!(RelayListCache::load(&path).is_none());
+        assert!(RelayListCache::load(&path, &scope).is_none());
 
         // Over MAX_RELAY_URLS rejected.
         fs::write(
             &path,
-            r#"{"seq":50,"relay_urls":["wss://a","wss://b","wss://c","wss://d","wss://e"]}"#,
+            format!(
+                r#"{{"scope_id":"{scope}","seq":50,"relay_urls":["wss://a","wss://b","wss://c","wss://d","wss://e"]}}"#
+            ),
         )
         .unwrap();
-        assert!(RelayListCache::load(&path).is_none());
+        assert!(RelayListCache::load(&path, &scope).is_none());
 
         // Corrupt JSON rejected gracefully.
         fs::write(&path, "{not json").unwrap();
-        assert!(RelayListCache::load(&path).is_none());
+        assert!(RelayListCache::load(&path, &scope).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

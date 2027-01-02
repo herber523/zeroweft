@@ -357,6 +357,135 @@ pub async fn cmd_relay(listen: String) -> Result<(), String> {
     Ok(())
 }
 
+pub async fn cmd_relay_publish(
+    admin_key: PathBuf,
+    config: Option<PathBuf>,
+    relay_urls: Vec<String>,
+    retire: bool,
+) -> Result<(), String> {
+    use std::io::Read as _;
+    use zeroweft_core::{
+        seal_relay_list, validate_and_dedup_relay_urls, Identity, SignedRelayList,
+    };
+    use zeroweft_net::{relay_cache_scope_id, Discovery, RelayListCache};
+
+    if retire && !relay_urls.is_empty() {
+        return Err("--retire cannot be combined with --relay-url".to_string());
+    }
+
+    let raw_key = if admin_key == std::path::Path::new("-") {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read --admin-key from stdin: {e}"))?;
+        buf
+    } else {
+        fs::read_to_string(&admin_key)
+            .map_err(|e| format!("failed to read --admin-key {}: {e}", admin_key.display()))?
+    };
+    let admin_secret = crate::config::decode_key32(&raw_key, "admin-key")?;
+    let admin = Identity::from_ed25519_bytes(admin_secret);
+
+    let (config_path, cfg, _identity) = load_node_config(config)?;
+    let network_secret = parse_network_secret(&cfg.discovery)?.ok_or_else(|| {
+        "network_secret is required in [discovery] to seal ZWRL1 relay lists".to_string()
+    })?;
+    if let Some(configured_admin) = parse_admin_pubkey(&cfg.discovery)? {
+        if configured_admin != admin.node_id() {
+            return Err(format!(
+                "--admin-key NodeID {} does not match configured admin_pubkey {}",
+                hex::encode(admin.node_id()),
+                hex::encode(configured_admin)
+            ));
+        }
+    }
+
+    let urls = if retire {
+        Vec::new()
+    } else if !relay_urls.is_empty() {
+        validate_and_dedup_relay_urls(relay_urls)?
+    } else {
+        let from_cfg = cfg.discovery.effective_relay_urls();
+        if from_cfg.is_empty() {
+            return Err(
+                "no relay URLs provided; pass --relay-url <URL> (or --retire to publish count=0)"
+                    .to_string(),
+            );
+        }
+        validate_and_dedup_relay_urls(from_cfg)?
+    };
+
+    let scope_id = relay_cache_scope_id(&admin.node_id(), &network_secret);
+    let cache_path = config_path.with_file_name("relay_list.json");
+    let prev_seq = RelayListCache::load(&cache_path, &scope_id)
+        .map(|c| c.seq)
+        .unwrap_or(0);
+    let seq = prev_seq.saturating_add(1);
+    let now_secs = zeroweft_net::unix_now_secs();
+    let list = SignedRelayList::sign(&admin, seq, now_secs, urls.clone())?;
+    let sealed = seal_relay_list(&list, &network_secret)?;
+
+    let epoch = cfg.discovery.network_epoch;
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+
+    if cfg.discovery.dht {
+        attempted += 1;
+        match DhtDiscovery::new() {
+            Ok(dht) => {
+                let dht = dht
+                    .with_network_secret(network_secret)
+                    .with_network_epoch(epoch);
+                match dht.publish_relay_list(&admin, &sealed, seq).await {
+                    Ok(()) => {
+                        succeeded += 1;
+                        println!("dht: ok");
+                    }
+                    Err(e) => eprintln!("dht: error: {e}"),
+                }
+            }
+            Err(e) => eprintln!("dht: error: unavailable ({e})"),
+        }
+    }
+
+    if !cfg.discovery.nostr_relays.is_empty() {
+        attempted += 1;
+        let nostr = NostrDiscovery::new(cfg.discovery.nostr_relays.clone())
+            .with_network_secret(network_secret)
+            .with_network_epoch(epoch);
+        match nostr.publish_relay_list(&admin, &sealed, seq).await {
+            Ok(()) => {
+                succeeded += 1;
+                println!("nostr ({} relays): ok", cfg.discovery.nostr_relays.len());
+            }
+            Err(e) => eprintln!("nostr: error: {e}"),
+        }
+    }
+
+    if attempted == 0 {
+        return Err("no discovery backends configured (enable dht or nostr_relays)".to_string());
+    }
+    if succeeded == 0 {
+        return Err(format!(
+            "failed to publish ZWRL1 relay list seq={seq} to all {attempted} discovery backend(s)"
+        ));
+    }
+
+    let cache = RelayListCache {
+        scope_id,
+        seq,
+        relay_urls: list.relay_urls.clone(),
+    };
+    cache
+        .save(&cache_path)
+        .map_err(|e| format!("published seq={seq}, but failed to persist cache: {e}"))?;
+    println!(
+        "published ZWRL1 relay list seq={seq} ({} URL(s)) via {succeeded}/{attempted} backend(s)",
+        list.relay_urls.len()
+    );
+    Ok(())
+}
+
 pub fn cmd_stats(event_log: Option<PathBuf>, config: Option<PathBuf>) -> Result<(), String> {
     let path = match event_log {
         Some(p) => p,
