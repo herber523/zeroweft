@@ -3,11 +3,20 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="30"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <application android:label="zeroweft">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <application android:label="zeroweft" android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".Main" android:exported="true">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+            <intent-filter><action android:name="android.intent.action.VIEW"/>
+              <category android:name="android.intent.category.DEFAULT"/>
+              <category android:name="android.intent.category.BROWSABLE"/>
+              <data android:scheme="zw" android:host="e"/></intent-filter>
         </activity>
-        <service android:name=".ZwVpn" android:permission="android.permission.BIND_VPN_SERVICE" android:exported="true">
+        <service android:name=".ZwVpn" android:permission="android.permission.BIND_VPN_SERVICE"
+android:exported="true">
             <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
         </service>
     </application>

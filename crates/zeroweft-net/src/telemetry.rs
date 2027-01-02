@@ -19,6 +19,9 @@ pub enum PathKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerSnapshot {
     pub node_id: String,
+    /// Roster display name, when synced from a signed roster.
+    #[serde(default)]
+    pub name: Option<String>,
     pub allowed_ips: Vec<String>,
     pub path: PathKind,
     pub tx_bytes: u64,
@@ -40,6 +43,9 @@ pub struct TunnelStatusSnapshot {
     pub listen_addr: String,
     pub uptime_secs: u64,
     pub blocklist_version: Option<u64>,
+    /// Latest signed roster version synced (gossip or config), if any.
+    #[serde(default)]
+    pub roster_version: Option<u64>,
     pub peers: Vec<PeerSnapshot>,
 }
 

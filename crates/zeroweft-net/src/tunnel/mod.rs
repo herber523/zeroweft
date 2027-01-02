@@ -841,6 +841,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             };
             peers.push(PeerSnapshot {
                 node_id: hex::encode(node_id),
+                name: peer.name.clone(),
                 allowed_ips: peer.allowed_ips.iter().map(ToString::to_string).collect(),
                 path,
                 tx_bytes: peer.total_tx_bytes(),
@@ -866,6 +867,7 @@ impl<T: AsyncTun + 'static, D: Discovery + 'static> Tunnel<T, D> {
             listen_addr,
             uptime_secs: now.duration_since(self.started_at).as_secs(),
             blocklist_version: self.blocklist_version(),
+            roster_version: self.roster_version(),
             peers,
         }
     }

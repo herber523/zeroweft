@@ -31,7 +31,7 @@ public class MeshView extends View {
       if(i==selected){ dot.setStyle(Paint.Style.STROKE); dot.setStrokeWidth(4);
         dot.setColor(Color.WHITE); cv.drawCircle(x,y,30,dot); dot.setStyle(Paint.Style.FILL); }
       txt.setColor(Color.parseColor(off?"#5B6B8C":"#C7D2E8"));
-      cv.drawText(p.name+(off?" · 離線":""), x, y-44, txt);
+      cv.drawText(p.name+(off?" · 離線":p.path.equals("relay")?" · relay":""), x, y-44, txt);
     }
     // self node
     dot.setColor(Color.parseColor("#2563EB")); dot.setAlpha(80); cv.drawCircle(sx,sy,48,dot);

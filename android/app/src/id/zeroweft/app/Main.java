@@ -11,7 +11,7 @@ public class Main extends Activity {
   List<Peer> peers = new ArrayList<>();
   List<Double> history = new ArrayList<>();
   Handler handler = new Handler(Looper.getMainLooper());
-  String dir() { return getFilesDir().getAbsolutePath(); }
+  StateStore store() { return new StateStore(this); }
 
   GradientDrawable card(int bg, int r) { GradientDrawable g = new GradientDrawable();
     g.setColor(bg); g.setCornerRadius(r); return g; }
@@ -46,12 +46,18 @@ public class Main extends Activity {
     enrollBox.addView(enrollInput);
     Button join = new Button(this); join.setText("加入"); join.setTextColor(Color.WHITE);
     join.setBackground(card(Color.parseColor("#2563EB"), 999));
-    join.setOnClickListener(v -> {
-      String r = Native.enroll(enrollInput.getText().toString(), dir());
-      if (r.startsWith("error:")) { detail.setText(r); }
-      else { refreshEnrolled(); }
-    });
+    join.setOnClickListener(v -> doEnroll(enrollInput.getText().toString()));
     enrollBox.addView(join);
+    Button scan = new Button(this); scan.setText("掃 QR 加入"); scan.setTextColor(Color.WHITE);
+    scan.setBackground(card(Color.parseColor("#1F2A44"), 999));
+    scan.setOnClickListener(v -> {
+      // ZXing-compatible scan intent; falls back to paste when no scanner app.
+      Intent i = new Intent("com.google.zxing.client.android.SCAN");
+      i.putExtra("SCAN_MODE", "QR_CODE_MODE");
+      try { startActivityForResult(i, 2); }
+      catch (Exception e) { detail.setText("沒有掃描 App，請貼上連結"); }
+    });
+    enrollBox.addView(scan);
     root.addView(enrollBox);
 
     LinearLayout cardV = new LinearLayout(this); cardV.setOrientation(LinearLayout.VERTICAL);
@@ -91,11 +97,19 @@ public class Main extends Activity {
     scroll.setBackgroundColor(Color.parseColor("#070B16"));
     setContentView(scroll);
     refreshEnrolled();
-    handler.postDelayed(this::poll, 1000);
+    Intent intent = getIntent();
+    if (intent != null && intent.getData() != null
+        && "zw".equals(intent.getData().getScheme())) {
+      enrollInput.setText(intent.getData().toString());
+      if (!enrolled) doEnroll(intent.getData().toString());
+    }
   }
+  protected void onResume() { super.onResume(); handler.removeCallbacksAndMessages(null);
+    handler.postDelayed(this::poll, 1000); }
+  protected void onPause() { handler.removeCallbacksAndMessages(null); super.onPause(); }
 
   void refreshEnrolled() {
-    String info = Native.localInfo(dir());
+    String info = Native.localInfo(store().load());
     enrolled = !info.startsWith("error:");
     enrollBox.setVisibility(enrolled ? android.view.View.GONE : android.view.View.VISIBLE);
     toggle.setEnabled(enrolled);
@@ -112,10 +126,12 @@ public class Main extends Activity {
     }
   }
 
+  volatile String statusCache = "{\"running\":false}";
   void poll() {
     if (on) {
+      new Thread(() -> statusCache = Native.status(), "zw-status").start();
       try {
-        JSONObject s = new JSONObject(Native.status());
+        JSONObject s = new JSONObject(statusCache);
         JSONArray arr = s.optJSONArray("peers");
         double d = 0, u = 0; int direct = 0, relay = 0, offline = 0;
         List<Peer> next = new ArrayList<>();
@@ -131,16 +147,21 @@ public class Main extends Activity {
               ? p.getJSONArray("allowed_ips").getString(0) : "";
           int n = Math.max(1, arr.length());
           double ang = -Math.PI / 2 + 2 * Math.PI * i / n;
-          next.add(new Peer(p.optString("node_id").substring(0, 6), ip,
+          String pname = p.optString("name", "");
+          if (pname.isEmpty() || pname.equals("null"))
+            pname = p.optString("node_id").substring(0, 6);
+          next.add(new Peer(pname, ip,
               kind.equals("relayed") ? "relay" : kind, pd, pu,
               (int) p.optDouble("rtt_ms", 0),
-              (float) (0.5 + 0.38 * Math.cos(ang)), (float) (0.5 + 0.38 * Math.sin(ang))));
+              (float) (0.5 + 0.36 * Math.cos(ang)), (float) (0.52 + 0.32 * Math.sin(ang))));
         }
         peers = next; mesh.peers = peers; mesh.connected = true; mesh.invalidate();
         down.setText(fmt(d)); up.setText(fmt(u));
         history.add(d + u); if (history.size() > 60) history.remove(0);
+        long rv = s.optLong("roster_version", 0);
         summary.setText((arr == null ? 0 : arr.length()) + " 個節點 · " + direct
-            + " 直連 · " + relay + " relay · " + offline + " 離線");
+            + " 直連 · " + relay + " relay · " + offline + " 離線"
+            + (rv > 0 ? " · roster v" + rv : ""));
       } catch (Exception e) { /* status not ready yet */ }
     }
     handler.postDelayed(this::poll, 1000);
@@ -173,7 +194,27 @@ public class Main extends Activity {
     }
   }
 
+  void doEnroll(String uri) {
+    // Native enroll does crypto + Keystore I/O; keep it off the main thread.
+    new Thread(() -> {
+      String r = Native.enroll(uri);
+      if (r.startsWith("error:")) {
+        runOnUiThread(() -> detail.setText(r)); return;
+      }
+      try { store().save(r); runOnUiThread(this::refreshEnrolled); }
+      catch (Exception e) {
+        runOnUiThread(() -> detail.setText("error: Keystore save failed: " + e));
+      }
+    }, "zw-enroll").start();
+  }
   protected void onActivityResult(int r, int c, Intent d) {
+    if (r == 2) { // QR scan result
+      if (c == RESULT_OK && d != null) {
+        String contents = d.getStringExtra("SCAN_RESULT");
+        if (contents != null) { enrollInput.setText(contents); doEnroll(contents); }
+      }
+      return;
+    }
     if (c == RESULT_OK) startVpn(); else status.setText("●  權限被拒");
   }
   void startVpn() {
