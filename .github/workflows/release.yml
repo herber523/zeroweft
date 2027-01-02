@@ -68,9 +68,33 @@ jobs:
           name: zw-${{ matrix.target }}
           path: dist/*
 
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: android/jni
+      - name: Build and sign Android arm64 APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash scripts/build_android_apk.sh "dist/zw-${{ github.ref_name }}-android-arm64.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zw-android-arm64
+          path: dist/*.apk
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -84,11 +108,11 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum zw-*.tar.gz zw-*.zip > SHA256SUMS.txt
+          sha256sum zw-*.tar.gz zw-*.zip zw-*.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign release artifacts with Sigstore cosign
         run: |
-          for f in dist/zw-*.tar.gz dist/zw-*.zip dist/SHA256SUMS.txt; do
+          for f in dist/zw-*.tar.gz dist/zw-*.zip dist/zw-*.apk dist/SHA256SUMS.txt; do
             cosign sign-blob --yes --bundle "$f.bundle" "$f"
           done
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
